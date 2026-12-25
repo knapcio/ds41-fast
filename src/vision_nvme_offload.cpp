@@ -9,6 +9,7 @@
 
 #include "ds41_vision_nvme_offload.hpp"
 
+#include <atomic>
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -252,6 +253,12 @@ std::unordered_map<const void*, VisionNvmeOffloadManager*>& owner_registry() {
     return reg;
 }
 
+// Number of entries in owner_registry(), written under its mutex. The idle check runs after every step.
+std::atomic<size_t>& owner_count() noexcept {
+    static std::atomic<size_t> n{0u};
+    return n;
+}
+
 std::unordered_map<const void*, std::unique_ptr<VisionNvmeOffloadManager>>& owned_manager_registry() {
     static std::unordered_map<const void*, std::unique_ptr<VisionNvmeOffloadManager>> reg;
     return reg;
@@ -276,7 +283,7 @@ bool hook_ensure_loaded_for_owner(const void* owner, std::string* err_out) noexc
 }
 
 bool hook_service_idle_for_owner(const void* owner) noexcept {
-    if (!owner) return false;
+    if (!owner || owner_count().load(std::memory_order_acquire) == 0u) return false;
     VisionNvmeOffloadManager* mgr = nullptr;
     {
         std::lock_guard<std::mutex> lk(owner_registry_mutex());
@@ -320,6 +327,7 @@ bool hook_attach_pack_slices_for_owner(
             VisionNvmeOffloadManager* raw = mgr.get();
             owned_manager_registry()[owner] = std::move(mgr);
             owner_registry()[owner]         = raw;
+            owner_count().store(owner_registry().size(), std::memory_order_release);
         }
         old_owned.reset();
         return true;
@@ -370,6 +378,7 @@ void attach_manager_to_owner(const void* owner, VisionNvmeOffloadManager* mgr) n
         std::lock_guard<std::mutex> lk(owner_registry_mutex());
         if (mgr) owner_registry()[owner] = mgr;
         else owner_registry().erase(owner);
+        owner_count().store(owner_registry().size(), std::memory_order_release);
     } catch (...) {
     }
 }
@@ -380,6 +389,7 @@ void detach_manager_from_owner(const void* owner) noexcept {
     try {
         std::lock_guard<std::mutex> lk(owner_registry_mutex());
         owner_registry().erase(owner);
+        owner_count().store(owner_registry().size(), std::memory_order_release);
         auto it = owned_manager_registry().find(owner);
         if (it != owned_manager_registry().end()) {
             owned = std::move(it->second);

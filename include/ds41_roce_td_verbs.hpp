@@ -113,10 +113,12 @@ inline int parse_rdma_proxy_cpu_str(const char* env) noexcept {
 //   2. DS41_RING_PIN_CPU   (existing ds41-fast ring proxy pin)
 //   3. SPARKNET_ROCE_PROXY_CPU (existing ecosystem knob, preserved!)
 //   4. DS41_PIN_CPU        (existing fallback)
-inline int resolve_rdma_proxy_cpu_env() noexcept {
-    if (const int v = parse_rdma_proxy_cpu_str(std::getenv("DS41_RDMA_PROXY_CPU")); v >= 0) return v;
+// Three and four ranks read only 2 and 4, as in v0.18.0.
+inline int resolve_rdma_proxy_cpu_env(int world_size = 2) noexcept {
+    const bool new_names = world_size <= 2;
+    if (const int v = new_names ? parse_rdma_proxy_cpu_str(std::getenv("DS41_RDMA_PROXY_CPU")) : -1; v >= 0) return v;
     if (const int v = parse_rdma_proxy_cpu_str(std::getenv("DS41_RING_PIN_CPU")); v >= 0) return v;
-    if (const int v = parse_rdma_proxy_cpu_str(std::getenv("SPARKNET_ROCE_PROXY_CPU")); v >= 0) return v;
+    if (const int v = new_names ? parse_rdma_proxy_cpu_str(std::getenv("SPARKNET_ROCE_PROXY_CPU")) : -1; v >= 0) return v;
     return parse_rdma_proxy_cpu_str(std::getenv("DS41_PIN_CPU"));
 }
 
