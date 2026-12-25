@@ -358,6 +358,29 @@ static void test_eviction_bound() {
     CHECK(l.spill(y, {1, 3}) && l.store->count() == 2); // supersede drops 1 (3 was evicted as LRU)
     l.down();
     t.down();
+
+    // Space held by records that are still being written: a record that cannot fit evicts nothing.
+    Tier h;
+    CHECK(h.up(cfg_for(fresh_dir(), 60), id_of(1)));
+    Conv done(1, 20000, 900), writing(2, 20000, 900);
+    const uint32_t blocks = static_cast<uint32_t>((done.m.payload_bytes + kBlockBytes - 1u) / kBlockBytes);
+    CHECK(2u * blocks < 60u && 3u * blocks > 60u - blocks);
+    CHECK(h.spill(done));
+    Record held[3], none;
+    size_t n_held = 0;
+    for (uint64_t uid = 2; h.store->free_blocks() >= blocks; ++uid) {
+        writing.m.uid = uid;
+        CHECK(n_held < 3u && h.store->reserve(writing.m, &held[n_held++]));
+    }
+    writing.m.uid = 99;
+    writing.m.payload_bytes = static_cast<uint64_t>(h.store->free_blocks() + blocks + 1u) * kBlockBytes;
+    CHECK(!h.store->reserve(writing.m, &none) && h.store->find(1, nullptr));
+    writing.m.payload_bytes -= kBlockBytes; // with the stored one gone it fits
+    CHECK(h.store->reserve(writing.m, &none) && !h.store->find(1, nullptr));
+    h.store->release(none);
+    while (n_held > 0) h.store->release(held[--n_held]);
+    CHECK(h.store->free_blocks() == 60u);
+    h.down();
 }
 
 // After cancel_slot(slot) returns, the copy callback never touches the slot again.
