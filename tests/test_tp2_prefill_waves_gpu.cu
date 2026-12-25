@@ -15,13 +15,15 @@
 //   4. 1 and 3 again with resident experts in compact slots (packed scales) next to raw cold ones, and with all
 //      experts in compact slots, as a compact experts file gives them.
 //   5. DS41_TP2_PREFILL_ONE_W2: the waves of 3 without their W2, copies of the W2 half of every cold expert but the last
-//      ones, then one banded W2 pass over all experts with the shared expert in it. Same bytes as in 1.
+//      ones, then one banded W2 pass over all experts with the shared expert in it. Same bytes as in 1. At width 1152
+//      also with L2 hints (DS41_TP2_PREFILL_W2_HINTS).
 //
 // 1 to 5 run with W1/W3 in P43A and in the pipelined kernel (DS41_TP2_PREFILL_PIPE).
 //
-// Usage: test_tp2_prefill_waves_gpu_<width> [--time REPS | --time-w2] [rows...]   (default 129 512 1000 2048 3584 4100 8192 16384)
+// Usage: test_tp2_prefill_waves_gpu_<width> [--time REPS | --time-w2 | --time-hints REPS] [rows...]   (default 129 512 1000 2048 3584 4100 8192 16384)
 //        --time: milliseconds of the two W1/W3 kernels instead, on captured routings. Run it from the repository root.
 //        --time-w2: 3 with the shared expert in front against 5, in milliseconds.
+//        --time-hints: 5 without and with L2 hints, in milliseconds, on captured routings (width 1152, repository root).
 // Exit code: 0 = every byte equal, 1 = a difference or a CUDA error.
 #ifndef DS41_FIXTURE_INTER
 #define DS41_FIXTURE_INTER 1152 // 2304: the slots of one node
@@ -219,6 +221,7 @@ struct Rig {
     Buf<uint8_t> stash;
     Pinned<const uint8_t*> w2_host{2 * size_t(kE)};
     bool one_fence = true; // DS41_W2_ONE_FENCE of the next tensor-core sweeps
+    bool w2_hints = false; // DS41_TP2_PREFILL_W2_HINTS of the next single W2 pass
     bool pipe = false; // W1/W3 in the pipelined kernel
     int copy_cold = 0; // slots for copies of cold experts in a joined sweep
     int copied = 0;
@@ -558,6 +561,7 @@ struct Rig {
         CHECK_CUDA(cudaMemcpyAsync(wave_tiles.p, &n, sizeof(n), cudaMemcpyHostToDevice, compute));
         using namespace ds41::runtime;
         const int step = w2_tiles > 0 ? w2_tiles : plan.sub_nt;
+        CHECK_TRUE(ticket.n >= size_t(c.M()) * size_t(step), "ticket table"); // W2 would wait for a ticket outside of it for ever
         // The band stays in the L2 cache as in production, see StreamL2PolicyGuard.
         cudaDeviceProp dev{};
         CHECK_CUDA(cudaGetDeviceProperties(&dev, 0));
@@ -575,8 +579,8 @@ struct Rig {
             const int b = from_nt / band_tiles, tiles_now = half ? std::min(step, from_nt + band_tiles - nt) : step;
             if (half && nt == from_nt) reserve(*half, b, plan.q_elems);
             CHECK_CUDA(cudaMemsetAsync(ctr.p, 0, ctr.bytes(), compute));
-            const auto launch = [&](auto fence) {
-                rt_prefill_moe_w2_p24a_kernel<true, true, false, false, P24aRawTx, false, decltype(fence)::value, false, kI>
+            const auto launch = [&](auto fence, auto hints) {
+                rt_prefill_moe_w2_p24a_kernel<true, true, false, false, P24aRawTx, false, decltype(fence)::value, false, kI, decltype(hints)::value>
                     <<<kSms, 512, 65536, compute>>>(
                     inter.p, inter_sc.p, c.csr.rows, c.csr.slot, c.csr.offs, c.csr.act, tile_ei.p, tile_moff.p, wave_tiles.p,
                     table.p, table.p + kE, nullptr, nullptr, band.p, ticket.p,
@@ -586,7 +590,12 @@ struct Rig {
                     c.sh_x.p, c.sh_xs.p,
                     Chunk::weights().w.p, Chunk::weights().s.p, c.M(), 0, false);
             };
-            if (one_fence) launch(std::true_type{}); else launch(std::false_type{});
+            if constexpr (ds41::runtime::tp2_w2_hints_v<true, true, false, kI>) {
+                if (w2_hints) launch(std::true_type{}, std::true_type{});
+            }
+            if (w2_hints) CHECK_TRUE(one_fence && (ds41::runtime::tp2_w2_hints_v<true, true, false, kI>), "the runtime has no such kernel");
+            else if (one_fence) launch(std::true_type{}, std::false_type{});
+            else launch(std::false_type{}, std::false_type{});
             CHECK_CUDA(cudaGetLastError());
         }
         attr.accessPolicyWindow = {};
@@ -707,10 +716,16 @@ int one_chunk(Rig& rig, Chunk& c, const char* route) {
                     CHECK_TRUE(rig.queued_sweep(c, on, alias, form) == waves, "wave count");
                     same(how + ", queued");
                     if (alias || c.M() < ow::kMinRowsFloor) continue;
-                    CHECK_TRUE(rig.queued_sweep(c, on, alias, form, /*one_w2=*/true) == waves, "wave count");
-                    same(how + ", one W2 pass");
-                    // The kernel of one node has nobody to send to.
-                    if (ds41::prefill_moe::tile_kernel_world(kI) == 2 && form == Form::kRaw && !pipe) checks += rig.send_halves(c, how);
+                    for (const bool hints : {false, true}) {
+                        if (hints && !(one_fence && ds41::runtime::tp2_w2_hints_v<true, true, false, kI>)) continue;
+                        rig.w2_hints = hints;
+                        const std::string pass = how + ", one W2 pass" + (hints ? " with hints" : "");
+                        CHECK_TRUE(rig.queued_sweep(c, on, alias, form, /*one_w2=*/true) == waves, "wave count");
+                        same(pass);
+                        // The kernel of one node has nobody to send to.
+                        if (ds41::prefill_moe::tile_kernel_world(kI) == 2 && form == Form::kRaw && !pipe) checks += rig.send_halves(c, pass);
+                    }
+                    rig.w2_hints = false;
                 }
             }
         }
@@ -845,6 +860,69 @@ void time_w1w3(const std::string& path, int reps, const std::vector<int>& rows) 
     }
 }
 
+// DS41_TP2_PREFILL_W2_HINTS: 0 and 1 in turn, on the captured routings. W1/W3 and W2 of a layer, W2 in it, and W2 as the
+// runtime launches it, with the half of the other node in the send buffer. The bytes of both are compared first.
+void time_hints(int reps, const std::vector<int>& rows) {
+    const Slots slots;
+    const int most = *std::max_element(rows.begin(), rows.end());
+    Rig rig(slots, most, most);
+    cudaEvent_t a, b;
+    CHECK_CUDA(cudaEventCreate(&a));
+    CHECK_CUDA(cudaEventCreate(&b));
+    const auto routes = load_routes("tests/w1w3_routes_32k.txt");
+    const char* const what[3] = {"W1/W3 + W2", "W2", "W2 with send half"};
+    for (const int m : rows) for (const int resident : {int(kE), 290}) {
+        const auto plan = ds41::prefill_p16b::plan_w2_direct_mr_bands(m, kH, 12u << 20, 0, 0, 0, -1, 2);
+        const auto on = residents(resident, 5);
+        rig.pipe = m >= tma::pipe_min_rows(kI);
+        double ms[2][3]{}, saved[3]{}, least[3]{1e9, 1e9, 1e9};
+        int slower[3]{};
+        for (const auto& r : routes) {
+            Chunk c(realize_counts(m, scale_counts(r.cnt, m), 77u + r.layer), 7000u + r.layer);
+            Rig::Half half(0, plan.q_elems * size_t(plan.num_bands));
+            const auto run = [&](bool hints) {
+                rig.w2_hints = hints;
+                rig.queued_sweep(c, on, false, Form::kCompactFile, /*one_w2=*/true, /*time=*/true);
+                const auto t = rig.milliseconds(true);
+                CHECK_CUDA(cudaEventRecord(a, rig.compute));
+                rig.banded_w2(c, &half);
+                CHECK_CUDA(cudaEventRecord(b, rig.compute));
+                return std::array<double, 3>{t[0], t[1], event_ms(a, b)};
+            };
+            std::vector<float> out, own, wire;
+            for (const bool hints : {false, true}) { // warm-up, and the byte check
+                c.out.fill(0x55);
+                run(hints);
+                CHECK_CUDA(cudaDeviceSynchronize());
+                if (!hints) { out = c.out.get(); own = half.own.get(); wire = half.wire.get(); continue; }
+                c.out.compare(out, "timed W2 with hints: output");
+                half.own.compare(own, "timed W2 with hints: own half");
+                half.wire.compare(wire, "timed W2 with hints: sent half");
+            }
+            std::vector<double> t[2][3], d[3];
+            for (int i = 0; i < reps; ++i) {
+                std::array<double, 3> v[2];
+                for (int k = 0; k < 2; ++k) v[k ^ (i & 1)] = run((k ^ (i & 1)) != 0);
+                for (int x = 0; x < 3; ++x) {
+                    for (int k = 0; k < 2; ++k) t[k][x].push_back(v[k][size_t(x)]);
+                    d[x].push_back(v[0][size_t(x)] - v[1][size_t(x)]);
+                }
+            }
+            for (int x = 0; x < 3; ++x) {
+                for (int k = 0; k < 2; ++k) ms[k][x] += median(t[k][x]) / double(routes.size());
+                const double s = median(d[x]);
+                saved[x] += s / double(routes.size());
+                least[x] = std::min(least[x], s);
+                slower[x] += s <= 0;
+            }
+        }
+        for (int x = 0; x < 3; ++x) {
+            std::printf("hints I=%d M=%5d resident=%d, %-17s ms per layer: without %.2f, with %.2f, saved %.2f (%.1f %%), least %.2f, slower in %d of %zu\n",
+                        kI, m, resident, what[x], ms[0][x], ms[1][x], saved[x], 100 * saved[x] / ms[0][x], least[x], slower[x], routes.size());
+        }
+    }
+}
+
 // Only a print: what the second fence costs. All waves of a chunk, W1/W3 and the copies of the test included.
 void time_fences(Rig& rig, Chunk& c) {
     double ms[2] = {1e30, 1e30};
@@ -868,6 +946,8 @@ int main(int argc, char** argv) {
     if (argc > 2 && std::strcmp(argv[1], "--time") == 0) { reps = std::atoi(argv[2]); argc -= 2; argv += 2; }
     const bool time = argc > 1 && std::strcmp(argv[1], "--time-w2") == 0;
     if (time) { --argc; ++argv; }
+    int hint_reps = 0;
+    if (argc > 2 && std::strcmp(argv[1], "--time-hints") == 0) { hint_reps = std::atoi(argv[2]); argc -= 2; argv += 2; }
     if (argc > 1) {
         rows.clear();
         for (int i = 1; i < argc; ++i) rows.push_back(std::atoi(argv[i]));
@@ -892,7 +972,13 @@ int main(int argc, char** argv) {
                                   cudaFuncAttributeMaxDynamicSharedMemorySize, 65536)}) {
         CHECK_CUDA(e);
     }
+    CHECK_CUDA(init_tp2_w2_hints());
 
+    if (hint_reps > 0) {
+        CHECK_TRUE((tp2_w2_hints_v<true, true, false, kI>), "only width 1152 has a W2 kernel with hints");
+        time_hints(hint_reps, rows);
+        return 0;
+    }
     if (reps > 0) {
         time_w1w3("tests/w1w3_routes_32k.txt", reps, rows);
         return 0;

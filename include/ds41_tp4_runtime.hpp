@@ -5966,6 +5966,7 @@ private:
     ds41::tp2_prefill_tma::WaveTable*                  h_tp2_pf_tma_     = nullptr; // pinned [2]
     ds41::tp2_prefill_tma::WaveTable*                  d_tp2_pf_tma_     = nullptr; // [2]
     bool                                               tp2_w2_one_fence_ = false;   // DS41_W2_ONE_FENCE
+    bool                                               tp2_w2_hints_     = false;   // DS41_TP2_PREFILL_W2_HINTS
     uint32_t*      d_tp2_pf_ticket_     = nullptr; // [tp2_ticket_words(tp2_sweep_max_rows())]
 
     // DS41_PREFILL_JOIN_CHUNKS: one CSR over all chunks of a sweep
