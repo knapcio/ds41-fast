@@ -95,7 +95,9 @@ inline void skip_ws(const std::string& s, size_t& pos) noexcept {
 
 // Parse a JSON string literal starting at s[pos] == '"'.
 // Properly handles backslash escapes (including \\" and \"). Advances pos past closing '"'.
-inline bool parse_json_string(const std::string& s, size_t& pos, std::string& out) {
+// `plain`: for names and addresses, which go on as C strings. A control character, or an escape that is not decoded here
+// (\u), would cut them off or change them, so they are refused. Elsewhere (a note, say) they are read past.
+inline bool parse_json_string(const std::string& s, size_t& pos, std::string& out, bool plain = false) {
     if (pos >= s.size() || s[pos] != '"') return false;
     ++pos;
     out.clear();
@@ -104,6 +106,7 @@ inline bool parse_json_string(const std::string& s, size_t& pos, std::string& ou
         if (c == '\\') {
             if (pos >= s.size()) return false;
             const char esc = s[pos++];
+            if (plain && esc != '"' && esc != '\\' && esc != '/') return false;
             switch (esc) {
                 case '"':  out.push_back('"'); break;
                 case '\\': out.push_back('\\'); break;
@@ -113,12 +116,12 @@ inline bool parse_json_string(const std::string& s, size_t& pos, std::string& ou
                 case 'n':  out.push_back('\n'); break;
                 case 'r':  out.push_back('\r'); break;
                 case 't':  out.push_back('\t'); break;
-                default:   return false; // no name or address needs \u
+                default:   out.push_back(esc); break;
             }
             continue;
         }
         if (c == '"') return true;
-        if (static_cast<unsigned char>(c) < 0x20u) return false; // a byte 0 would cut the name off
+        if (plain && static_cast<unsigned char>(c) < 0x20u) return false;
         out.push_back(c);
     }
     return false;
@@ -360,7 +363,7 @@ inline bool load_rank_config_from_json_text(
                 break;
             }
             std::string hname, cidr;
-            if (!detail::parse_json_string(subnets_blk, p, hname) || hname.empty()) {
+            if (!detail::parse_json_string(subnets_blk, p, hname, true) || hname.empty()) {
                 err = "DS41_SPARKNET_MAP malformed HCA key in roce_subnets";
                 return false;
             }
@@ -371,7 +374,7 @@ inline bool load_rank_config_from_json_text(
             }
             ++p;
             detail::skip_ws(subnets_blk, p);
-            if (!detail::parse_json_string(subnets_blk, p, cidr)) {
+            if (!detail::parse_json_string(subnets_blk, p, cidr, true)) {
                 err = "DS41_SPARKNET_MAP malformed CIDR string in roce_subnets";
                 return false;
             }
