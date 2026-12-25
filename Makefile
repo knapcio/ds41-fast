@@ -2383,6 +2383,14 @@ test-prefill-fa-faststart-gpu: $(BUILD)/test_prefill_fa_faststart_gpu
 $(BUILD)/bench_fa_64h_gpu: tests/bench_fa_64h_gpu.cu tests/w2_gpu_fixture.cuh $(LIB_CUDA_HDRS) $(wildcard src/runtime/0*.cuh) | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v,--warn-on-spills $< -lcuda -o $@
 
+$(BUILD)/test_kv_forms_gpu: tests/test_kv_forms_gpu.cu tests/w2_gpu_fixture.cuh $(LIB_CUDA_HDRS) $(wildcard src/runtime/*.cuh) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $< -lcuda -o $@
+
+# The compressed KV pool in the bytes of different writers: equal values, and equal results of every reader.
+.PHONY: test-kv-forms-gpu
+test-kv-forms-gpu: $(BUILD)/test_kv_forms_gpu
+	./$< $(ARGS)
+
 .PHONY: bench-fa-64h-gpu
 bench-fa-64h-gpu: $(BUILD)/bench_fa_64h_gpu
 	./$< $(ARGS)

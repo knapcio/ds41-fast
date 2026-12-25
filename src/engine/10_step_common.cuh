@@ -970,7 +970,8 @@ inline ds41::prefix_resume::DispatchThresholds prefix_dispatch_thresholds(const 
 
 // DS41_PREFIX_DIGEST=1 (debug, default off): print hashes of the slot state at every prompt end, on
 // every rank, with prefix parking on or off. Two boots that print equal lines for a prompt entered
-// decode in the same state; otherwise the first unequal ring names the layer.
+// decode in the same state; otherwise the first unequal ring names the layer. The line index_spread has the largest
+// spread of the block scales inside one index key and inside one query since the start, in powers of two.
 inline bool prefix_digest_enabled() noexcept {
     static const bool on = []() noexcept {
         const char* e = std::getenv("DS41_PREFIX_DIGEST");
@@ -1001,6 +1002,7 @@ inline void log_prefix_digest(ds41_engine_t* engine, int32_t slot, const ds41::r
                          pages.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess;
     constexpr size_t kEntry = 288, kPage = 64 * kEntry;
     std::vector<uint8_t> buf(kPage), ibuf(sizeof(ds41::longctx::PackedIndexPage));
+    static int key_spread = 0; // the largest one inside a key so far
     for (int src = 0; ok && src < ds41::kNumKvSources; ++src) {
         uint64_t h = mix(nullptr, 0), hi = h;
         for (int p = 0; ok && p * 64 < c.comp_len[src]; ++p) {
@@ -1014,12 +1016,14 @@ inline void log_prefix_digest(ds41_engine_t* engine, int32_t slot, const ds41::r
                     if ((v & 0xF0u) == 0x80u) v &= 0x0Fu;
                 }
             h = mix(buf.data(), n * kEntry, h);
-            if (n == 64 && kv.d_idx_k_packed_pool()) { // a partial page has undefined tail bytes
+            if (kv.d_idx_k_packed_pool()) {
                 ok = ok && cudaMemcpy(ibuf.data(), kv.d_idx_k_packed_pool() + phys, ibuf.size(), cudaMemcpyDeviceToHost) == cudaSuccess;
                 // Values, not bytes: large local chunks encode a key a second time, with another block scale.
                 const auto* pg = reinterpret_cast<const ds41::longctx::PackedIndexPage*>(ibuf.data());
+                for (size_t e = 0; e < n; ++e)
+                    key_spread = std::max(key_spread, ds41::kv_layout::index_scale_spread(*pg, static_cast<int>(e)));
                 float key[128];
-                for (int e = 0; e < 64; ++e) {
+                for (int e = 0; n == 64 && e < 64; ++e) { // the hash leaves out partial pages
                     for (int d = 0; d < 128; ++d) {
                         // + 0.0f: -0 and +0 have the same value.
                         key[d] = ds41::kv_layout::unpack_fp4(pg->values[e], d,
@@ -1042,6 +1046,8 @@ inline void log_prefix_digest(ds41_engine_t* engine, int32_t slot, const ds41::r
     std::fprintf(stderr, "[ds41_engine] prefix_digest rank=%u seq=%d ok=%d last,taps,dspark=%s dwin=%d/%d carry_pos=%d,%d,%d rings=%s comp=%s idx=%s\n",
                  engine->cfg.rank, c.seq_len, ok ? 1 : 0, tail.c_str(), c.dspark_win_last_pos, c.dspark_win_valid_count,
                  c.carry_pos[0], c.carry_pos[1], c.carry_pos[2], rings.c_str(), comp.c_str(), idx.c_str());
+    std::fprintf(stderr, "[ds41_engine] index_spread rank=%u keys=%d queries=%d\n",
+                 engine->cfg.rank, key_spread, engine->tp4_runtime.index_query_spread());
 }
 
 inline void abort_cluster_fatal_locked(ds41_engine_t* engine) noexcept {

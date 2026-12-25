@@ -719,6 +719,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             eng->vision_enabled = (cfg->enable_vision != 0u);
             eng->has_all_bias_vl = eng->tp4_runtime.has_all_bias_vl();
             eng->tp4_runtime.set_vision_enabled(eng->vision_enabled);
+            if (prefix_digest_enabled()) eng->tp4_runtime.record_index_query_spread();
             eng->engram_store.set_vision_enabled(eng->vision_enabled);
             if (eng->vision_enabled) {
                 if (!eng->has_all_bias_vl) {

@@ -2675,6 +2675,9 @@ public:
     const __nv_bfloat16* d_slot_taps() const noexcept { return d_slot_taps_; }
     const float* d_draft_logits_local() const noexcept { return d_draft_logits_local_; }
     void set_op_profiler(RuntimeOpProfile* prof) noexcept { op_prof_ = prof; }
+    // DS41_PREFIX_DIGEST=1: the largest spread of the block scales inside one index query, in powers of two.
+    void record_index_query_spread() noexcept { query_spread_ = 0; }
+    int  index_query_spread() const noexcept { return query_spread_; }
     const PrefillDiag& last_prefill_diag() const noexcept { return last_prefill_diag_; }
     bool swa_boundary_ag_enabled() const noexcept { return swa_boundary_ag_enabled_; }
     uint64_t prefill_w2_startup_digest(uint64_t h) const noexcept;
@@ -4204,6 +4207,7 @@ private:
         const ds41::paired_32k::Paired32kChunkTransportPlan& c0_transport_plan = {},
         const ds41::paired_32k::Paired32kChunkTransportPlan& c1_transport_plan = {}
     );
+    void note_index_queries(int rows);
     bool run_attention_sublayer(
         int layer_id,
         const int32_t* h_slot_ids,
@@ -4844,6 +4848,7 @@ private:
     __nv_bfloat16* d_comp_latent_ = nullptr; // [max_M, 512]
     __nv_bfloat16* d_iq_          = nullptr; // [max_M, 32, 128]
     ds41::longctx::PackedIndexQuery* d_iq_packed_ = nullptr; // [max_M] Pass 13A: 2176B packed MXFP4 index queries
+    int            query_spread_  = -1;      // see note_index_queries, -1 = off
     float*         d_iw_          = nullptr; // [max_M, 32]
     int32_t*       d_comp_topk_   = nullptr; // [max_M, 512] persistent across non-index-source layers!
     int32_t*       d_comp_topk_n_ = nullptr; // [max_M]

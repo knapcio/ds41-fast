@@ -87,6 +87,19 @@ l2pf_windows::Span Ds41Tp4Runtime::qtail_rest_span(const LayerWeights& lw, int M
                                        static_cast<int>(r.size()), SIZE_MAX);
 }
 
+// DS41_PREFIX_DIGEST=1 (test only): records the largest spread of the block scales inside one packed query of a prefill
+// chunk. No kernel: it waits for the stream and copies the queries to the host, before other phases reuse the buffer.
+void Ds41Tp4Runtime::note_index_queries(int rows) {
+    if (query_spread_ < 0 || !forward_is_prefill_ || rows <= 0) return;
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream_, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone) return;
+    std::vector<ds41::longctx::PackedIndexQuery> queries(static_cast<size_t>(rows));
+    if (cudaStreamSynchronize(stream_) != cudaSuccess ||
+        cudaMemcpy(queries.data(), d_iq_packed_, queries.size() * sizeof(queries[0]), cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    for (const auto& q : queries)
+        for (int h = 0; h < kIndexHeads; ++h) query_spread_ = std::max(query_spread_, kv_layout::index_scale_spread(q, h));
+}
+
 bool Ds41Tp4Runtime::run_attention_sublayer(
     int layer_id,
     const int32_t* h_slot_ids,
@@ -1500,6 +1513,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     if (use_longctx) {
                         ds41::longctx::lctx_pack_iq_bf16_to_mxf4_kernel<<<M_sp_q, 128, 0, stream_>>>(
                             d_iq_, d_iq_packed_, nullptr, M_sp_q);
+                        note_index_queries(M_sp_q);
                     } else {
                         const int iq_blks = M_sp_q * kIndexHeads * (kIndexHeadDim / 32);
                         rt_fp4_quant_dequant_ue8m0_inplace_kernel<<<(iq_blks + 3) / 4, 128, 0, stream_>>>(
@@ -1664,6 +1678,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     if (use_longctx) {
                         ds41::longctx::lctx_pack_iq_bf16_to_mxf4_kernel<<<M_sp, 128, 0, stream_>>>(
                             d_iq_, d_iq_packed_, nullptr, M_sp);
+                        note_index_queries(M_sp);
                     } else {
                         const int iq_blks = M_sp * kIndexHeads * (kIndexHeadDim / 32);
                         rt_fp4_quant_dequant_ue8m0_inplace_kernel<<<(iq_blks + 3) / 4, 128, 0, stream_>>>(
@@ -1919,6 +1934,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                         }
                     }
                 }
+                if (use_longctx) note_index_queries(M_q);
                 if (!iw_done) {
                     if (env_decode_fused() && env_batch_invariant_exact() == 0 && !force_prefill_kernels &&
                         M_q >= 1 && M_q <= 8 && lw.idx_weights_proj.dtype == ds41::pack::DTYPE_BF16 &&

@@ -780,11 +780,14 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
     //   - rt_prefill_csa2_write_compressed_pool_opt_kernel (M >= 129): nibble 8 becomes 0, and the
     //     index key is encoded a second time with a new scale. It also re-encodes the rows of the
     //     first page that earlier chunks wrote.
-    // Chunks of the prefill class (BINV=1 prefill of up to 2,048 rows, or DS41_PREFIX_MICRO_CONT) must
-    // write the bytes of the first writer and leave the kept rows alone, at every M: a batch of
-    // short prompts and a continuation equal the sharded chunk or the single prompt they stand for.
-    const bool as_sharded_chunk = force_prefill_class_active_;
-    bool comp_contig = (M >= 129) && !as_sharded_chunk && env_prefill_opt_enabled() &&
+    // kv_write_form picks the bytes. On two to four nodes, chunks of the prefill class (BINV=1 prefill of
+    // up to 2,048 rows, or DS41_PREFIX_MICRO_CONT) must write the bytes of the first writer and leave the
+    // kept rows alone, at every M: a batch of short prompts and a continuation equal the sharded chunk or
+    // the single prompt they stand for. One node has no sharded chunk: there all rows, those of decode
+    // steps too, get the bytes of the third writer.
+    const auto form = kv_layout::kv_write_form(weights_->world_size(), M, force_prefill_class_active_,
+                                               kv_pool_.has_active_fork());
+    bool comp_contig = form.eight_rows && env_prefill_opt_enabled() &&
                        (lw.idx_wk.dtype == ds41::pack::DTYPE_BF16) &&
                        (ratio == 1 || ratio == 2);
     if (comp_contig) {
@@ -818,7 +821,9 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
                 M, src_idx, ratio, kv_pool_.max_pages_per_slot(), kRmsNormEps);
         }
     } else {
-        rt_csa2_write_compressed_pool_kernel<<<M, 256, 0, s>>>(
+        const auto write_rows = form.rescale_index ? rt_csa2_write_compressed_pool_kernel<true>
+                                                   : rt_csa2_write_compressed_pool_kernel<false>;
+        write_rows<<<M, 256, 0, s>>>(
             d_comp_latent_,
             lw.idx_wk.data, lw.idx_wk.dtype,
             lw.idx_k_norm.data, lw.idx_k_norm.dtype,
@@ -826,7 +831,7 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             kv_pool_.d_page_tables(), freqs32,
             kv_pool_.d_comp_kv_pool(), kv_pool_.d_comp_kv_fp4_pool(), kv_pool_.d_idx_k_pool(),
             M, src_idx, ratio, kv_pool_.max_pages_per_slot(), kRmsNormEps,
-            kv_pool_.d_idx_k_packed_pool(), /*keep_neg_zero=*/as_sharded_chunk);
+            kv_pool_.d_idx_k_packed_pool(), form.keep_neg_zero);
         if (kv_pool_.has_active_fork() && d_fork_meta_ != nullptr) {
             rt_fork_sync_prefix_comp_kv_kernel<<<8, 256, 0, s>>>(
                 static_cast<const ForkMetaDev*>(d_fork_meta_),
