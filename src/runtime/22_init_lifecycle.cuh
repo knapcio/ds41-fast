@@ -3222,7 +3222,7 @@ void Ds41Tp4Runtime::destroy_nvme_offload(bool preserve_gpu_bufs) noexcept {
     release_slab(tp2_probation_slab_);
     release_slab(tp2_pad_slab_);
     tp2_router_pred_ = ds41::router_pred::Config{};
-    offload_doorbell_first_ = false;
+    offload_doorbell_first_ = offload_doorbell_first_ran_ = false;
     cold_shield_cfg_ = ds41::cold_shield::Config{};
 
     auto freep = [preserve_gpu_bufs](auto*& p) noexcept {

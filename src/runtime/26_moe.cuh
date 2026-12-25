@@ -1594,6 +1594,11 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 M, I_shared, H, stream_), "router ahead of the shared expert", err_out)) {
             return false;
         }
+        if (!offload_doorbell_first_ran_) {
+            offload_doorbell_first_ran_ = true;
+            std::fprintf(stderr, "[ds41_tp2] rank=%d first pass with the request for cold experts ahead of the shared expert: layer %d, %d rows\n",
+                         weights_->rank(), layer_id, M);
+        }
         launch_topk_csr();
     } else if (use_rank2_router) {
         // The whole shared expert already runs on s_aux_. Rank 2's top-6 kernel writes into its packet and
