@@ -2240,8 +2240,10 @@ inline bool ring_host_wait_send_credit(
     });
 }
 
-// The consumer of `seq` calls this after its last read of the slot. Until then neither the local
-// producer nor a peer reuses the slot. Every rank releases every op, also the root of a broadcast.
+// The consumer of `seq` calls this after its last read of the slot. Until then the local producer does not
+// reuse the slot, and neither does a peer whose op waits for a credit (ring_uses_rx_credit_for_op). A small op
+// of two ranks does not wait: whoever keeps a slot must not submit more than one op after it.
+// Every rank releases every op, also the root of a broadcast.
 inline void ring_host_release_slot(GpuDirectRingControl* ctrl, uint64_t seq) noexcept {
     ring_host_store_release(&ctrl->slots[ring_slot_index(seq, ctrl->initial_seq)].rx_consumed_seq, seq);
 }
@@ -6545,7 +6547,8 @@ inline cudaError_t launch_gpu_direct_ring_alltoall_bytes(
     const size_t w_sz = static_cast<size_t>(world);
     const size_t default_cap = ((kRingSlotTxBytes / w_sz) < kRingSlotRxBytes)
         ? (kRingSlotTxBytes / w_sz) : kRingSlotRxBytes;
-    const size_t chunk_cap = (max_chunk_bytes > 0u) ? max_chunk_bytes : default_cap;
+    // A larger chunk would write behind the slot. The engine never asks for one.
+    const size_t chunk_cap = (max_chunk_bytes > 0u && max_chunk_bytes < default_cap) ? max_chunk_bytes : default_cap;
     if (chunk_cap == 0u) return cudaErrorInvalidValue;
 
     const size_t in_stride  = (in_rank_stride > 0u) ? in_rank_stride : quarter_bytes;

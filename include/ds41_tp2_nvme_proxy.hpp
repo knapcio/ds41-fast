@@ -536,7 +536,7 @@ public:
         ring_faulted_.store(true, std::memory_order_release);
         if (engine_) engine_->force_fault(code);
         if (ring_fault_ptr_) {
-            __atomic_fetch_or(ring_fault_ptr_, kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+            latch_ring_fault(ring_fault_ptr_);
         }
         if (doorbell_) {
             doorbell_->store_fault_code_release(static_cast<uint32_t>(code));
@@ -1277,7 +1277,7 @@ private:
         const NvmeFaultCode c = (code != NvmeFaultCode::None) ? code : NvmeFaultCode::IoError;
         ring_faulted_.store(true, std::memory_order_release);
         if (ring_fault_ptr_) {
-            __atomic_fetch_or(ring_fault_ptr_, kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+            latch_ring_fault(ring_fault_ptr_);
         }
         if (doorbell_) {
             const uint32_t prev = doorbell_->load_fault_code_acquire();

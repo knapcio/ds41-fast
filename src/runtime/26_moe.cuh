@@ -204,7 +204,7 @@ void Ds41Tp4Runtime::poison_nvme_offload() noexcept {
         __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultIoError, __ATOMIC_RELEASE);
     }
     if (comm_.ring_fault_host != nullptr) {
-        __atomic_fetch_or(comm_.ring_fault_host, ds41::tp2::kTp2RingStatusTransportFailed, __ATOMIC_RELEASE);
+        ds41::tp2::latch_ring_fault(comm_.ring_fault_host);
     }
     if (comm_.abort_transport) {
         comm_.abort_transport();
