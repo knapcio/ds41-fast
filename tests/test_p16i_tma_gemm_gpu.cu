@@ -343,6 +343,45 @@ void test_shared_w2(L2Flusher& flusher, int M, int K, bool bench, const char* la
     cudaFree(dRef); cudaFree(dOut);
 }
 
+__global__ void round_bf16_kernel(const float* in, __nv_bfloat16* out, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __float2bfloat16_rn(in[i]);
+}
+
+// wo_b of one rank: BF16 output against the rounded FP32 output.
+void test_wo_b_bf16(L2Flusher& flusher, int M, bool bench, const char* label) {
+    constexpr int N = 5120, K = 8192;
+    const size_t n = static_cast<size_t>(M) * N;
+    uint8_t *dA, *dAs, *dW, *dWs; float* dF32; __nv_bfloat16 *dRef, *dOut;
+    CHECK_CUDA(cudaMalloc(&dA, static_cast<size_t>(M) * K));
+    CHECK_CUDA(cudaMalloc(&dAs, static_cast<size_t>(M) * (K / 32)));
+    CHECK_CUDA(cudaMalloc(&dW, static_cast<size_t>(N) * K));
+    CHECK_CUDA(cudaMalloc(&dWs, static_cast<size_t>(N / 32) * (K / 32)));
+    CHECK_CUDA(cudaMalloc(&dF32, n * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&dRef, n * 2)); CHECK_CUDA(cudaMalloc(&dOut, n * 2));
+    fill_fp8(dA, static_cast<size_t>(M) * K, 61); fill_sc(dAs, static_cast<size_t>(M) * (K / 32), 62);
+    fill_fp8(dW, static_cast<size_t>(N) * K, 63); fill_sc(dWs, static_cast<size_t>(N / 32) * (K / 32), 64);
+    CHECK_CUDA(cudaMemset(dF32, 0x55, n * sizeof(float))); CHECK_CUDA(cudaMemset(dOut, 0x33, n * 2));
+    const auto run = [&](void* out, bool bf16) {
+        if (!ds41::prefill_tma::try_launch_dense_fp32_tma(dA, dAs, dW, dWs, out, M, N, K, 0, 0, K, K, N, false, nullptr, -999, bf16)) {
+            printf("  %s: the shape was refused\n", label);
+            ++g_total_diffs;
+        }
+    };
+    run(dF32, false); run(dOut, true);
+    round_bf16_kernel<<<(n + 255) / 256, 256>>>(dF32, dRef, n);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    const unsigned long long diffs = check_u16_diffs(dRef, dOut, n);
+    if (bench) {
+        const double b_ms = bench_cold_l2_ms(flusher, [&] { run(dF32, false); });
+        const double t_ms = bench_cold_l2_ms(flusher, [&] { run(dOut, true); });
+        print_row(label, b_ms, t_ms, 2.0 * M * N * K, diffs);
+    } else {
+        printf("  [PARITY] %-36s diffs=%llu\n", label, diffs);
+    }
+    for (void* p : {(void*)dA, (void*)dAs, (void*)dW, (void*)dWs, (void*)dF32, (void*)dRef, (void*)dOut}) cudaFree(p);
+}
+
 int main() {
     cudaDeviceProp p{};
     CHECK_CUDA(cudaGetDeviceProperties(&p, 0));
@@ -376,6 +415,9 @@ int main() {
     test_shared_w2(flusher,  8192, 2048, true, "shared_w2 FP32   M=8192  K=2048");
     test_shared_w2(flusher, 16384, 2048, true, "shared_w2 FP32   M=16384 K=2048");
 
+    test_wo_b_bf16(flusher, 16384, true, "wo_b FP32 -> BF16 M=16384");
+    test_wo_b_bf16(flusher,  4096, true, "wo_b FP32 -> BF16 M=4096");
+
     printf("\n--- Edge-Case 0-ULP Parity (Non-Multiple-of-128 M Tail & w_row_off != 0) ---\n");
     test_wq_b(flusher, 517, 8192, 8192, false, "wq_b+RoPE M=517 N=8192 w_row_off=8192");
     test_wo_a(flusher, 517,             false, "wo_a+quant M=517 (OOB zero-fill)");
@@ -383,6 +425,8 @@ int main() {
     test_wo_b(flusher, 517, false,      false, "wo_b canon4 0WS  M=517");
     test_shared_w1w3(flusher, 2053, 2048, false, "shared_w1w3 M=2053 N=2048");
     test_shared_w2(flusher, 1031, 2048,   false, "shared_w2 FP32 M=1031 K=2048");
+
+    test_wo_b_bf16(flusher, 1031,         false, "wo_b FP32 -> BF16 M=1031");
 
     printf("\nTOTAL BIT DIFFS = %llu -> %s\n", g_total_diffs, g_total_diffs == 0 ? "PASS (0-ULP BIT-EXACT!)" : "FAIL!");
     return (g_total_diffs == 0) ? 0 : 1;

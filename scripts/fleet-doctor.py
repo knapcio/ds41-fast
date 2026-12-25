@@ -228,10 +228,11 @@ def check_roce_counters(sys_ib_dir: Path) -> Dict[str, Any]:
     }
 
 
-def validate_ds41expb_header(path: Path) -> Tuple[bool, str]:
+def validate_ds41expb_header(path: Path, want_rank: int, want_world: int) -> Tuple[bool, str]:
     try:
         with path.open("rb") as fh:
             hdr = fh.read(DS41EXPB_HEADER_MIN_BYTES)
+        file_bytes = path.stat().st_size
     except OSError as exc:
         return False, f"read error: {exc}"
     if len(hdr) < DS41EXPB_HEADER_MIN_BYTES:
@@ -244,9 +245,14 @@ def validate_ds41expb_header(path: Path) -> Tuple[bool, str]:
         return False, f"invalid version {version}"
     if world_size == 0 or rank >= world_size:
         return False, f"invalid rank/world_size ({rank}/{world_size})"
+    if (rank, world_size) != (want_rank, want_world):
+        return False, f"made for rank {rank} of {world_size}, expected rank {want_rank} of {want_world}"
     (data_offset,) = struct.unpack("<Q", hdr[112:120])
+    (total_bytes,) = struct.unpack("<Q", hdr[120:128])
     if data_offset < DS41EXPB_MIN_DATA_OFFSET or (data_offset % 4096) != 0:
         return False, f"unexpected data_offset={data_offset} (expected >= {DS41EXPB_MIN_DATA_OFFSET}, 4 KiB aligned)"
+    if file_bytes != total_bytes:
+        return False, f"file has {file_bytes} B, header says {total_bytes} B"
     return True, (
         f"DS41EXPB v{version} rank={rank}/{world_size} "
         f"flags=0x{flags:x} data_offset={data_offset}"
@@ -282,12 +288,12 @@ def check_pack_presence(
         }
         if not ds41_file.is_file():
             problems.append(f"missing {ds41_file.name}")
-        if world_size == 2:
+        if world_size in (1, 2):
             entry["experts_exists"] = exp_file.is_file()
             if not exp_file.is_file():
-                problems.append(f"missing {exp_file.name} (required for TP=2 offload)")
+                problems.append(f"missing {exp_file.name} (one and two nodes read their experts from it)")
             else:
-                ok_hdr, msg = validate_ds41expb_header(exp_file)
+                ok_hdr, msg = validate_ds41expb_header(exp_file, r, world_size)
                 entry["experts_header_ok"] = ok_hdr
                 entry["experts_header"] = msg
                 if not ok_hdr:

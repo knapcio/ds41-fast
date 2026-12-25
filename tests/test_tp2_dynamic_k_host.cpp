@@ -4,7 +4,7 @@
 //
 // Verifies:
 //   1. Calibrated GB10 TP=2 physics defaults (`nvme_bw_gbs = 11.4`,
-//      `dense_attn_base_ms = 0.72`) and full 6-step `kLadder = {5,4,3,2,1,0}`
+//      0.72 ms per layer without the experts) and full 6-step `kLadder = {5,4,3,2,1,0}`
 //      (able to choose K=4 and K=2 smoothly on Prose!).
 //   2. Geometric-MLE acceptance inversion in `DynamicKGovernor::observe_step()`
 //      (fixes the severe raw `acc/K` underestimation bug across both C=1 and
@@ -21,6 +21,7 @@
 
 #include "ds41_c1_adaptive_depth.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
+#include "ds41_profiled_budget.hpp"
 #include "ds41_spec.hpp"
 #include "ds41_tp2_dynamic_k.hpp"
 #include "ds41_tp3_cost_scale.hpp"
@@ -78,7 +79,7 @@ void test_defaults_and_full_k_ladder() {
 
     DynamicKConfig cfg{};
     CHECK(std::fabs(cfg.nvme_bw_gbs - 11.4) < 1e-9);
-    CHECK(std::fabs(cfg.dense_attn_base_ms - 0.72) < 1e-9);
+    CHECK(std::fabs(cfg.prices.lone.layer_ms - 0.72) < 1e-9);
     CHECK(DynamicKConfig::kLadder.size() == 6u);
     CHECK(DynamicKConfig::kLadder[0] == 5u);
     CHECK(DynamicKConfig::kLadder[1] == 4u);
@@ -261,6 +262,8 @@ void test_tp2_nvme_aware_tree_cost_v2() {
     CHECK(std::fabs(c_ovr.sibling_ms - 6.25) < 1e-6);
     const auto c_ovr_cold = c_ovr.with_tp2_p_cold(0.10);
     CHECK(std::fabs(c_ovr_cold.sibling_ms - 6.25) < 1e-6);
+    // Three and four nodes keep their limit of 5 ms, so there this value stays without effect.
+    CHECK(ds41::c1::TreeCostV2Config::from_env({}, 4).sibling_ms == tp4.sibling_ms);
     unsetenv("DS41_C1_TREE_V2_SIBLING_MS");
 
     // Opt-out DS41_TP2_COST_SCALE=0 disables TP=2 scale cleanly
@@ -470,10 +473,10 @@ void test_offload_cost_scale_one_and_two_ranks() {
     const auto g2 = DynamicKConfig::for_world(2);
     const DynamicKConfig def{};
     CHECK(g2.expert_slot_bytes == def.expert_slot_bytes && g2.min_layer_cap == def.min_layer_cap);
-    CHECK(g2.dense_attn_base_ms == def.dense_attn_base_ms && g2.init_p_cold == def.init_p_cold);
+    CHECK(g2.prices.lone.layer_ms == def.prices.lone.layer_ms && g2.init_p_cold == def.init_p_cold);
     CHECK(g1.expert_slot_bytes == 2ULL * g2.expert_slot_bytes);
     CHECK(g1.min_layer_cap == 72u && g1.avg_resident_cap == 130u);
-    CHECK(std::fabs(g1.dense_attn_base_ms - 0.72 * 2.65 / 1.55) < 1e-9);
+    CHECK(std::fabs(g1.prices.lone.layer_ms - 0.72 * 2.65 / 1.55) < 1e-9);
     CHECK(g1.init_p_cold == cost::offload_scale(1).init_p_cold);
 }
 
@@ -796,6 +799,85 @@ void test_lone_request_depth_cap() {
     CHECK(lone_request_depth_cap(d, 4u, true) == 5);
 }
 
+// DS41_OFFLOAD_ROW_PLAN: one price table for all planners, and the row budget on the knapsack's prices.
+void test_row_plan() {
+    std::printf("[Test 3i] One price table for the planners and the row budget...\n");
+    namespace price = ds41::offload_price;
+    const char* kEnv = "DS41_OFFLOAD_ROW_PLAN";
+    unsetenv(kEnv);
+    CHECK(price::row_plan_from_env(1) == 0u && price::row_plan_from_env(2) == 0u);
+    for (const char* bad : {"", "x", "-1", "16", "3x"}) {
+        setenv(kEnv, bad, 1);
+        CHECK(price::row_plan_from_env(1) == 0u && price::row_plan_from_env(2) == 0u);
+    }
+    setenv(kEnv, "6", 1);
+    CHECK(price::row_plan_from_env(1) == 6u && price::row_plan_from_env(2) == 6u);
+    CHECK(price::row_plan_from_env(3) == 0u && price::row_plan_from_env(4) == 0u); // no experts on NVMe
+    unsetenv(kEnv);
+
+    // Bit 8: many requests do not plan past eight rows. Never less than the requests, and only on one rank.
+    for (uint32_t c = 1u; c <= 16u; ++c) for (unsigned plan = 0u; plan <= 15u; ++plan) for (uint32_t split : {0u, 8u, 12u, 13u}) {
+        const uint32_t got = price::planned_row_limit(1, plan, c, split);
+        const bool narrow = (plan & 8u) != 0u && c > 6u && c <= split;
+        CHECK(got == (narrow ? std::max(8u, c) : split));
+        CHECK(got <= split && (c > split || got >= c));
+        for (int w : {2, 3, 4}) CHECK(price::planned_row_limit(w, plan, c, split) == split);
+    }
+
+    // Two ranks keep their prices with any plan. One rank keeps the former ones without bit 1, and a lone request always.
+    const auto same = [](const price::StepPrice& a, const price::StepPrice& b) {
+        return a.layer_ms == b.layer_ms && a.row_ms == b.row_ms && a.draft_pass_ms == b.draft_pass_ms &&
+               a.draft_depth_ms == b.draft_depth_ms && a.draft_token_ms == b.draft_token_ms &&
+               a.read_share == b.read_share && a.read_skew == b.read_skew && a.score_skew == b.score_skew;
+    };
+    const price::PlannerPrices former{};
+    CHECK(former.lone.layer_ms == 0.72 && former.uniform.score_skew == 0.06 && former.uniform.read_skew == 0.0);
+    CHECK(former.each.layer_ms == 0.62 && former.each.read_skew == 0.08 && former.each.score_skew == 0.0);
+    CHECK(former.each.row_ms == 0.008 && std::fabs(former.each.draft_ms(8u, 5u) - 9.0) < 1e-12);
+    CHECK(former.each.draft_ms(0u, 5u) == 0.0 && former.each.draft_ms(8u, 0u) == 0.0);
+    for (unsigned plan = 0u; plan <= 15u; ++plan) {
+        const auto two = price::for_world(2, plan), one = price::for_world(1, plan);
+        CHECK(same(two.lone, former.lone) && same(two.uniform, former.uniform) && same(two.each, former.each));
+        CHECK(std::fabs(one.lone.layer_ms - 0.72 * 2.65 / 1.55) < 1e-9 && one.lone.score_skew == 0.06);
+        const bool group = (plan & price::kGroupPrices) != 0u;
+        CHECK(same(one.each, group ? price::kOneRankGroup : former.each));
+        CHECK(same(one.uniform, group ? price::kOneRankGroup : one.lone));
+    }
+
+    // The row budget on these prices: never more rows than allowed, the best drafts first, no row that does not pay.
+    for (const char* plan_env : {"0", "7"}) for (const int world : {1, 2}) for (const uint32_t c : {2u, 4u, 8u}) for (const double pc : {0.02, 0.2, 0.4}) {
+        setenv(kEnv, plan_env, 1);
+        auto cfg = DynamicKConfig::for_world(world);
+        unsetenv(kEnv);
+        CHECK(cfg.row_plan == static_cast<unsigned>(plan_env[0] - '0'));
+        cfg.split_row_limit = 12u;
+        cfg.min_layer_cap   = 102u;
+        DynamicKGovernor gov(cfg);
+        gov.set_observed_p_cold(pc);
+        const auto cost = gov.row_cost(c, 5u);
+        CHECK(std::fabs(cost.step_ms(static_cast<int>(c), static_cast<int>(c), 0, 0.0f) -
+                        (gov.ver_ms_at(c, c) + cfg.prices.each.draft_ms(c, 5u))) < 1e-3);
+        for (int limit = static_cast<int>(c); limit <= 12; ++limit) {
+            const auto rows_for = [&](float p) {
+                std::vector<std::vector<float>> surv(c);
+                for (auto& s : surv) for (int d = 0; d < 5; ++d) s.push_back(std::pow(p, static_cast<float>(d + 1)));
+                surv[c - 1u].assign(5u, 0.999f); // one request copies: its drafts come first
+                const auto plan = ds41::profiled_budget::plan(surv, 5, limit, 0.0f, 3u, cost);
+                int sum = static_cast<int>(c);
+                for (const int k : plan.drafts) sum += k;
+                CHECK(sum == plan.rows && plan.rows <= limit);
+                CHECK(plan.drafts[c - 1u] == std::min(5, plan.rows - static_cast<int>(c)) || p >= 0.999f);
+                return plan.rows;
+            };
+            const int weak = rows_for(0.05f), strong = rows_for(0.99f);
+            CHECK(weak <= strong);
+            // At the prices of one rank a draft that is all but certain always pays.
+            if (world == 1 && cfg.row_plan == 7u) CHECK(strong == limit);
+            CHECK(weak <= static_cast<int>(c) + 5);
+        }
+    }
+}
+
 void test_engine_wiring_contracts() {
     std::printf("[Test 4] Engine source wiring checks (12_step_tp4.cuh & 14_c_api.cuh)...\n");
 
@@ -822,7 +904,8 @@ void test_engine_wiring_contracts() {
     CHECK(!after_probe("no such line"));
     CHECK(after_probe("target_ks = slot_k_caps;"));
     // Exactly one row: no wide copy, no pruning, no dead row and no suffix chain for the probe
-    CHECK(after_probe("(adapt_wide_step && !is_tp2_probe(sds)"));
+    CHECK(after_probe("const int wide_query_cap = is_tp2_probe(sds) ? k_slot"));
+    CHECK(after_probe("is_tp2_probe(sds) ? k_slot : std::max<int>(0, draft_room)")); // the indexed copy of one stream
     CHECK(after_probe("if (is_tp2_probe(dec_slots[i])) pruned_ks[i] = std::max(pruned_ks[i], 1);"));
     CHECK(after_probe("if (is_tp2_probe(sds)) dr_cfg.min_live_drafts = std::max(dr_cfg.min_live_drafts, 1u);"));
     CHECK(after_probe("if (is_tp2_probe(sds)) continue;"));
@@ -833,6 +916,8 @@ void test_engine_wiring_contracts() {
     CHECK(e12.find("if (is_tp2_probe(sds)) continue;") < e12.find("sds.k_slot = sds.k_neural + added;"));
     // Live deterministic p_cold fed to step_tree_cost_v2
     CHECK(e12.find("with_tp2_p_cold(engine->tp2_dynamic_k.p_cold_ewma())") != std::string::npos);
+    // Exact token or block verification: the text of a seed depends on the depth, so the governor stays out
+    CHECK(e12.find("engine->tp2_dynamic_k_active && !any_exact_bv_elig;") != std::string::npos);
     // Exact per-stream rejects passed into observe_step
     CHECK(e12.find("tp2_step_reject_reqs") != std::string::npos);
     // Startup wiring in 14_c_api.cuh: live avg_resident_cap + TP=2 TreeCostV2 + adaptive dead_rows_tau
@@ -858,8 +943,14 @@ void test_engine_wiring_contracts() {
     CHECK(e12.find("tp2_k_cap = static_cast<int>(tp2_k_dec.chosen_k)") == std::string::npos);
     // The split decode limit reaches both planners at startup and on every step, and the row limit of the step
     CHECK(e14.find("dk_cfg.split_row_limit = eng->tp4_runtime.tp2_split_decode_row_limit();") != std::string::npos);
-    CHECK(e12.find("tp2_split_rows = engine->tp4_runtime.tp2_split_decode_row_limit();") != std::string::npos);
+    CHECK(e12.find("static_cast<uint32_t>(active_decode), engine->tp4_runtime.tp2_split_decode_row_limit());") != std::string::npos);
     CHECK(e12.find("verify_limit = ds41::tp2::keep_inside_split_limit(") != std::string::npos);
+    // Deep drafts: only behind the knapsack's plan, never in a probe step, and only when the row budget prunes them
+    CHECK(after_probe("knapsack_applied && tp2_probe_idx < 0 && max_spec_k_cap > 0 &&"));
+    CHECK(after_probe("profiled_budget_step && conf_gate_on_step && engine->adaptive_k_enabled;"));
+    CHECK(e12.find("int draft_row_limit = verify_limit;") < e12.find("target_ks = slot_k_caps;"));
+    CHECK(after_probe("const int draft_room = draft_row_limit - total_verify_rows - root_rows;"));
+    CHECK(after_probe("cg_surv_probs, max_spec_k_cap, std::min(max_rows_cap, pcfg.max_rows), mean_ctx,"));
 }
 
 } // namespace
@@ -874,6 +965,7 @@ int main() {
     test_k0_probe();
     test_k0_probe_survives_knapsack();
     test_lone_request_depth_cap();
+    test_row_plan();
     test_engine_wiring_contracts();
 
     if (g_failures != 0) {

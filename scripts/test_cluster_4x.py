@@ -474,6 +474,8 @@ class LauncherTests(unittest.TestCase):
 
     def test_limits(self):
         self.invoke(DS41_PEERS="0.0.0.0:1,192.0.2.2:1,192.0.2.3:1,192.0.2.4:1", reject="DS41_PEERS")
+        for port, reject in ((65432, None), (65433, "ports up to 103 above it")): # other ranks may use any port
+            self.invoke(DS41_PEERS=f"10.0.0.1:{port},10.0.0.2:65535,10.0.0.3:1,10.0.0.4:1", reject=reject)
         self.invoke(DS41_ENGRAM_SAFETY_FLOOR_MIB="3071", reject="SAFETY_FLOOR_MIB")
         self.invoke(DS41_KV_TOKENS="1024", DS41_MAX_MODEL_LEN="1024")
         for key, upper in (("DS41_KV_TOKENS", 33554432), ("DS41_MAX_MODEL_LEN", 1048576)):

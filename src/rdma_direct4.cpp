@@ -838,18 +838,6 @@ struct DualRailRoceLink::RailState {
     }
 };
 
-static int resolve_rdma_setup_timeout_ms() noexcept {
-    int timeout_ms = 180000; // 180s default setup budget across accept + QP exchange + ready barrier
-    if (const char* env = std::getenv("DS41_RDMA_SETUP_TIMEOUT_MS")) {
-        char* end = nullptr;
-        const long v = std::strtol(env, &end, 10);
-        if (end && end != env && *end == '\0' && v >= 1000L && v <= 600000L) {
-            timeout_ms = static_cast<int>(v);
-        }
-    }
-    return timeout_ms;
-}
-
 static int remaining_setup_ms(std::chrono::steady_clock::time_point deadline) noexcept {
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline) return 0;
@@ -1080,7 +1068,7 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
     }
 
     const auto setup_deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(resolve_rdma_setup_timeout_ms());
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(rdma_setup_timeout_ms());
     int sock = tcp_open(cfg, setup_deadline);
     if (sock < 0) {
         disconnect();

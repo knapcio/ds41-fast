@@ -774,7 +774,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
     // Persistent projections (DS41_PREFILL_DENSE_PERSIST). stream_ runs one of them at a time, so they
     // share one counter buffer.
     namespace dense_p = ds41::prefill_dense_p;
-    const dense_p::Ctx dense = dense_p::make_ctx(d_pp_dense_ctr_, sm_count_);
+    const dense_p::Ctx dense = dense_p::make_ctx(d_pp_dense_ctr_, sm_count_, W);
 
     auto run_mb_qkv_pack_cqsp64 = [&](const PairedMbView& mb, int L, const int32_t* dev_pos) -> bool {
         if (mb.m_sp <= 0) return true;

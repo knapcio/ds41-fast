@@ -256,10 +256,12 @@
 1 ds41_prefill_cqsp64_enc.cuh: M < 16
 1 ds41_prefill_cqsp64_enc.cuh: M < ds41::kSwaWindow
 1 ds41_prefill_cqsp64_enc.cuh: M <= ds41::kSwaWindow
+1 ds41_prefill_cqsp64_enc.cuh: M >= kOneRankMinRows
 1 ds41_prefill_cqsp64_enc.cuh: M_sp < 256
 1 ds41_prefill_cqsp64_enc.cuh: M_sp >= 2048
 1 ds41_prefill_cqsp64_enc.cuh: kCqsp64KvPageTokens = 64
 2 ds41_prefill_cqsp64_enc.cuh: kMaxE4m3Bf2 = 0
+1 ds41_prefill_cqsp64_enc.cuh: kOneRankMinRows = 1025
 1 ds41_prefill_ctrl.hpp: kBurstMaxBytes = 2
 1 ds41_prefill_cyclic4_ced.cuh: kCyclic3MinRows = 500
 4 ds41_prefill_dense_persist.cuh: 16 < rows

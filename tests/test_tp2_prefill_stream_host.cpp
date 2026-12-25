@@ -63,7 +63,7 @@ public:
     bool wait_cqes(uint32_t want, bool, std::vector<UringCqe>& out, NvmeFaultCode& fault) override {
         out.clear();
         fault = NvmeFaultCode::None;
-        while (out.size() < want && !flying_.empty()) land(out);
+        while (out.size() < want && flying_.size() > stuck) land(out);
         return true;
     }
     size_t in_flight() const { return flying_.size(); }
@@ -239,6 +239,40 @@ void a_failed_read_ends_the_sweep() {
     }
 }
 
+// After a failed read that nobody needed, the stream starts from the beginning and reads the right bytes.
+void a_reset_takes_back_a_failed_read() {
+    for (const bool thread : {false, true}) for (const bool hook : {false, true}) for (int late = 0; late < 2; ++late) {
+        Rig rig(8u, 15u, thread);
+        const auto read = [&](int layer, const std::vector<uint16_t>& eids) {
+            const auto n = static_cast<uint32_t>(eids.size());
+            rig.stream.begin_layer(layer, eids);
+            if (rig.stream.next_wave(0u, {n, n}) != n) return false;
+            for (const uint16_t e : eids) CHECK(holds(rig.stream.slot_ref(layer, e), static_cast<uint32_t>(layer), e));
+            const uint64_t id = rig.stream.next_id();
+            CHECK(rig.stream.launched(id, 0u, n, {}, [] { return true; }));
+            rig.gpu_done.store(id);
+            return true;
+        };
+        if (late) CHECK(read(1, {4, 5}) && rig.stream.reset()); // also without a failure
+        if (hook) rig.stream.fail_next_read();
+        else      rig.drive->fail_after.store(3);
+        CHECK(!read(2, {1, 2, 3, 9}) && rig.stream.failed());
+        CHECK(rig.stream.reset() && !rig.stream.failed() && rig.drive->in_flight() == 0u && !rig.engine.is_faulted());
+        for (const uint16_t e : {1, 2, 3, 9}) CHECK(rig.stream.slot_ref(2, e) == nullptr);
+        for (int layer = 3; layer < 9; ++layer) CHECK(read(layer, {1, 2, 3, 9, 20, 21, 22, 23}));
+        CHECK(rig.stream.finish_reads() && rig.stream.drain());
+    }
+    // The ring is dead, or a read does not come back: the drive may still write, so the stream stays failed.
+    for (const bool stuck : {false, true}) {
+        Rig rig(8u, 16u, false, 4u, /*timeout_ms=*/30u);
+        rig.drive->stuck = stuck;
+        rig.stream.begin_layer(0, {1, 2});
+        rig.stream.pump();
+        if (!stuck) rig.engine.force_fault(NvmeFaultCode::IoError);
+        CHECK(!rig.stream.reset() && rig.stream.failed() && !rig.stream.reset() && !rig.stream.drain());
+    }
+}
+
 // A read ahead that no layer takes fails after the last wave. The prefill has to see it before it ends.
 void a_failed_unused_read_fails_the_prefill() {
     for (const bool thread : {false, true}) for (const bool hook : {false, true}) {
@@ -254,6 +288,8 @@ void a_failed_unused_read_fails_the_prefill() {
         }
         rig.stream.begin_layer(39, {}); // every expert of layer 39 is resident
         CHECK(!rig.stream.finish_reads() && rig.stream.failed() && rig.stream.ready());
+        rig.stream.shutdown(); // the next start of the runtime may do without the stream
+        CHECK(!rig.stream.failed() && !rig.stream.ready());
     }
 }
 
@@ -287,6 +323,35 @@ void a_dropped_guess_stops_reading() {
     rig.gpu_done.store(1u);
     rig.stream.begin_layer(2, {50});
     CHECK(rig.stream.next_wave(0u, {1u, 1u}) == 1u && holds(rig.stream.slot_ref(2, 50), 2u, 50u));
+}
+
+// The same layer again while the GPU still reads the slots of its last wave: they come back, so every expert is read again.
+void the_same_layer_twice_reads_twice() {
+    for (const bool thread : {false, true}) for (const bool gpu_done : {false, true}) {
+        Rig rig(8u, 12u, thread);
+        for (uint64_t pass = 1u; pass <= 2u; ++pass) {
+            if (gpu_done) rig.gpu_done.store(pass - 1u); // done, but the reader may not have seen it yet
+            rig.stream.begin_layer(3, {4, 5});
+            if (!gpu_done && pass == 2u) {
+                CHECK(rig.stream.slot_ref(3, 4) == nullptr);
+                rig.gpu_done.store(1u);
+            }
+            CHECK(rig.stream.next_wave(0u, {2u, 2u}) == 2u);
+            CHECK(holds(rig.stream.slot_ref(3, 4), 3u, 4u) && holds(rig.stream.slot_ref(3, 5), 3u, 5u));
+            CHECK(rig.stream.launched(pass, 0u, 2u, {}, [] { return true; }));
+        }
+        CHECK(rig.stream.stats().read == 4u);
+    }
+}
+
+// The event behind a wave could not be recorded. Nothing waits for that wave.
+void a_wave_without_an_event_fails_at_once() {
+    Rig rig(8u, 13u, true);
+    rig.stream.begin_layer(0, {1});
+    CHECK(rig.stream.next_wave(0u, {1u, 1u}) == 1u);
+    const uint64_t t0 = steady_now_ns();
+    CHECK(!rig.stream.launched(1u, 0u, 1u, {}, [] { return false; }));
+    CHECK(!rig.stream.drain() && rig.stream.failed() && steady_now_ns() - t0 < 5000000000ULL);
 }
 
 // One read never lands while others keep landing.
@@ -332,9 +397,12 @@ int main() {
         g_slot = slot;
         a_right_guess_is_read_once();
         a_failed_read_ends_the_sweep();
+        a_reset_takes_back_a_failed_read();
         a_failed_unused_read_fails_the_prefill();
         the_end_of_a_prefill_waits_for_the_drive_only();
         a_dropped_guess_stops_reading();
+        the_same_layer_twice_reads_twice();
+        a_wave_without_an_event_fails_at_once();
         a_stuck_read_does_not_hide_behind_others();
         for (uint32_t seed = 1u; seed <= 24u; ++seed) random_layers(seed, 6u + seed, false);
         for (uint32_t seed = 1u; seed <= 8u; ++seed) random_layers(100u + seed, 8u + 3u * seed, true);

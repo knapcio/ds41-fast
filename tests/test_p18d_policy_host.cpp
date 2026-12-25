@@ -7,6 +7,7 @@
 
 #include "ds41_prefill_cqsp64_enc.cuh"
 #include "ds41_prefill_tma.cuh"
+#include "ds41_tp_layout.hpp"
 
 #include <cassert>
 #include <cstdio>
@@ -61,6 +62,32 @@ int main() {
     // 6. Mode 2 forces HalfRegQ Q=4 on deep ctx CSA2+SWA as well
     assert(select_cqsp64_qtiled_plan(2, 4096, true, true, true, 114688, false, true) == Cqsp64QtiledPlan::HalfRegQQ4Csa2);
     assert(select_cqsp64_qtiled_plan(2, 1024, true, true, true, 114688, false, true) == Cqsp64QtiledPlan::HalfRegQQ4Csa2);
+
+    // One rank: whole encoder chunks of one contiguous slot, if the scratch row holds the top-k rows and the window keys
+    static_assert(kOneRankScratchRowBytes == 512 * 4 + 528);
+    constexpr size_t mid = 8192 * 2; // d_o_mid_local_ of one rank
+    static_assert(ds41::tp::attn_shard(0, 1).heads == kCqsp64HeadsAll && size_t(ds41::tp::attn_shard(0, 1).o_mid) * 2 == mid);
+    for (int L = 0; L < 40; ++L) assert(one_rank_token_owner(64, L, 16384, 16384, 0, mid) == (L < 20));
+    assert( one_rank_token_owner(64, 2,  1025,  1025, 114688, mid));
+    assert(!one_rank_token_owner(64, 2,  1024,  1024, 0,  mid)); // batch-invariant path
+    assert(!one_rank_token_owner(64, 2, 16384,  1025, 0,  mid)); // trimmed rows
+    assert(!one_rank_token_owner(64, 2, 16384, 16384, -1, mid)); // several slots or a fork
+    assert(!one_rank_token_owner(64, 2, 16384, 16384, 0,  kOneRankScratchRowBytes - 1));
+    for (int W = 2; W <= 4; ++W) for (int R = 0; R < W; ++R)
+        assert(!one_rank_token_owner(ds41::tp::attn_shard(R, W).heads, 2, 16384, 16384, 0, mid));
+
+    // At the flash attention: every state that the kernel does not handle goes to p15k, alone and with any other
+    {
+        const auto state = [](unsigned b) {
+            OneRankFlashState s;
+            s.p15k = !(b & 1); s.keys_ready = !(b & 2); s.split = b & 4; s.other_left = b & 8; s.bf16_out = b & 16; s.rope_q_left = b & 32;
+            return s;
+        };
+        for (unsigned b = 0; b < 64; ++b) assert(one_rank_flash_ok(state(b)) == ((b & 31) == 0));
+        static_assert(!one_rank_flash_ok(OneRankFlashState{}));                       // nothing known: p15k
+        static_assert( one_rank_flash_ok({true, true, false, false}) && one_rank_flash_ok({true, true, false, true}));
+        static_assert(sizeof(OneRankFlashState) == 6, "new state: say in one_rank_flash_ok() whether it is handled, and test it here");
+    }
 
     // 7. TMA wq_a+wkv shape gates
     assert( should_use_tma_for_shape(TmaShapeKind::WqAWkv, 1,  1024, 1792, 5120));

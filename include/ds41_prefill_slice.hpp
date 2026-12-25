@@ -632,6 +632,10 @@ inline constexpr int kCedL20MaxTail   = 2560;
 inline constexpr int ced_l20_tail_cutoff(bool ced_exact_trim) noexcept {
     return ced_exact_trim ? kCedL20ExactTail : kCedL20MaxTail;
 }
+// The last rows of a prompt that run in L20..L39: all of them without CED.
+inline constexpr int decoder_window(bool ced_active, bool ced_exact_trim) noexcept {
+    return ced_active ? ced_l20_tail_cutoff(ced_exact_trim) : 1 << 30;
+}
 inline constexpr bool has_decoder_tail(const Chunk& k) noexcept {
     return !k.ced_active || k.last || k.next_rows < ced_l20_tail_cutoff(k.ced_exact_trim);
 }

@@ -80,7 +80,7 @@ struct TreeCostV2Config {
     // Limits of the prices. One rank needs wider ones: with many misses its nine-row step passes 250 ms,
     // where a cut-off table would call the last rows free, and it can emit less than 20 tokens/s.
     double max_step_ms() const noexcept { return offload_world == 1 ? 600.0 : 250.0; }
-    double max_row_ms() const noexcept { return offload_world == 1 ? 40.0 : 20.0; }
+    double max_row_ms() const noexcept { return offload_world == 1 ? 40.0 : offload_world == 2 ? 20.0 : 5.0; }
     double default_min_tps() const noexcept { return offload_world == 1 ? 5.0 : kDefaultMinTps; }
 
     static int64_t quant_us(double ms) noexcept {
@@ -397,8 +397,10 @@ struct TreePlantIdTable {
     static constexpr int kMaxM = TreeCostV2Config::kMaxM;
     double   t_ms[kMaxM + 1]      = {0.0, 21.00, 23.42, 25.89, 27.78, 29.85, 31.77, 33.59, 34.87, 38.50};
     uint64_t obs_count[kMaxM + 1] = {};
+    double   max_ms               = TreeCostV2Config{}.max_step_ms(); // the limit of the seeded table
 
     void seed(const TreeCostV2Config& cfg) noexcept {
+        max_ms = cfg.max_step_ms();
         for (int i = 0; i <= kMaxM; ++i) {
             t_ms[i] = cfg.step_ms[i];
             obs_count[i] = 0u;
@@ -409,8 +411,8 @@ struct TreePlantIdTable {
         if (m_prim < 1 || m_prim > kMaxM) return false;
         if (!std::isfinite(wall_ms) || wall_ms <= 0.0) return false;
         const double cur = t_ms[m_prim];
-        const double abs_c = std::clamp(wall_ms, 5.0, 250.0);
-        const double safe = std::clamp(abs_c, std::max(5.0, cur * 0.50), std::min(250.0, cur * 2.00));
+        const double abs_c = std::clamp(wall_ms, 5.0, max_ms);
+        const double safe = std::clamp(abs_c, std::max(5.0, cur * 0.50), std::min(max_ms, cur * 2.00));
         const double a = std::clamp(alpha, 0.01, 0.50);
         const double upd = (1.0 - a) * cur + a * safe;
         const double delta = upd - cur;
@@ -420,7 +422,7 @@ struct TreePlantIdTable {
             const double shift = 0.5 * delta;
             for (int m = 1; m <= kMaxM; ++m) {
                 if (m != m_prim && obs_count[m] == 0u) {
-                    t_ms[m] = std::clamp(t_ms[m] + shift, 5.0, 250.0);
+                    t_ms[m] = std::clamp(t_ms[m] + shift, 5.0, max_ms);
                 }
             }
         }
@@ -428,7 +430,7 @@ struct TreePlantIdTable {
         for (int m = m_prim + 1; m <= kMaxM; ++m) {
             const double min_next = (obs_count[m] == 0u) ? (t_ms[m - 1] + 0.25) : t_ms[m - 1];
             if (t_ms[m] < min_next) {
-                t_ms[m] = std::min(250.0, min_next);
+                t_ms[m] = std::min(max_ms, min_next);
             }
         }
         for (int m = m_prim - 1; m >= 1; --m) {

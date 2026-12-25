@@ -670,13 +670,26 @@ void test_experts_file(const CompactSlotLayout& l) {
     CHECK(!header_ok([&](Ds41ExpbHeader& h) { h.blob_stride_bytes = l.raw.slot_bytes; }));
     CHECK(!header_ok([](Ds41ExpbHeader& h) { h.off_w2_weight += 4096u; }));
 
-    // A damaged source gives no file.
+    // A damaged source gives no file. First a table whose first entry points to the second expert, with its digest.
+    CHECK(::unlink((out + name).c_str()) == 0);
+    {
+        constexpr size_t kAt = kExpbHeaderBytes + offsetof(Ds41ExpbEntry, byte_offset);
+        constexpr size_t kLen = sizeof(Ds41ExpbEntry) - offsetof(Ds41ExpbEntry, byte_offset);
+        const auto put = [&](const std::string& bytes) {
+            std::fstream f(src + name, std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp(static_cast<std::streamoff>(kAt));
+            f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        };
+        put(before.substr(kAt + sizeof(Ds41ExpbEntry), kLen));
+        CHECK(convert() != 0 && ::access((out + name).c_str(), F_OK) != 0);
+        CHECK(file_bytes(dir + "/log").find("offset/size mismatch") != std::string::npos);
+        put(before.substr(kAt, kLen));
+    }
     {
         std::fstream f(src + name, std::ios::in | std::ios::out | std::ios::binary);
         f.seekp(static_cast<std::streamoff>(kExpbMdtsBytes + l.raw.off_s2 + 11u));
         f.put('\x7E');
     }
-    CHECK(::unlink((out + name).c_str()) == 0);
     CHECK(convert() != 0 && ::access((out + name).c_str(), F_OK) != 0);
     CHECK(file_bytes(dir + "/log").find("the source is damaged") != std::string::npos);
     for (const char* f : {"/src/rank0.experts.bin", "/src/pack_manifest.json", "/out/rank0.experts.bin.partial",

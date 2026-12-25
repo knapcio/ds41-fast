@@ -764,16 +764,91 @@ static void test_wave_b2_source_wiring_invariants() {
     CHECK(dec_block.find("d_hot_ptrs_mut") != std::string::npos);
     CHECK(dec_block.find("d_hot_slots_mut") != std::string::npos);
     CHECK(dec_block.find("promo_cfg.overlap_on_aux") != std::string::npos);
-    CHECK(dec_block.find("launch_promote_and_discard(s_aux_)") != std::string::npos);
+    CHECK(dec_block.find("launch_promote_and_discard(promo_stream)") != std::string::npos);
     // This block is captured into a CUDA graph: it must not record the events that prefill synchronizes on.
     CHECK(dec_block.find("tp2_promo_ev_[0]") != std::string::npos);
     CHECK(dec_block.find("tp2_pf_bank_ev_") == std::string::npos);
     CHECK(dec_block.find("/*d_tok_cold_mask=*/nullptr") != std::string::npos);
 }
 
+// DS41_TP2_PROMO_STREAM: the promotions of a layer read the request state that the split of the next layer overwrites.
+// Everything that ends or drains a pass must know their stream.
+void test_promotion_stream_joins() {
+    namespace sp = ds41::tp2_split_moe;
+    CHECK(!sp::promo_stream_on(true, nullptr) && !sp::promo_stream_on(true, "0") && sp::promo_stream_on(true, "1"));
+    CHECK(!sp::promo_stream_on(false, "1")); // the proxy fills the slots itself, nothing runs beside the layer
+    CHECK(!sp::combine_tx_on(2, nullptr) && !sp::combine_tx_on(2, "0") && sp::combine_tx_on(2, "1") && !sp::combine_tx_on(1, "1"));
+
+    const std::string moe   = read_file_text("src/runtime/26_moe.cuh");
+    const std::string layer = read_file_text("src/runtime/27_layer_forward.cuh");
+    const std::string fwd   = read_file_text("src/runtime/29_decode_forward.cuh");
+    const std::string init  = read_file_text("src/runtime/22_init_lifecycle.cuh");
+    // In front of the split, of the prefill path and of everything else in the function that writes the request state.
+    const size_t fn    = moe.find("bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(");
+    const size_t join  = moe.find("if (!join_tp2_promo(err_out)) return false;", fn);
+    const size_t split = moe.find("launch_tp2_split_hot_cold_csr(", fn);
+    const size_t fork  = moe.find("if (late_join) tp2_promo_open_ = true;", fn);
+    CHECK(fn != std::string::npos && join < moe.find("if (use_decode_split) {", fn) && join < split && split < fork);
+    CHECK(fork < moe.find("if (!launch_promote_and_discard(promo_stream)", fn));
+    CHECK(moe.find("cudaStreamWaitEvent(s_promo_, tp2_promo_ev_[1], 0)", fn) < fork); // behind the router prediction
+    // DS41_TP2_COLD_BESIDE: open before the first work on the stream, fork behind the split and the router prediction, join
+    // in front of the shared expert, the combine and the promotions, and every cold launch on the stream of the fork.
+    CHECK(!sp::cold_beside_on(true, nullptr) && !sp::cold_beside_on(true, "0") && sp::cold_beside_on(true, "1") &&
+          !sp::cold_beside_on(false, "1"));
+    const size_t cold_open = moe.find("tp2_promo_open_ = true;", fn);
+    const size_t cold_fork = moe.find("cudaStreamWaitEvent(cold_stream, tp2_promo_ev_[3], 0)", fn);
+    const size_t cold_join = moe.find("if (tp2_cold_beside_ && !join_tp2_promo(err_out)) return false;", fn);
+    CHECK(split < moe.find("launch_offload_router_pred(", split) && moe.find("launch_offload_router_pred(", split) < cold_open);
+    CHECK(cold_open < cold_fork && cold_fork < moe.find("launch_tp2_decode_phase_a_hot_slots(", split));
+    CHECK(cold_join != std::string::npos && cold_join < moe.find("if (!finish_shared()) return false;", split) && cold_join < fork);
+    for (const char* launch : {"launch_tp2_decode_phase_b_cold_pipelined(", "launch_tp2_wait_cold(", "launch_tp2_decode_phase_b_cold("}) {
+        const size_t at = moe.find(launch, split);
+        CHECK(at != std::string::npos && cold_fork < at && at < cold_join);
+        const std::string args = moe.substr(at, moe.find("err_out))", at) - at);
+        CHECK(args.find("cold_stream") != std::string::npos && args.find("stream_,") == std::string::npos);
+    }
+    CHECK(init.find("(tp2_promo_late_ || tp2_cold_beside_) &&") != std::string::npos);
+    // The end of a graph segment and of an eager pass, and their error exits, join s_aux_ through this function.
+    const size_t rejoin = layer.find("bool Ds41Tp4Runtime::rejoin_aux_stream_checked(");
+    CHECK(rejoin != std::string::npos && layer.find("if (!join_tp2_promo(err_out)) return false;", rejoin) <
+                                             layer.find("return true;", rejoin));
+    CHECK(fwd.find("aux_stream_used_ || aux_stream_drain_failed_ || tp2_promo_open_") != std::string::npos);
+    CHECK(fwd.find("cudaStreamIsCapturing(s_promo_, &promo_cap)") != std::string::npos);
+    CHECK(fwd.find("promo_cap_err != cudaSuccess || promo_cap != cudaStreamCaptureStatusNone") != std::string::npos);
+    // Every list of streams that is drained has it.
+    int lists = 0;
+    for (const char* file : {"22_init_lifecycle", "27b_prefill_slice", "28_prefill_pingpong", "28c_tp1_layer_major",
+                             "28d_shared_prefill", "29_decode_forward"}) {
+        const std::string text = read_file_text((std::string("src/runtime/") + file + ".cuh").c_str());
+        const std::string head = "for (cudaStream_t s : {";
+        for (size_t at = text.find(head); at != std::string::npos; at = text.find(head, at + 1u)) {
+            const std::string list = text.substr(at, text.find('}', at) - at), body = text.substr(at, 300u);
+            if (list.find("s_aux_") == std::string::npos || body.find("cudaStreamSynchronize(s)") == std::string::npos) continue;
+            CHECK(list.find("s_promo_") != std::string::npos);
+            ++lists;
+        }
+    }
+    CHECK(lists >= 10);
+    CHECK(init.find("if (s_promo_ && cudaStreamSynchronize(s_promo_) != cudaSuccess) {") != std::string::npos);
+    CHECK(init.find("if (s_promo_ && cudaStreamSynchronize(s_promo_) != cudaSuccess) teardown_sync_lost = true;") != std::string::npos);
+    CHECK(init.find("(void)cudaStreamDestroy(s_promo_);") != std::string::npos);
+
+    // DS41_TP2_COMBINE_TX: the last block signals, on both ways out, and never without a buffer.
+    const std::string sp_src = read_file_text("include/ds41_tp2_split_moe.cuh");
+    const size_t k = sp_src.find("void rt_tp2_canonical_combine_f32_kernel(");
+    const size_t e = sp_src.find("// 11A.", k);
+    CHECK(k != std::string::npos && e != std::string::npos);
+    const std::string kernel = sp_src.substr(k, e - k);
+    const size_t arrive1 = kernel.find("tp2_combine_tx_arrive("), arrive2 = kernel.find("tp2_combine_tx_arrive(", arrive1 + 1u);
+    CHECK(kernel.find("if (d_moe_out == nullptr) return;") < arrive1 && arrive1 < kernel.find("evict_first_pol()"));
+    CHECK(arrive2 != std::string::npos && kernel.find("tp2_combine_tx_arrive(", arrive2 + 1u) == std::string::npos);
+    CHECK(arrive2 < kernel.find("if (discard_partials_l2) {"));
+}
+
 } // namespace
 
 int main() {
+    test_promotion_stream_joins();
     test_prefill_hot_slice_partitioning();
     test_prefill_hot_bank_interleaving_0ulp_parity();
     test_cuda_graph_monotonic_step_id();
