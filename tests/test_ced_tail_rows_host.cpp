@@ -140,6 +140,7 @@ void test_env() {
         const int want = v < 0 || v > ct::kAll ? ct::kDefaultMask : v;
         CHECK(ct::mask_from_env(1) == want && ct::mask_from_env(2) == want);
         CHECK(ct::mask_from_env(3) == 0 && ct::mask_from_env(4) == 0); // three and four nodes never change
+        CHECK(ct::mask_from_env(2, true) == 0 && ct::mask_from_env(1, true) == want); // DS41_PREFILL_SHARED
     }
     CHECK(unsetenv("DS41_CED_TAIL_ROWS") == 0);
 }
