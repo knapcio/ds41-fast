@@ -163,7 +163,7 @@
 1 29_decode_forward.cuh: M <= ds41::kPrefillBatchMaxRows
 1 29_decode_forward.cuh: M <= ds41::moe_tetris::kMaxTetrisM
 3 29_decode_forward.cuh: M <= ds41::pb_cert::kMaxSupportedM
-6 29_decode_forward.cuh: M <= kDecodeGraphMaxM
+7 29_decode_forward.cuh: M <= kDecodeGraphMaxM
 4 29_decode_forward.cuh: M > 1024
 1 29_decode_forward.cuh: M > 128
 1 29_decode_forward.cuh: M > kDecodeGraphMaxM
