@@ -2805,7 +2805,10 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
         }
     }
 
-    kv_pool_.vmm_drop_held_pages();
+    if (!kv_pool_.vmm_drop_held_pages()) {
+        if (err_out) *err_out = "The driver did not take back the memory pages held for later requests";
+        return false;
+    }
 
     if (!tp2_staging_slab_.alloc(
             static_cast<size_t>(tp2_staging_slots_) * static_cast<size_t>(slot_bytes),

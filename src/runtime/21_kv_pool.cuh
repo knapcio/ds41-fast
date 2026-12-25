@@ -118,10 +118,11 @@ struct Ds41KvPool::CudaVmmState final : public ds41::kv_vmm::VmmBackend {
         }
         return got;
     }
-    bool drop_held_pages() noexcept {
-        bool ok = true;
-        for (; !held.empty(); held.pop_back()) ok = DriverApi::get().release(held.back()) == CUDA_SUCCESS && ok;
-        return ok;
+    bool drop_held_pages() noexcept { // a page that the driver does not take back stays here for release_all
+        held.erase(std::remove_if(held.begin(), held.end(), [](CUmemGenericAllocationHandle h) {
+            return DriverApi::get().release(h) == CUDA_SUCCESS;
+        }), held.end());
+        return held.empty();
     }
 
     bool reserve_buffers(const ds41::kv_vmm::ElasticKvVmm& st) {
@@ -635,8 +636,9 @@ size_t Ds41KvPool::vmm_hold_pages(size_t bytes) noexcept {
     return vmm_enabled_ && vmm_cuda_ && !vmm_faulted_ ? vmm_cuda_->hold_pages(bytes) : 0u;
 }
 
-void Ds41KvPool::vmm_drop_held_pages() noexcept {
+bool Ds41KvPool::vmm_drop_held_pages() noexcept {
     if (vmm_cuda_ && !vmm_cuda_->drop_held_pages()) vmm_faulted_ = true;
+    return !vmm_faulted_;
 }
 
 size_t Ds41KvPool::vmm_held_pages() const noexcept { return vmm_cuda_ ? vmm_cuda_->held.size() : 0u; }

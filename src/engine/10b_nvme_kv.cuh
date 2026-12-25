@@ -967,7 +967,8 @@ inline bool nvme_kv_restore_and_vote_locked(ds41_engine_t* engine, const WireNvm
 // that follows treats it like any other donor. Returns false only on a fatal error.
 inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* prompt, size_t prompt_len,
                                          uint64_t req_ns_id, bool req_glp_active,
-                                         uint64_t req_prompt, uint64_t req_max_tok, uint64_t kv_pool_tokens) {
+                                         uint64_t req_prompt, uint64_t req_max_tok, uint64_t kv_pool_tokens,
+                                         ds41::kv_vmm::SlowGrows& grows) {
     auto& t = *engine->nvme_kv;
     t.writer.note_activity();
     if (t.reader.dead() || t.restores_off || static_cast<int64_t>(prompt_len) < t.cfg.min_tokens) return true;
@@ -1019,7 +1020,7 @@ inline bool nvme_kv_maybe_restore_locked(ds41_engine_t* engine, const int32_t* p
         if (engine->kv_vmm_enabled) {
             bool vmm_fatal = false;
             if (!ensure_kv_vmm_pages_lockstep_locked(
-                    engine, b.pages, ds41::kv_vmm::kForkReservePages, mem_slot, /*allow_evict=*/false, &vmm_fatal)) {
+                    engine, b.pages, ds41::kv_vmm::kForkReservePages, mem_slot, /*allow_evict=*/false, grows, &vmm_fatal)) {
                 if (vmm_fatal) return false;
                 const int32_t victim = engine->parked_mgr.select_lru_evict_slot(mem_slot);
                 if (victim < 0) return true; // skip NVMe restore cleanly above floor

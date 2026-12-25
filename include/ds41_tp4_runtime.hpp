@@ -1760,7 +1760,7 @@ public:
     // Dropped, they stay in the driver, which serves the next requests from them. Without them the kernel compacts
     // memory for every 2 MiB, 0.14 to 0.8 s each on a full node.
     size_t vmm_hold_pages(size_t bytes) noexcept;
-    void vmm_drop_held_pages() noexcept;
+    bool vmm_drop_held_pages() noexcept;
     size_t vmm_held_pages() const noexcept;
     bool vmm_validate_shrink_slabs(const std::vector<int32_t>& slabs) const noexcept;
     bool vmm_unmap_slabs(const std::vector<int32_t>& slabs, cudaStream_t stream = nullptr);
