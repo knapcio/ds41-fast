@@ -814,7 +814,7 @@ public:
     bool prestream_valid = false, nvme_faulted = false, quarantined = false, sp_world = false, refuse_loan = false;
 
     Stream main_, aux_;
-    cudaStream_t stream_ = &main_, s_aux_ = &aux_, s_mhc_ = nullptr, s_early_ = nullptr, s_w2_ = nullptr, comm_stream_ = nullptr;
+    cudaStream_t stream_ = &main_, s_aux_ = &aux_, s_mhc_ = nullptr, s_early_ = nullptr, s_promo_ = nullptr, s_w2_ = nullptr, comm_stream_ = nullptr;
     void* ev_hfd_upd_done_ = nullptr;
     bool initialized_ = true, nvme_offload_active_ = true, c1_moe_pdl_redasync_fatal_ = false, mhc_recovery_fatal_ = false,
          aux_stream_drain_failed_ = false, async_ckpt_faulted_ = false, hfd_upd_pending_ = false, forward_is_prefill_ = false,
