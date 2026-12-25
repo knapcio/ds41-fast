@@ -481,7 +481,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 
 | Variable | Built-in Default | Override / Notes |
 | :--- | :--- | :--- |
-| `DS41_PREFILL_CHUNK` | `16384` | Maximum prefill superbatch chunk size (automatically clamped to `8192` if `MemAvailable` is tight). |
+| `DS41_PREFILL_CHUNK` | `16384` | Maximum prefill superbatch chunk size (automatically clamped to `8192` on all nodes if `MemAvailable` is tight on one). |
 | `DS41_TP2_PREFILL_BANK0_PRESTREAM` | `0` | One and two nodes, NVMe expert offload: prefill reads only the missing experts that a chunk uses. `1` reads all missing experts of layers 0 to 36 for chunks of 1,024 tokens or more, before it is known which ones the chunk needs. That measured slower. Same value on both nodes, same output bits. |
 | `DS41_PREFILL_STREAM` | `1` | One and two nodes, NVMe expert offload: the two prefill banks are one pool of slots with its own reader thread. The drive keeps reading while the GPU computes, first what the layer needs, then what the next layer will probably need. `0` reads bank by bank, with the same output bits, and so does a server with fewer than four slots. With the stream, `DS41_TP2_PREFILL_BANK0_PRESTREAM` has no effect |
 | `DS41_PREFILL_STREAM_GUESS` | `1` | With the stream: reads an expert ahead once the router of the next layer, on a sample of up to 4,096 rows, sends that many of them to it. `0` reads only what is certain |

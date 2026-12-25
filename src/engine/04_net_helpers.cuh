@@ -92,21 +92,6 @@ bool send_all(int fd, const void* buf, size_t len) noexcept {
     return true;
 }
 
-bool recv_all(int fd, void* buf, size_t len) noexcept {
-    auto* p = static_cast<uint8_t*>(buf);
-    size_t got = 0;
-    while (got < len) {
-        ssize_t n = ::recv(fd, p + got, len - got, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (n == 0) return false;
-        got += static_cast<size_t>(n);
-    }
-    return true;
-}
-
 bool send_all_deadline(
     int fd,
     const void* buf,
@@ -229,6 +214,209 @@ inline bool star_allgather_deadline(
         if (!send_all_deadline(worker_fds[r], dst, all_bytes, deadline)) return fail(r);
     }
     return true;
+}
+
+// Limits of the other startup waits, so that a rank that hangs, or whose computer is gone, cannot keep the
+// others waiting without a word.
+inline constexpr int kStartupGreetingSec  = 10;  // a rank greets right after it has connected
+inline constexpr int kStartupConnectSec   = 180; // the ranks load their packs first, at different speeds
+inline constexpr int kStartupLinksSec     = 240; // setting up one RDMA link may take up to 180 s
+inline constexpr int kStartupExchangeSec  = 120; // memory registration and small allocations
+inline constexpr int kStartupAgreementSec = 900; // the KV pool, experts from the SSD and the Engram cache come first
+inline constexpr int kStartupNoteSec      = 30;  // a line in the log while a rank is awaited
+
+// recv_all_deadline() with a line in the log every `note_sec` while nothing comes, and the reason if it fails.
+inline bool recv_startup(
+    int rank,
+    int peer,
+    int fd,
+    void* buf,
+    size_t len,
+    std::chrono::steady_clock::time_point deadline,
+    const char* what,
+    int note_sec = kStartupNoteSec
+) noexcept {
+    using Clock = std::chrono::steady_clock;
+    const auto began = Clock::now();
+    const auto waited = [&]() noexcept {
+        return static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - began).count());
+    };
+    auto note = began + std::chrono::seconds(note_sec);
+    while (fd >= 0) {
+        const auto now = Clock::now();
+        if (now >= deadline) break;
+        if (now >= note) {
+            std::fprintf(stderr, "[ds41_engine] rank=%d %s: still waiting for rank %d (%lld s)\n", rank, what, peer, waited());
+            note = now + std::chrono::seconds(note_sec);
+        }
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(std::min(deadline, note) - now).count();
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        const int pr = ::poll(&pfd, 1, static_cast<int>(std::max<long long>(1, left)));
+        if (pr < 0 && errno != EINTR) break;
+        if (pr > 0) {
+            if (recv_all_deadline(fd, buf, len, deadline)) return true;
+            break;
+        }
+    }
+    const bool late = fd >= 0 && Clock::now() >= deadline;
+    std::fprintf(stderr, "[ds41_engine] rank=%d %s: rank %d %s after %lld s\n", rank, what, peer,
+                 late ? "did not answer: gave up" : "closed the connection", waited());
+    return false;
+}
+
+inline bool send_startup(
+    int rank,
+    int peer,
+    int fd,
+    const void* buf,
+    size_t len,
+    std::chrono::steady_clock::time_point deadline,
+    const char* what
+) noexcept {
+    if (send_all_deadline(fd, buf, len, deadline)) return true;
+    std::fprintf(stderr, "[ds41_engine] rank=%d %s: could not send to rank %d\n", rank, what, peer);
+    return false;
+}
+
+enum class Greeting {
+    kRank,          // the rank that this port is for, with the same settings
+    kStranger,      // not one of our ranks: drop it and keep the port open
+    kOtherSettings, // that rank, but it cannot work with this one: the start ends
+};
+
+// Rank 0: takes one connection per worker from listen_fds[1..world_size-1] into worker_fds and closes the
+// listeners. A port stays open until the rank it belongs to has greeted. So a connection that says nothing,
+// or something else (a port scanner, a health check), loses only its own socket. `judge(rank, packet)` decides.
+template <class Packet, class Judge>
+bool accept_greetings(
+    int world_size,
+    int* listen_fds,
+    int* worker_fds,
+    std::chrono::steady_clock::time_point deadline,
+    std::chrono::milliseconds greeting_limit,
+    Judge&& judge
+) {
+    using Clock = std::chrono::steady_clock;
+    constexpr size_t kMaxSilent = 16u; // per port: past this, the oldest one goes first
+    struct Pending {
+        int fd = -1;
+        int rank = 0;
+        size_t got = 0u;
+        Clock::time_point until{};
+        std::string from;
+        std::array<uint8_t, sizeof(Packet)> bytes{};
+    };
+    std::vector<Pending> pending;
+    int dropped = 0;
+    const auto drop = [&](size_t i, const char* why) {
+        if (why && ++dropped <= 8) {
+            std::fprintf(stderr, "[ds41_engine] rank=0 dropped a connection from %s to the port of rank %d: %s\n",
+                         pending[i].from.c_str(), pending[i].rank, why);
+        }
+        ::close(pending[i].fd);
+        pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(i));
+    };
+    const auto finish = [&](bool ok) {
+        while (!pending.empty()) drop(pending.size() - 1u, nullptr);
+        for (int r = 1; r < world_size; ++r) {
+            if (listen_fds[r] >= 0) ::close(listen_fds[r]);
+            listen_fds[r] = -1;
+        }
+        return ok;
+    };
+
+    for (int r = 1; r < world_size; ++r) {
+        // A connection that is gone again must not make accept() wait for the next one.
+        const int fl = ::fcntl(listen_fds[r], F_GETFL, 0);
+        if (fl < 0 || ::fcntl(listen_fds[r], F_SETFL, fl | O_NONBLOCK) != 0) return finish(false);
+    }
+    for (;;) {
+        std::string missing;
+        for (int r = 1; r < world_size; ++r) {
+            if (worker_fds[r] < 0) missing += (missing.empty() ? "" : ",") + std::to_string(r);
+        }
+        if (missing.empty()) return finish(true);
+        const auto now = Clock::now();
+        if (now >= deadline) {
+            std::fprintf(stderr, "[ds41_engine] rank=0 timed out waiting for rank %s\n", missing.c_str());
+            return finish(false);
+        }
+        for (size_t i = pending.size(); i-- > 0u;) {
+            if (now >= pending[i].until) drop(i, "it did not greet in time");
+        }
+
+        std::vector<struct pollfd> pfds;
+        for (const Pending& p : pending) pfds.push_back({p.fd, POLLIN, 0});
+        std::vector<int> open_ranks;
+        for (int r = 1; r < world_size; ++r) {
+            if (listen_fds[r] < 0) continue;
+            pfds.push_back({listen_fds[r], POLLIN, 0});
+            open_ranks.push_back(r);
+        }
+        const int pr = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 200);
+        if (pr < 0 && errno != EINTR) return finish(false);
+        if (pr <= 0) continue;
+
+        const size_t n_pending = pending.size();
+        for (size_t i = n_pending; i-- > 0u;) {
+            if (pfds[i].revents == 0) continue;
+            Pending& p = pending[i];
+            if (worker_fds[p.rank] >= 0) { // the right one came in this round
+                drop(i, nullptr);
+                continue;
+            }
+            const ssize_t n = ::recv(p.fd, p.bytes.data() + p.got, p.bytes.size() - p.got, MSG_DONTWAIT);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+            if (n <= 0) {
+                drop(i, "it closed without a greeting");
+                continue;
+            }
+            p.got += static_cast<size_t>(n);
+            if (p.got < p.bytes.size()) continue;
+            Packet pkt{};
+            std::memcpy(&pkt, p.bytes.data(), sizeof(pkt));
+            const int r = p.rank;
+            switch (judge(r, pkt)) {
+                case Greeting::kStranger: drop(i, "it is not that rank"); break;
+                case Greeting::kOtherSettings: return finish(false);
+                case Greeting::kRank:
+                    worker_fds[r] = p.fd;
+                    pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(i));
+                    ::close(listen_fds[r]);
+                    listen_fds[r] = -1;
+                    break;
+            }
+        }
+        for (size_t i = pending.size(); i-- > 0u;) {
+            if (worker_fds[pending[i].rank] >= 0) drop(i, nullptr);
+        }
+
+        for (size_t k = 0u; k < open_ranks.size(); ++k) {
+            const int r = open_ranks[k];
+            if ((pfds[n_pending + k].revents & POLLIN) == 0 || listen_fds[r] < 0) continue;
+            sockaddr_in from{};
+            socklen_t from_len = sizeof(from);
+            const int fd = ::accept(listen_fds[r], reinterpret_cast<sockaddr*>(&from), &from_len);
+            if (fd < 0) continue;
+            const int fl = ::fcntl(fd, F_GETFL, 0);
+            if (fl >= 0) (void)::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); // some systems pass it on
+            (void)set_tcp_nodelay(fd);
+            size_t silent = 0u, oldest = pending.size();
+            for (size_t i = pending.size(); i-- > 0u;) {
+                if (pending[i].rank == r) { ++silent; oldest = i; }
+            }
+            if (silent >= kMaxSilent) drop(oldest, "too many connections that say nothing");
+            char text[INET_ADDRSTRLEN]{};
+            Pending p{};
+            p.fd = fd;
+            p.rank = r;
+            p.until = Clock::now() + greeting_limit;
+            p.from = ::inet_ntop(AF_INET, &from.sin_addr, text, sizeof(text)) ? text : "?";
+            pending.push_back(std::move(p));
+        }
+    }
 }
 
 inline uint64_t fnv1a_update(uint64_t h, const void* data, size_t len) noexcept {
