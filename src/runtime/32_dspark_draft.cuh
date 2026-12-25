@@ -93,10 +93,6 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         if (err_out) *err_out = "Invalid draft_dspark_block arguments";
         return false;
     }
-    // Stage B W3 (`COPY_FIRST` Zero-GPU-Cost Fast-Path):
-    // Credits: Carsen Klock / RAD (`RadSamSpTable`, MIT), MiaAI-Lab (`0071`/`0072`, Apache-2.0),
-    //          Ash Hart / TensorFold (`tool_boilerplate_draft.zig`, Apache-2.0),
-    //          Christopher Owen (`copy_drafts.py`, Apache-2.0).
     // When every active slot in `exact_slot_k` is already satisfied by a zero-GPU-cost copy/suffix
     // draft (`exact_slot_k[b] == 0` for all b), skip the entire GPU DSpark forward + RoCE argmax!
     if (exact_slot_k != nullptr) {

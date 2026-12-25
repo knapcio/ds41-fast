@@ -26,7 +26,6 @@
 #include "ds41_c1_routing_tree.hpp"
 #include "ds41_c1_tree_cost_v2.hpp"
 #include "ds41_conc_unify.hpp"
-#include "ds41_copy_first_drafter.hpp"
 #include "ds41_csa2_prefill_prune.cuh"
 #include "ds41_prefill_cyclic4_ced.cuh"
 #include "ds41_ctrl_fastpath.hpp"
@@ -375,7 +374,6 @@ std::vector<Row> table() {
         {"DS41_OFFLOAD_ROUTER_PRED_W2", "1", kOn, [] {
              // On at one node only.
              return b(ds41::router_pred::config_from_env(1).whole && !ds41::router_pred::config_from_env(2).whole); }},
-        {"DS41_COPY_FIRST", "0", kOptIn, [] { return b(ds41::copy_first::CopyFirstConfig::from_env().enabled); }},
         {"DS41_TP2_COLD_SHIELD", "0", kOptIn, [] {
             using ds41::cold_shield::config_from_env;
             return b(config_from_env(1).enabled || config_from_env(2).enabled); }},

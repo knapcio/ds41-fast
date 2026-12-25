@@ -259,7 +259,6 @@ struct KnapsackStreamInput {
     int32_t  slot_id          = -1;
     double   ewma_accept_prob = 0.75; // Per-request causal EWMA acceptance probability p_i
     uint32_t max_k            = 5u;   // Hard per-request cap (from ctx_len, max_tokens, spec_k)
-    bool     has_copy_draft   = false; // True when zero-GPU-cost COPY_FIRST hit covers this stream
     bool     has_depth_probs  = false; // Optional explicit per-depth conditional acceptance probs
     std::array<double, kDeadRowsMaxK> depth_probs{};
 };
@@ -324,7 +323,7 @@ struct KnapsackAllocation {
     uint32_t neural_streams           = 0u;
     double   expected_total_emit      = 0.0;   // sum_i E_i(k_i)
     double   predicted_ver_ms         = 0.0;   // ver_ms_at(M, ewma_p_cold)
-    double   predicted_draft_ms       = 0.0;   // 0 when all streams use COPY_FIRST or k == 0
+    double   predicted_draft_ms       = 0.0;   // 0 when k == 0
     double   predicted_step_ms        = 0.0;   // predicted_draft_ms + predicted_ver_ms
     double   predicted_tok_per_s      = 0.0;   // 1000 * expected_total_emit / predicted_step_ms
     double   expected_cold_per_layer  = 0.0;
@@ -388,7 +387,7 @@ public:
         return static_cast<double>(kNumLayers) * per_layer_ms;
     }
 
-    // DSpark 3-layer RAM-pinned drafter cost (0.0 ms when all streams use COPY_FIRST or k == 0).
+    // DSpark 3-layer RAM-pinned drafter cost (0.0 ms when k == 0).
     static double draft_ms_at(uint32_t neural_reqs, uint32_t max_neural_k) noexcept {
         if (neural_reqs == 0u || max_neural_k == 0u) return 0.0;
         return static_cast<double>(max_neural_k) * (0.52 + 0.16 * static_cast<double>(neural_reqs));
@@ -462,7 +461,7 @@ public:
                 marg[i][j] = surv;
             }
             // RAD low-confidence cap: prevent uncertain prose streams from burning NVMe bandwidth.
-            if (cap_i > 0u && !s.has_copy_draft && marg[i][0] < cfg_.low_conf_p0_thresh) {
+            if (cap_i > 0u && marg[i][0] < cfg_.low_conf_p0_thresh) {
                 cap_i = std::min<uint32_t>(cap_i, cfg_.low_conf_max_k);
             }
             caps[i] = cap_i;
@@ -481,7 +480,7 @@ public:
             o_n_neural = 0u;
             for (size_t i = 0u; i < n_streams; ++i) {
                 if (ks[i] > o_max_k) o_max_k = ks[i];
-                if (ks[i] > 0u && !streams[i].has_copy_draft) {
+                if (ks[i] > 0u) {
                     ++o_n_neural;
                     if (ks[i] > o_max_nk) o_max_nk = ks[i];
                 }

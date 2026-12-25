@@ -982,7 +982,7 @@ $(BUILD)/test_tp2_w1_memory_host: tests/test_tp2_w1_memory_host.cpp $(BUILD)/hos
 $(BUILD)/test_tp2_w2_nvme_engram_host: tests/test_tp2_w2_nvme_engram_host.cpp $(BUILD)/host/src/tp2_expert_offload.o include/ds41_engram_hot_cache.hpp include/ds41_engram_rowcache_4way.hpp include/ds41_engram_uring.hpp include/ds41_tp2_cross_layer_lookahead.hpp include/ds41_tp2_doorbell_abi.hpp include/ds41_tp2_nvme_proxy.hpp include/ds41_tp2_nvme_uring.hpp include/ds41_tp2_split_moe.cuh include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< $(BUILD)/host/src/tp2_expert_offload.o -o $@
 
-$(BUILD)/test_tp2_w3_sched_spec_host: tests/test_tp2_w3_sched_spec_host.cpp include/ds41_c1_dinkelbach.hpp include/ds41_copy_first_drafter.hpp include/ds41_packed_short_prefill.hpp include/ds41_prefill_slice.hpp include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_knapsack_k.hpp include/ds41_nvme_offload_spec.hpp include/ds41_config.h | $(BUILD)
+$(BUILD)/test_tp2_w3_sched_spec_host: tests/test_tp2_w3_sched_spec_host.cpp include/ds41_c1_dinkelbach.hpp include/ds41_packed_short_prefill.hpp include/ds41_prefill_slice.hpp include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_knapsack_k.hpp include/ds41_nvme_offload_spec.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/test_tp2_w4_kernels_roce_host: tests/test_tp2_w4_kernels_roce_host.cpp include/ds41_decode_graph.hpp include/ds41_ptx_l2_hints.cuh include/ds41_roce_td_verbs.hpp include/ds41_config.h | $(BUILD)
@@ -1584,7 +1584,7 @@ $(ASAN_BUILD)/test_tp2_w2_nvme_engram_host: tests/test_tp2_w2_nvme_engram_host.c
 $(ASAN_BUILD)/test_waveD_router_pred_host: $(WAVED_ROUTER_PRED_HOST_DEPS) $(ASAN_BUILD)/host/src/tp2_expert_offload.o $(ASAN_BUILD)/host/src/cpu_ref_layer.o | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread $< $(ASAN_BUILD)/host/src/tp2_expert_offload.o $(ASAN_BUILD)/host/src/cpu_ref_layer.o -o $@
 
-$(ASAN_BUILD)/test_tp2_w3_sched_spec_host: tests/test_tp2_w3_sched_spec_host.cpp include/ds41_c1_dinkelbach.hpp include/ds41_copy_first_drafter.hpp include/ds41_packed_short_prefill.hpp include/ds41_prefill_slice.hpp include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_knapsack_k.hpp include/ds41_config.h | $(ASAN_BUILD)
+$(ASAN_BUILD)/test_tp2_w3_sched_spec_host: tests/test_tp2_w3_sched_spec_host.cpp include/ds41_c1_dinkelbach.hpp include/ds41_packed_short_prefill.hpp include/ds41_prefill_slice.hpp include/ds41_tp2_dynamic_k.hpp include/ds41_tp2_knapsack_k.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
 $(ASAN_BUILD)/test_tp2_w4_kernels_roce_host: tests/test_tp2_w4_kernels_roce_host.cpp include/ds41_decode_graph.hpp include/ds41_ptx_l2_hints.cuh include/ds41_roce_td_verbs.hpp include/ds41_config.h | $(ASAN_BUILD)

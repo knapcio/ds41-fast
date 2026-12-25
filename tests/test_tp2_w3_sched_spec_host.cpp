@@ -6,18 +6,13 @@
 //        - Exact cumulative survival & fail-safe sentinel handling
 //        - Router CSR `pick = -1` zero-NVMe-miss exclusion
 //        - Strict prefix commit clamp (`0xFFFFFFFFu` sentinel on pruned rows)
-//        - 0-ULP greedy parity + 200,000-draw chi-squared TVD=0 proof at T=1.0
+//        - 0-ULP greedy parity with poisoned dead rows
 //   2. NVMe-Aware Multi-User Knapsack K-Allocator (`KnapsackKAllocator`):
 //        - Beats uniform DynamicKGovernor on heterogeneous C4/C8 workloads
 //        - Strictly respects `M * 6 <= min_layer_cap` across all caps
 //        - Bit-exact lockstep determinism across both TP=2 ranks (`digest_u64`)
 //        - C1StepTimeModel::tp2_nvme_aware monotonic NVMe cold-miss slope
-//   3. Zero-GPU-Cost `COPY_FIRST` Fast-Path (`CopyFirstDrafter`):
-//        - `RadSamSpTable` (512-entry, 14-bit generation wraparound) + suffix-grafting
-//        - OpenAI `prediction` buffer (isolated from KV/penalties)
-//        - Tool-schema boilerplate proposer & 8-stride 8-gram CopyDrafter (<= 23 toks)
-//        - DSpark GPU bypass decision + 0-ULP greedy & 200,000-draw TVD=0 chi-squared proof
-//   4. Dual-Regime `DS41_PREFILL_SLICE` + `PackedShortPrefillPlanner` (8x C8 -> 1 sweep!)
+//   3. Dual-Regime `DS41_PREFILL_SLICE` + `PackedShortPrefillPlanner` (8x C8 -> 1 sweep!)
 //      + `DecodeSuffixReplay` + `TCP_NODELAY` & source wiring checks.
 // ============================================================================
 
@@ -27,7 +22,6 @@
 #endif
 
 #include "ds41_c1_dinkelbach.hpp"
-#include "ds41_copy_first_drafter.hpp"
 #include "ds41_packed_short_prefill.hpp"
 #include "ds41_prefill_slice.hpp"
 #include "ds41_tp2_dynamic_k.hpp"
@@ -48,6 +42,7 @@
 #include <fstream>
 #include <numeric>
 #include <sstream>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -74,10 +69,10 @@ std::string read_text_file(const char* rel_path) {
 }
 
 // ============================================================================
-// Suite 1: Pre-L0 `dead_rows_tau` Strict Prefix Commit Clamp (0-ULP & TVD=0)
+// Suite 1: Pre-L0 `dead_rows_tau` Strict Prefix Commit Clamp (0-ULP)
 // ============================================================================
-void test_dead_rows_tau_and_tvd0() {
-    std::printf("[Suite 1] dead_rows_tau: router CSR mask, 0-ULP greedy, 200k-draw chi-squared TVD=0...\n");
+void test_dead_rows_tau() {
+    std::printf("[Suite 1] dead_rows_tau: router CSR mask, 0-ULP greedy...\n");
 
     using namespace ds41::tp2;
     DeadRowsTauConfig cfg{};
@@ -136,11 +131,7 @@ void test_dead_rows_tau_and_tvd0() {
 
     // 1d. 0-ULP Greedy Parity over 10,000 random steps with poisoned dead-row logits!
     {
-        uint64_t rng = 0x123456789ABCDEF0ULL;
-        auto next_u32 = [&]() noexcept -> uint32_t {
-            rng = ds41::copy_first::detail::splitmix64(rng);
-            return static_cast<uint32_t>(rng);
-        };
+        std::mt19937 next_u32(12345u);
         for (int step = 0; step < 10000; ++step) {
             float confs[5]{};
             int32_t drafts[5]{};
@@ -175,83 +166,6 @@ void test_dead_rows_tau_and_tvd0() {
             }
         }
     }
-
-    // 1e. 200,000-draw Chi-Squared TVD=0 Proof at T = 1.0 under dead_rows_tau pruning!
-    // Target distribution p on V=16 vs mismatched draft distribution q. On each draw,
-    // a causal confidence vector selects last_live_k L in {0..5}, dead rows > L are poisoned,
-    // and we verify that the emitted token at position 0 (and at position 1 when L>=1 & acc>=1)
-    // follows the EXACT target distribution p with TVD = 0!
-    {
-        constexpr int V = 16;
-        constexpr int kDraws = 200000;
-        std::array<double, V> p{}, q{};
-        double sp = 0.0, sq = 0.0;
-        for (int v = 0; v < V; ++v) {
-            p[v] = std::exp(-0.22 * v + 0.15 * std::sin(static_cast<double>(v) * 1.3));
-            q[v] = std::exp(-0.18 * ((v + 3) % V) + 0.25 * std::cos(static_cast<double>(v)));
-            sp += p[v];
-            sq += q[v];
-        }
-        for (int v = 0; v < V; ++v) { p[v] /= sp; q[v] /= sq; }
-
-        std::array<uint64_t, V> hist_pos0{};
-        uint64_t total_pruned_rows = 0ULL;
-        uint64_t seed = 0x51A9E3C1ULL;
-
-        for (int n = 0; n < kDraws; ++n) {
-            // Causal draft confidences (varying L across 0..5!)
-            float confs[5]{};
-            const double u_c = ds41::bverify::philox_verify_uniform_f64(seed, static_cast<uint64_t>(n), 0u, 0x434F4E46u);
-            const float base_c = static_cast<float>(0.15 + 0.80 * u_c);
-            for (int j = 0; j < 5; ++j) confs[j] = base_c;
-            const auto plan = compute_dead_rows_plan(5u, confs, cfg);
-            total_pruned_rows += plan.pruned_rows;
-
-            // Sample draft token d_0 ~ q using independent kEmcDraftSalt
-            const double u_d = ds41::bverify::philox_verify_uniform_f64(
-                seed, static_cast<uint64_t>(n), 0u, ds41::copy_first::kEmcDraftSalt);
-            double cdf = 0.0;
-            int32_t d0 = V - 1;
-            for (int v = 0; v < V; ++v) {
-                cdf += q[v];
-                if (u_d <= cdf) { d0 = v; break; }
-            }
-
-            int32_t emit0 = 0;
-            if (plan.last_live_k == 0u) {
-                // All draft rows pruned -> row 0 (root) samples directly from target p!
-                const double u_t = ds41::bverify::philox_verify_uniform_f64(
-                    seed, static_cast<uint64_t>(n), 1u, ds41::copy_first::kEmcAccSalt);
-                double tc = 0.0;
-                emit0 = V - 1;
-                for (int v = 0; v < V; ++v) {
-                    tc += p[v];
-                    if (u_t <= tc) { emit0 = v; break; }
-                }
-            } else {
-                // Live prefix L >= 1 -> Exact Maximal Coupling on live row 0
-                const auto vr = ds41::copy_first::verify_exact_maximal_coupling_f64(
-                    p.data(), q.data(), V, d0, seed, static_cast<uint64_t>(n));
-                emit0 = vr.emitted_token;
-            }
-            hist_pos0[static_cast<size_t>(emit0)]++;
-        }
-
-        CHECK(total_pruned_rows > 100000ULL); // Confirm pruning actually fired heavily!
-        double chi2 = 0.0;
-        double emp_tvd = 0.0;
-        for (int v = 0; v < V; ++v) {
-            const double exp_cnt = p[v] * static_cast<double>(kDraws);
-            const double obs_cnt = static_cast<double>(hist_pos0[static_cast<size_t>(v)]);
-            const double diff = obs_cnt - exp_cnt;
-            chi2 += (diff * diff) / exp_cnt;
-            emp_tvd += 0.5 * std::fabs(obs_cnt / static_cast<double>(kDraws) - p[v]);
-        }
-        std::printf("  dead_rows_tau 200k-draw T=1.0: pruned_rows=%llu chi2(df=15)=%.3f emp_TVD=%.5f\n",
-                    static_cast<unsigned long long>(total_pruned_rows), chi2, emp_tvd);
-        CHECK(chi2 < 35.0);    // df=15 p=0.0025 critical value ~35.0
-        CHECK(emp_tvd < 0.005);
-    }
 }
 
 // ============================================================================
@@ -271,10 +185,10 @@ void test_knapsack_k_allocator() {
         gov.set_observed_p_cold(0.04);
 
         const std::array<KnapsackStreamInput, 4> c4 = {{
-            {101ULL, 0, 0.93, 5u, false, false, {}},
-            {102ULL, 1, 0.92, 5u, false, false, {}},
-            {103ULL, 2, 0.30, 5u, false, false, {}},
-            {104ULL, 3, 0.22, 5u, false, false, {}},
+            {101ULL, 0, 0.93, 5u, false, {}},
+            {102ULL, 1, 0.92, 5u, false, {}},
+            {103ULL, 2, 0.30, 5u, false, {}},
+            {104ULL, 3, 0.22, 5u, false, {}},
         }};
 
         const auto alloc = gov.choose_knapsack_k(c4.data(), c4.size(), 64u);
@@ -311,14 +225,14 @@ void test_knapsack_k_allocator() {
         gov.set_observed_p_cold(0.025);
 
         const std::array<KnapsackStreamInput, 8> c8 = {{
-            {201ULL, 0, 0.95, 5u, true,  false, {}}, // COPY_FIRST code edit (0 draft ms!)
-            {202ULL, 1, 0.94, 5u, false, false, {}}, // High-conf code
-            {203ULL, 2, 0.91, 5u, false, false, {}}, // High-conf JSON
-            {204ULL, 3, 0.32, 5u, false, false, {}},
-            {205ULL, 4, 0.28, 5u, false, false, {}},
-            {206ULL, 5, 0.24, 5u, false, false, {}},
-            {207ULL, 6, 0.20, 5u, false, false, {}},
-            {208ULL, 7, 0.18, 5u, false, false, {}},
+            {201ULL, 0, 0.95, 5u, false, {}}, // Code edit
+            {202ULL, 1, 0.94, 5u, false, {}}, // High-conf code
+            {203ULL, 2, 0.91, 5u, false, {}}, // High-conf JSON
+            {204ULL, 3, 0.32, 5u, false, {}},
+            {205ULL, 4, 0.28, 5u, false, {}},
+            {206ULL, 5, 0.24, 5u, false, {}},
+            {207ULL, 6, 0.20, 5u, false, {}},
+            {208ULL, 7, 0.18, 5u, false, {}},
         }};
 
         const auto alloc = gov.choose_knapsack_k(c8.data(), c8.size(), 64u);
@@ -337,7 +251,7 @@ void test_knapsack_k_allocator() {
             uint32_t n_neural = 0u;
             for (const auto& s : c8) {
                 e_u += KnapsackKAllocator::stream_expected_emit(s, uk);
-                if (uk > 0u && !s.has_copy_draft) ++n_neural;
+                if (uk > 0u) ++n_neural;
             }
             const double sms = KnapsackKAllocator::ver_ms_at(m_u, 8u, 0.025, gov.knapsack_physics()) +
                                KnapsackKAllocator::draft_ms_at(n_neural, uk);
@@ -366,7 +280,7 @@ void test_knapsack_k_allocator() {
         gov.set_observed_p_cold(0.005);
         std::vector<KnapsackStreamInput> streams(8u);
         for (size_t i = 0u; i < 8u; ++i) {
-            streams[i] = {300ULL + i, static_cast<int32_t>(i), 0.96, 5u, false, false, {}};
+            streams[i] = {300ULL + i, static_cast<int32_t>(i), 0.96, 5u, false, {}};
         }
         const auto alloc = gov.choose_knapsack_k(streams.data(), streams.size(), 64u);
         CHECK(alloc.total_verify_rows_m * kTopK <= cap);
@@ -391,137 +305,12 @@ void test_knapsack_k_allocator() {
 }
 
 // ============================================================================
-// Suite 3: Zero-GPU-Cost `COPY_FIRST` Fast-Path & 200k-Draw TVD=0 Proof
-// ============================================================================
-void test_copy_first_drafter_and_tvd0() {
-    std::printf("[Suite 3] CopyFirstDrafter (RadSamSpTable, prediction, boilerplate, 8-gram, graft, TVD=0)...\n");
-
-    using namespace ds41::copy_first;
-
-    // 3a. RadSamSpTable ingest, propose, 14-bit generation tag wraparound (>17k resets!), & suffix-grafting
-    {
-        RadSamSpTable sam;
-        const std::vector<int32_t> code = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
-        sam.ingest(code.data(), code.size());
-
-        const std::vector<int32_t> query = {10, 20, 30, 40};
-        const auto prop = sam.propose(query.data(), query.size(), 5u);
-        CHECK(prop.valid(2u));
-        CHECK(prop.source == ProposalSource::RadSamSpTable);
-        CHECK(prop.match_order == 4u);
-        CHECK(prop.length == 5u);
-        CHECK(prop.tokens[0] == 50 && prop.tokens[1] == 60 && prop.tokens[4] == 90);
-
-        // Suffix-grafting onto a neural DSpark draft tail: history [10,20] + neural [30,40] -> grafts [50,60,70]
-        const int32_t hist2[2] = {10, 20};
-        const int32_t neural2[2] = {30, 40};
-        int32_t grafted[8]{};
-        uint32_t g_ord = 0u;
-        const uint32_t gn = sam.graft_suffix(hist2, 2u, neural2, 2u, 3u, grafted, &g_ord);
-        CHECK(gn == 3u && g_ord == 4u);
-        CHECK(grafted[0] == 50 && grafted[1] == 60 && grafted[2] == 70);
-
-        // Generation tag wraparound past 16,383 resets MUST clear old entries cleanly!
-        for (int i = 0; i < 16500; ++i) sam.reset();
-        const auto after_reset = sam.propose(query.data(), query.size(), 5u);
-        CHECK(!after_reset.valid(1u));
-    }
-
-    // 3b. OpenAI `prediction` buffer (isolated from KV/penalties) + Tool-Schema Boilerplate + 8-gram CopyDrafter
-    {
-        CopyFirstDrafter drafter;
-        const std::vector<int32_t> pred = {500, 501, 502, 503, 504, 505, 506, 507};
-        drafter.set_prediction(pred.data(), pred.size());
-
-        const std::vector<int32_t> tpl = {900, 901, 902, 903, 904, 905};
-        drafter.add_tool_boilerplate(tpl.data(), tpl.size());
-
-        CopyFirstConfig cfg{};
-        cfg.enabled = true;
-        cfg.min_bypass_len = 2u;
-
-        // OpenAI prediction hit takes priority and never enters rad_sam()
-        const std::vector<int32_t> h_pred = {1, 2, 500, 501, 502};
-        const auto p1 = drafter.propose_copy_first(h_pred.data(), h_pred.size(), 4u, 0.0f, cfg);
-        CHECK(p1.source == ProposalSource::OpenAiPrediction);
-        CHECK(p1.length == 4u && p1.tokens[0] == 503 && p1.tokens[3] == 506);
-        CHECK(!drafter.rad_sam().propose(h_pred.data(), h_pred.size(), 4u).valid(1u));
-
-        // Tool-schema boilerplate hit
-        const std::vector<int32_t> h_tool = {7, 8, 900, 901, 902};
-        const auto p2 = drafter.propose_copy_first(h_tool.data(), h_tool.size(), 4u, 0.0f, cfg);
-        CHECK(p2.source == ProposalSource::ToolBoilerplate);
-        CHECK(p2.length == 3u && p2.tokens[0] == 903 && p2.tokens[2] == 905);
-
-        // 8-stride 8-gram CopyDrafter up to 23 tokens
-        std::vector<int32_t> long_repeat(40u);
-        for (size_t i = 0u; i < 40u; ++i) long_repeat[i] = 1000 + static_cast<int32_t>(i);
-        drafter.on_committed_tokens(long_repeat.data(), long_repeat.size());
-        const auto p3 = drafter.propose_copy_first(long_repeat.data(), 8u, 23u, 1.0f, cfg);
-        CHECK(p3.source == ProposalSource::CopyDrafter8Gram);
-        CHECK(p3.length == 23u && p3.match_order == 8u);
-        for (uint32_t i = 0u; i < 23u; ++i) CHECK(p3.tokens[i] == 1008 + static_cast<int32_t>(i));
-
-        // Batch COPY_FIRST GPU bypass decision: bypasses DSpark iff ALL active streams hit!
-        const CopyProposal batch_all_hit[2] = {p1, p2};
-        const CopyProposal batch_one_miss[2] = {p1, CopyProposal{}};
-        const uint32_t ks[2] = {4u, 4u};
-        CHECK(should_bypass_dspark_gpu(batch_all_hit, ks, 2u, 2u));
-        CHECK(!should_bypass_dspark_gpu(batch_one_miss, ks, 2u, 2u));
-    }
-
-    // 3c. Keyed Gumbel-Max Coupling Point-Mass Verification: 0-ULP at T=0 + 200,000-draw Chi-Squared TVD=0 at T=1.0!
-    {
-        constexpr int V = 12;
-        constexpr int kDraws = 200000;
-        std::array<float, V> logits = {2.1f, 1.8f, 1.2f, 0.9f, 0.4f, 0.1f, -0.2f, -0.5f, -0.8f, -1.1f, -1.5f, -2.0f};
-
-        // T=0: 0-ULP exact greedy argmax regardless of draft token!
-        const auto g_hit  = verify_coupled_gumbel_point_mass_f64(logits.data(), V, 0, 0.0, 42ULL, 0ULL);
-        const auto g_miss = verify_coupled_gumbel_point_mass_f64(logits.data(), V, 5, 0.0, 42ULL, 0ULL);
-        CHECK(g_hit.accepted && g_hit.emitted_token == 0);
-        CHECK(!g_miss.accepted && g_miss.emitted_token == 0);
-
-        // T=1.0: Exact target probabilities
-        std::array<double, V> p{};
-        double z = 0.0;
-        for (int v = 0; v < V; ++v) { p[v] = std::exp(static_cast<double>(logits[v])); z += p[v]; }
-        for (int v = 0; v < V; ++v) p[v] /= z;
-
-        std::array<uint64_t, V> hist{};
-        uint64_t acc_cnt = 0ULL;
-        const int32_t copy_draft_tok = 2; // Non-argmax copy draft token!
-        for (int n = 0; n < kDraws; ++n) {
-            const auto r = verify_coupled_gumbel_point_mass_f64(
-                logits.data(), V, copy_draft_tok, 1.0, 0xCAFEBABEULL, static_cast<uint64_t>(n));
-            if (r.accepted) ++acc_cnt;
-            hist[static_cast<size_t>(r.emitted_token)]++;
-        }
-        double chi2 = 0.0;
-        double emp_tvd = 0.0;
-        for (int v = 0; v < V; ++v) {
-            const double exp_cnt = p[v] * static_cast<double>(kDraws);
-            const double obs_cnt = static_cast<double>(hist[static_cast<size_t>(v)]);
-            const double d = obs_cnt - exp_cnt;
-            chi2 += (d * d) / exp_cnt;
-            emp_tvd += 0.5 * std::fabs(obs_cnt / static_cast<double>(kDraws) - p[v]);
-        }
-        const double acc_rate = static_cast<double>(acc_cnt) / static_cast<double>(kDraws);
-        std::printf("  COPY_FIRST Gumbel-Max coupling 200k-draw T=1.0: acc=%.4f (p[d]=%.4f) chi2(df=11)=%.3f emp_TVD=%.5f\n",
-                    acc_rate, p[copy_draft_tok], chi2, emp_tvd);
-        CHECK(std::fabs(acc_rate - p[copy_draft_tok]) < 0.005);
-        CHECK(chi2 < 30.0);    // df=11 p=0.0016 critical value ~30.0
-        CHECK(emp_tvd < 0.005);
-    }
-}
-
-// ============================================================================
-// Suite 4: Dual-Regime Prefill Slice + Packed Short Prefill + Suffix Replay + Wiring
+// Suite 3: Dual-Regime Prefill Slice + Packed Short Prefill + Suffix Replay + Wiring
 // ============================================================================
 void test_dual_regime_packed_prefill_and_wiring() {
-    std::printf("[Suite 4] DualRegimePrefillSlice, PackedShortPrefillPlanner (8x C8 -> 1 sweep), SuffixReplay, TCP_NODELAY...\n");
+    std::printf("[Suite 3] DualRegimePrefillSlice, PackedShortPrefillPlanner (8x C8 -> 1 sweep), SuffixReplay, TCP_NODELAY...\n");
 
-    // 4a. Dual-Regime DS41_PREFILL_SLICE (`active == 0` vs `active > 0`)
+    // 3a. Dual-Regime DS41_PREFILL_SLICE (`active == 0` vs `active > 0`)
     {
         namespace ps = ds41::prefill_slice;
         ps::DualRegimeConfig dcfg{};
@@ -583,7 +372,7 @@ void test_dual_regime_packed_prefill_and_wiring() {
         CHECK((wide_dec.full_segment_mask & ps::kEngramNoYieldMask) == 0u);
     }
 
-    // 4b. PackedShortPrefillPlanner: 8x C8 prompts packed into ONE MoE sweep (saves 7/8 NVMe sweeps!)
+    // 3b. PackedShortPrefillPlanner: 8x C8 prompts packed into ONE MoE sweep (saves 7/8 NVMe sweeps!)
     {
         namespace pp = ds41::packed_prefill;
         pp::PackedShortPrefillConfig pcfg{};
@@ -624,7 +413,7 @@ void test_dual_regime_packed_prefill_and_wiring() {
         CHECK(!mb[2].is_packed && mb[2].num_requests == 1);
     }
 
-    // 4c. Decode-Graph Forced Suffix Replay (`DS41_DECODE_SUFFIX_REPLAY`)
+    // 3c. Decode-Graph Forced Suffix Replay (`DS41_DECODE_SUFFIX_REPLAY`)
     {
         namespace pp = ds41::packed_prefill;
         pp::DecodeSuffixReplayConfig scfg{};
@@ -659,7 +448,7 @@ void test_dual_regime_packed_prefill_and_wiring() {
         CHECK(!vis.eligible);
     }
 
-    // 4d. TCP_NODELAY socket verification (Credit: MiaAI-Lab 0078)
+    // 3d. TCP_NODELAY socket verification (Credit: MiaAI-Lab 0078)
     {
         const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
         CHECK(fd >= 0);
@@ -674,7 +463,7 @@ void test_dual_regime_packed_prefill_and_wiring() {
         }
     }
 
-    // 4e. Source-level integration contract checks across all owned runtime/engine `.cuh` files
+    // 3e. Source-level integration contract checks across all owned runtime/engine `.cuh` files
     {
         const std::string r12 = read_text_file("src/runtime/12_moe_router_csr.cuh");
         const std::string r32 = read_text_file("src/runtime/32_dspark_draft.cuh");
@@ -684,13 +473,10 @@ void test_dual_regime_packed_prefill_and_wiring() {
 
         CHECK(r12.find("rt_tp2_compute_dead_rows_mask_kernel") != std::string::npos);
         CHECK(r12.find("row_dead_mask") != std::string::npos);
-        CHECK(r32.find("COPY_FIRST") != std::string::npos);
         CHECK(r33.find("rt_verify_clamp_dead_rows_kernel") != std::string::npos);
         CHECK(r33.find("rt_decode_suffix_replay_commit_last_kernel") != std::string::npos);
         CHECK(e12.find("choose_knapsack_k(") != std::string::npos);
         CHECK(e12.find("compute_dead_rows_plan(") != std::string::npos);
-        CHECK(e12.find("RadSamSpTable") != std::string::npos);
-        CHECK(e12.find("graft_suffix(") != std::string::npos);
         CHECK(e12.find("plan_dual_regime_prefill(") != std::string::npos);
         CHECK(e12.find("PackedShortPrefillPlanner") != std::string::npos);
         CHECK(e12.find("plan_decode_suffix_replay(") != std::string::npos);
@@ -703,7 +489,6 @@ void test_dual_regime_packed_prefill_and_wiring() {
         CHECK(e14.find("TCP_NODELAY") != std::string::npos);
         CHECK(e14.find("set_knapsack_enabled(") != std::string::npos);
         CHECK(e14.find("set_dead_rows_cfg(") != std::string::npos);
-        CHECK(e14.find("set_copy_first_cfg(") != std::string::npos);
     }
 }
 
@@ -712,8 +497,7 @@ void test_offload_defaults_by_world() {
     namespace pp = ds41::packed_prefill;
     namespace ps = ds41::prefill_slice;
     using namespace ds41::tp2;
-    using ds41::copy_first::CopyFirstConfig;
-    for (const char* name : {"DS41_TP2_DEAD_ROWS_TAU", "DS41_TP2_KNAPSACK_K", "DS41_COPY_FIRST",
+    for (const char* name : {"DS41_TP2_DEAD_ROWS_TAU", "DS41_TP2_KNAPSACK_K",
                              "DS41_PACKED_SHORT_PREFILL", "DS41_DECODE_SUFFIX_REPLAY"}) {
         ::unsetenv(name);
     }
@@ -736,20 +520,14 @@ void test_offload_defaults_by_world() {
     ::setenv("DS41_PACKED_SHORT_PREFILL", "0", 1);
     CHECK(!ps::Config::from_env(1).packed_short.enabled);
     ::unsetenv("DS41_PACKED_SHORT_PREFILL");
-    // Copies in place of neural drafts are off with any number of ranks.
-    CHECK(!CopyFirstConfig::from_env().enabled);
-    ::setenv("DS41_COPY_FIRST", "1", 1);
-    CHECK(CopyFirstConfig::from_env().enabled);
-    ::unsetenv("DS41_COPY_FIRST");
 }
 
 } // namespace
 
 int main() {
     test_offload_defaults_by_world();
-    test_dead_rows_tau_and_tvd0();
+    test_dead_rows_tau();
     test_knapsack_k_allocator();
-    test_copy_first_drafter_and_tvd0();
     test_dual_regime_packed_prefill_and_wiring();
 
     if (g_failures != 0) {
