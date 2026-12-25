@@ -355,7 +355,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             // DS41_SHARD_ATTN_DECODER: two nodes leave the other node's heads of the decoder layers in the file.
             const auto attn_plan = ds41::attn_shard_load::decide(
                 static_cast<int>(cfg->world_size), std::getenv("DS41_SHARD_ATTN_DECODER"),
-                ds41::prefill_cqsp64::env_dec_cqsp64_requested());
+                ds41::attn_shard_load::dec_cqsp64_requested());
             if (attn_plan.note) {
                 std::fprintf(stderr, "[ds41_engine] rank=%u %s: the attention stays whole\n", cfg->rank, attn_plan.note);
             }

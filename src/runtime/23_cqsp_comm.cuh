@@ -37,7 +37,7 @@ bool Ds41Tp4Runtime::init_enc_cqsp64_weights(std::string* /*err_out*/) {
     // 2 x 4096 columns) as the ordinary attention path, and both gave the same text on two nodes. Two ranks never match
     // the bits of four: those add four terms. The decoder tail of two ranks runs it on request only.
     const bool enc_want = env_enc_cqsp64();
-    const bool dec_want = is_tp2 ? ds41::prefill_cqsp64::env_dec_cqsp64_requested() : ds41::prefill_cqsp64::env_dec_cqsp64_enabled();
+    const bool dec_want = is_tp2 ? ds41::attn_shard_load::dec_cqsp64_requested() : ds41::prefill_cqsp64::env_dec_cqsp64_enabled();
     if (!sp_world_ok() || (!enc_want && !dec_want)) {
         return false;
     }

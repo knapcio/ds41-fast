@@ -17,12 +17,20 @@
 #include "ds41_tp_layout.hpp"
 #include "ds41_vmm_loader.hpp"
 
+#include <cstdlib>
 #include <cstring>
 #include <string_view>
 
 namespace ds41::attn_shard_load {
 
 inline constexpr bool kDefaultOn = false; // with two ranks
+
+// Two ranks run CQSP-64 in the decoder layers on request only.
+inline bool dec_cqsp64_requested() noexcept {
+    const char* v = std::getenv("DS41_DEC_CQSP64");
+    return v && (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+                 std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "on") == 0);
+}
 
 struct Decision {
     bool        on   = false;
