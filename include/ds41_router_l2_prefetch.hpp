@@ -40,6 +40,10 @@ inline constexpr double   kAttnL2pfDefaultMb        = 2.0;  // v0.7.9 (was 9.0)
 inline constexpr double   kAttnL2pfHardMaxMb        = 20.0; // Below GB10's 24 MiB L2
 inline constexpr int      kAttnL2pfDefaultCtas      = 1;    // v0.7.9 (was 2)
 inline constexpr uint32_t kAttnL2pfDefaultPaceNs    = 128u; // v0.7.9 (was 0)
+// Two nodes (TpFeaturePolicy::long_core_l2pf): wo_a is 16.8 MB per node, and the attention core leaves DRAM idle long enough
+// for most of it. One CTA would take longer than the core for that, four do not.
+inline constexpr double   kAttnL2pfLongMb           = 12.0;
+inline constexpr int      kAttnL2pfLongCtas         = 4;
 
 // Silicon-verified default M caps on GB10 (sm_121a):
 //   - Standalone (Ranks 1..3): M <= 6 strictly beats BF16 (-0.328 ms/40L @ M=1, -0.074 ms/40L @ M=6).
@@ -116,9 +120,10 @@ inline int env_attn_l2pf_max_m() noexcept {
     return std::min(m, kAttnL2pfHardMaxM);
 }
 
-inline size_t env_attn_l2pf_cap_bytes() noexcept {
+// `long_core` = TpFeaturePolicy::long_core_l2pf: two nodes have their own defaults.
+inline size_t env_attn_l2pf_cap_bytes(bool long_core = false) noexcept {
     const char* v = std::getenv("DS41_ATTN_L2PF_MB");
-    double mb = kAttnL2pfDefaultMb;
+    double mb = long_core ? kAttnL2pfLongMb : kAttnL2pfDefaultMb;
     if (v && v[0] != '\0') {
         char* endp = nullptr;
         const double parsed = std::strtod(v, &endp);
@@ -132,19 +137,16 @@ inline size_t env_attn_l2pf_cap_bytes() noexcept {
     return raw & ~static_cast<size_t>(127u); // 128B cache-line aligned
 }
 
-// DS41_ATTN_L2PF_LATE_JOIN (opt-in, only "1"): one and two nodes let wo_a start while the attention-core prefetch may still
-// run, as three and four nodes always do. It only reads weights, so nothing waits for it but the end of the segment.
-inline bool env_attn_l2pf_late_join() noexcept {
-    static const bool on = [] {
-        const char* v = std::getenv("DS41_ATTN_L2PF_LATE_JOIN");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
-    return on;
+// DS41_ATTN_L2PF_LATE_JOIN (`0` or `1`; default on with two nodes, off with one): wo_a may start while the attention-core
+// prefetch still runs, as always with three and four. It only reads weights, so only the end of the segment waits for it.
+inline bool env_attn_l2pf_late_join(bool long_core = false) noexcept {
+    const char* v = std::getenv("DS41_ATTN_L2PF_LATE_JOIN");
+    return v != nullptr && (v[0] == '0' || v[0] == '1') && v[1] == '\0' ? v[0] == '1' : long_core;
 }
 
-inline int env_attn_l2pf_ctas() noexcept {
+inline int env_attn_l2pf_ctas(bool long_core = false) noexcept {
     const char* v = std::getenv("DS41_ATTN_L2PF_CTAS");
-    if (!v || v[0] == '\0') return kAttnL2pfDefaultCtas;
+    if (!v || v[0] == '\0') return long_core ? kAttnL2pfLongCtas : kAttnL2pfDefaultCtas;
     const int c = std::atoi(v);
     if (c < 1) return 1;
     if (c > 8) return 8;

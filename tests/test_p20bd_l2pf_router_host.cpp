@@ -21,6 +21,7 @@
 
 #include "ds41_router_l2_prefetch.hpp"
 #include "ds41_cert_head_tc.hpp"
+#include "ds41_tp_policy.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -95,6 +96,20 @@ static bool test_pass20b_env_and_spans() {
             std::fprintf(stderr, "FAIL: unexpected default CTAS/PACE_NS\n");
             return false;
         }
+        // Two nodes have their own budget, which the 48 us limit must not trim. One, three and four keep the one above.
+        for (int nodes = 1; nodes <= 4; ++nodes) {
+            const bool two = ds41::tp::tp_feature_policy(nodes).long_core_l2pf;
+            const size_t cap = env_attn_l2pf_cap_bytes(two);
+            if (two != (nodes == 2) || cap != (two ? 12ULL : 2ULL) * 1024ULL * 1024ULL || env_attn_l2pf_ctas(two) != (two ? 4 : 1) ||
+                env_attn_l2pf_late_join(two) != two || clamp_attn_l2pf_cap_bytes(cap, env_attn_l2pf_ctas(two), 128u) != cap) {
+                std::fprintf(stderr, "FAIL: unexpected default budget with %d nodes\n", nodes);
+                return false;
+            }
+        }
+        for (const char* v : {"0", "1", "", "2"}) {
+            ScopedEnv e("DS41_ATTN_L2PF_LATE_JOIN", v);
+            if (env_attn_l2pf_late_join(true) != (v[0] != '0') || env_attn_l2pf_late_join(false) != (v[0] == '1')) return false;
+        }
     }
 
     // 1b. The off switches
@@ -120,12 +135,12 @@ static bool test_pass20b_env_and_spans() {
         if (env_attn_l2pf_max_m() != 16) return false;
         const size_t expected_6_5 = static_cast<size_t>(6.5 * 1024.0 * 1024.0) & ~static_cast<size_t>(127u);
         if (env_attn_l2pf_cap_bytes() != expected_6_5) return false;
-        if (env_attn_l2pf_ctas() != 8) return false;
+        if (env_attn_l2pf_ctas() != 8 || env_attn_l2pf_ctas(true) != 8 || env_attn_l2pf_cap_bytes(true) != expected_6_5) return false;
         if (env_attn_l2pf_pace_ns() != 256u) return false;
     }
     {
         ScopedEnv e1("DS41_ATTN_L2PF_MB", "0");
-        if (env_attn_l2pf_cap_bytes() != 0u) return false;
+        if (env_attn_l2pf_cap_bytes() != 0u || env_attn_l2pf_cap_bytes(true) != 0u) return false;
     }
     {
         ScopedEnv e1("DS41_ATTN_L2PF_MB", "64");

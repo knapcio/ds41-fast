@@ -2201,9 +2201,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
     const bool line_l2pf = ds41::p20bd::env_attn_window_l2pf();
     const bool bulk_l2pf = ds41::p20bd::env_z2b_bulk_l2_prefetch();
     // Bounded so a slow pace or a large budget cannot hold s_aux_ past the window (the shared
-    // expert's W2 runs on s_aux_ later in the layer); the default 2 MiB / 1 CTA / 128 ns is below it.
+    // expert's W2 runs on s_aux_ later in the layer); the defaults are below it.
+    const int attn_l2pf_ctas = ds41::p20bd::env_attn_l2pf_ctas(tp_policy_.long_core_l2pf);
     const size_t attn_l2pf_cap = ds41::p20bd::clamp_attn_l2pf_cap_bytes(
-        ds41::p20bd::env_attn_l2pf_cap_bytes(), ds41::p20bd::env_attn_l2pf_ctas(),
+        ds41::p20bd::env_attn_l2pf_cap_bytes(tp_policy_.long_core_l2pf), attn_l2pf_ctas,
         ds41::p20bd::env_attn_l2pf_pace_ns());
     const bool run_attn_window_l2pf = ds41::p20bd::should_launch_attn_window_l2pf(
         line_l2pf || bulk_l2pf,
@@ -2251,7 +2252,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
             if (attn_l2pf_join_guard.fork()) {
                 ds41::p20bd::cuda::launch_attn_window_l2pf(
                     pf_plan,
-                    ds41::p20bd::env_attn_l2pf_ctas(),
+                    attn_l2pf_ctas,
                     ds41::p20bd::env_attn_l2pf_pace_ns(),
                     s_aux_, bulk_l2pf, l2pf_windows::w3_evict_normal());
             }
@@ -2605,10 +2606,10 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
         rt_rope_tail64_bf16_kernel<<<dim3(H_local, M_q), 32, 0, stream_>>>(
             d_o_local_, d_pos_q, freqs32, M_q, H_local, kHeadDim, true);
     }
-    // One and two nodes join the side stream of the attention-window L2PF before `wo_a`, unless DS41_ATTN_L2PF_LATE_JOIN=1.
+    // One node joins the side stream of the attention-window L2PF before `wo_a`, two nodes only with DS41_ATTN_L2PF_LATE_JOIN=0.
     // Three and four nodes join it at the end of the segment (rejoin_aux_stream_checked): an event wait here would delay
     // `wo_a` until the prefetch is done and keep it from overlapping the flash attention (PDL).
-    if (!attn_l2pf_join_guard.join_or_defer(/*join_now=*/tp_policy_.nvme_offload && !ds41::p20bd::env_attn_l2pf_late_join())) {
+    if (!attn_l2pf_join_guard.join_or_defer(/*join_now=*/tp_policy_.nvme_offload && !ds41::p20bd::env_attn_l2pf_late_join(tp_policy_.long_core_l2pf))) {
         if (err_out) *err_out = "attn_window_l2pf side-stream join failed";
         return false;
     }
