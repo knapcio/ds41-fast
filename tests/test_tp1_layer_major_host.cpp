@@ -890,6 +890,7 @@ public:
     int               tp1_lm_layer_ = 0;
     int               tp1_lm_subs_;
     uint64_t          tp1_lm_fallbacks_ = 0;
+    bool                  tp2_join_on_ = true; // DS41_PREFILL_JOIN_CHUNKS
     int                   tp2_copy_slots_ = 0; // DS41_PREFILL_COPY_COLD
     std::vector<uint8_t*> tp2_copy_refs_;
     int                   copy_writes = 0;
@@ -1131,6 +1132,7 @@ void test_loan_plan() {
     }
     CHECK(lm::copy_slots(1, nullptr) == 0 && lm::copy_slots(1, "0") == 0 && lm::copy_slots(1, "1") == lm::kCopySlots);
     CHECK(lm::copy_slots(1, "12") == 12 && lm::copy_slots(1, "900") == lm::kMaxCopySlots && lm::copy_slots(1, "-3") == 0);
+    CHECK(lm::copy_slots(1, "4294967297") == lm::kMaxCopySlots && lm::copy_slots(1, "99999999999999999999") == lm::kMaxCopySlots);
     CHECK(lm::copy_slots(2, "1") == 0 && lm::copy_slots(4, "24") == 0);
     CHECK(lm::engram_ahead(nullptr) == 0 && lm::engram_ahead("1") == 1 && lm::engram_ahead("2") == 2 && lm::engram_ahead("7") == 2);
     for (int l = lm::kLowestLender; l < ds41::kNumLayers; ++l) tight[size_t(l)] = 65u;
@@ -1406,6 +1408,9 @@ void test_bits(int ranks) {
             const Result copy = run(c.from, c.total, c.subs, [](Runtime& rt) { rt.tp2_copy_slots_ = 24; }, 0, nullptr, true);
             CHECK(copy.sampled == on.sampled && copy.kv == on.kv && copy.loans == on.loans && copy.fallbacks == 0u);
             CHECK(on.copy_writes == 0 && copy.copy_writes == 24 * lm::kEncoderLayers * copy.loans);
+            // Without joined launches nothing would read the copies, so the pass borrows no slots for them.
+            const Result apart = run(c.from, c.total, c.subs, [](Runtime& rt) { rt.tp2_copy_slots_ = 24; rt.tp2_join_on_ = false; }, 0, nullptr, true);
+            CHECK(apart.sampled == on.sampled && apart.kv == on.kv && apart.loans == on.loans && apart.copy_writes == 0);
         }
         CHECK(off.sampled.size() == 1u && off.sampled == on.sampled);
         CHECK(off.kv == on.kv);
