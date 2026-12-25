@@ -54,6 +54,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ds41::runtime::tp2_stage_a {
@@ -99,6 +100,17 @@ inline std::string resolve_tp2_experts_bin_path(
         return pack_path.substr(0, pack_path.size() - kSuffixLen) + ".experts.bin";
     }
     return pack_path + ".experts.bin";
+}
+
+// Does the table of a pack list routed experts of the main layers? A pack of some layers may start at any of them, and
+// the drafter's experts (`mtp.*`) are in every pack.
+template <class Entries>
+inline bool pack_has_routed_experts(const Entries& entries) noexcept {
+    for (const auto& e : entries) {
+        const std::string_view name(e.name, ::strnlen(e.name, sizeof(e.name)));
+        if (name.rfind("layers.", 0) == 0 && name.find(".ffn.experts.") != std::string_view::npos) return true;
+    }
+    return false;
 }
 
 // Missing in-pack routed experts (`layers.{L}.ffn.experts.*`) are permitted ONLY on

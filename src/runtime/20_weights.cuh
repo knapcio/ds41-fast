@@ -1071,7 +1071,7 @@ bool Ds41ModelWeights::bind_from_pack(
         std::string resolved_expb = !experts_bin_path.empty()
             ? experts_bin_path
             : (!preset_expb.empty() ? preset_expb : ((env_expb && env_expb[0] != '\0') ? std::string(env_expb) : std::string{}));
-        const bool pack_has_routed = (loader.find("layers.0.ffn.experts.0.w1.weight") != nullptr);
+        const bool pack_has_routed = tp2_stage_a::pack_has_routed_experts(loader.entries());
         if (!resolved_expb.empty()) {
             if (::access(resolved_expb.c_str(), R_OK) != 0) {
                 if (err_out) {
