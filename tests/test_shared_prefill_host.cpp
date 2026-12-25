@@ -35,7 +35,8 @@ constexpr int kChunk = 16384;
 constexpr int kShort = 512;
 
 static void test_switch() {
-    CHECK(sp::max_parts(1, nullptr) == 0 && sp::max_parts(1, "") == 0 && sp::max_parts(1, "0") == 0 && sp::max_parts(1, "1") == 0);
+    CHECK(sp::max_parts(1, nullptr) == 4 && sp::max_parts(1, "") == 4 && sp::max_parts(1, "0") == 0 && sp::max_parts(1, "1") == 0);
+    CHECK(sp::max_parts(2, nullptr) == 0 && sp::max_parts(3, nullptr) == 0 && sp::max_parts(4, nullptr) == 0);
     CHECK(sp::max_parts(1, "2") == 2 && sp::max_parts(2, "4") == 4 && sp::max_parts(1, "99") == sp::kMaxParts);
     CHECK(sp::max_parts(3, "4") == 0 && sp::max_parts(4, "4") == 0); // all experts are in memory
 }

@@ -436,7 +436,10 @@ std::vector<Row> table() {
         {"DS41_TP1_LAYER_MAJOR_MAX_SUBCHUNKS", "4", kValue, [] { return n(ds41::tp1_lm::max_subchunks_from_env(1)); }},
         {"DS41_TP1_LAYER_MAJOR_TAIL", "0", kOptIn, [] { return b(ds41::tp1_lm::short_tail_from_env()); }},
         {"DS41_TP1_ENGRAM_AHEAD", "0", kOptIn, [] { return n(ds41::tp1_lm::engram_ahead_from_env()); }},
-        {"DS41_PREFILL_SHARED", "0", kOptIn, [] { return n(ds41::shared_prefill::max_parts_from_env(1)); }},
+        {"DS41_PREFILL_SHARED", "4", kValue, [] {
+            // One node; 0 at two.
+            using ds41::shared_prefill::max_parts_from_env;
+            return max_parts_from_env(2) == 0 ? n(max_parts_from_env(1)) : std::string("other"); }},
         {"DS41_TP2_PROFILE_NVME", "0", kTest, {}, "include/ds41_tp2_nvme_proxy.hpp", "std::getenv(\"DS41_TP2_PROFILE_NVME\")"},
         {"DS41_PREFILL_WAVE_TRACE", "0", kTest, {}, "src/runtime/26b_tp2_prefill_waves.cuh", "std::getenv(\"DS41_PREFILL_WAVE_TRACE\")"},
         {"DS41_TEST_PREFILL_READ_FAULT", "0", kTest, {}, "include/ds41_tp2_prefill_wave_lm.cuh", "std::getenv(\"DS41_TEST_PREFILL_READ_FAULT\")"},

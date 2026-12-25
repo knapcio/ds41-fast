@@ -31,9 +31,12 @@ inline constexpr int kFirstLender = kNumEncoderLayers;
 // The lowest bit of a cut mask, prefill_slice::kMinCutLayer.
 inline constexpr int kMinCut = 2;
 
-// DS41_PREFILL_SHARED: the most chunks of one pass, 2..8, 0 = off. Three and four ranks hold all experts in memory.
+// DS41_PREFILL_SHARED: the most chunks of one pass, 2..8, 0 = off. Unset: 4 on one rank, where a prompt waits for the
+// drive most of the time. Two ranks keep twice the experts in memory, and there the first tokens came later on average.
+// Three and four ranks hold all experts in memory.
 inline int max_parts(int world_size, const char* v) noexcept {
-    if (world_size < 1 || world_size > 2 || !v || v[0] == '\0') return 0;
+    if (world_size < 1 || world_size > 2) return 0;
+    if (!v || v[0] == '\0') return world_size == 1 ? 4 : 0;
     const int n = std::atoi(v);
     return n < 2 ? 0 : std::min(n, kMaxParts);
 }
