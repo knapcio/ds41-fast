@@ -544,6 +544,13 @@ void test_config() {
         CHECK(rp::resolve_config(1, "1", nullptr, nullptr, bad, bad[0] == '1' ? "0" : bad).whole == (bad[0] == '\0'));
     }
 
+    // DS41_OFFLOAD_DOORBELL_FIRST: bits 2 and 4 say when the rest follows, so they mean nothing without bit 1.
+    for (const int w : {1, 2}) {
+        for (const char* v : {"1", "3", "5", "7"}) CHECK(rp::doorbell_first_from(w, v) == static_cast<unsigned>(v[0] - '0'));
+        for (const char* v : {"0", "2", "4", "6", "8", "11", "x", "-1"}) CHECK(rp::doorbell_first_from(w, v) == 0u);
+    }
+    for (const int w : {3, 4}) CHECK(rp::doorbell_first_from(w, nullptr) == 0u && rp::doorbell_first_from(w, "1") == 0u);
+
     // Guesses for the next layer keep their places, the others get what is left.
     rp::Prediction a{}, b{};
     a.count = 2u; a.eids[0] = 7u; a.eids[1] = 9u;

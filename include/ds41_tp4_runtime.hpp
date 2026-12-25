@@ -5554,7 +5554,9 @@ private:
         bool run_shared,
         bool sp_active,
         bool force_prefill_kernels,
-        const std::function<bool()>& finish_shared,
+        const std::function<bool()>& start_shared,  // DS41_OFFLOAD_DOORBELL_FIRST, else it does nothing
+        const std::function<bool()>& finish_shared, // starts it as well if nobody has
+        bool pred_scores_ready,
         const __nv_bfloat16* d_x_norm,
         float* d_moe_out,
         std::string* err_out
@@ -5562,8 +5564,10 @@ private:
     // Launches the guess of the cold experts of `layer_id + 1` on `s_aux_`, behind the request that `stream_` has just
     // posted. `launched` = false when this layer or pass does not predict. The caller joins `s_aux_` before `d_x_norm`
     // or the request number change.
+    // Part `Scores` is the part that can go before the request, `Guess` the rest.
+    enum class RouterPredPart { Both, Scores, Guess };
     bool launch_offload_router_pred(
-        int layer_id, int M, const __nv_bfloat16* d_x_norm, bool& launched, std::string* err_out);
+        int layer_id, int M, const __nv_bfloat16* d_x_norm, RouterPredPart part, bool& launched, std::string* err_out);
 
     // One prefill chunk of a layer for the TP=2 wave sweep (src/runtime/26b_tp2_prefill_waves.cuh).
     struct Tp2PrefillChunk {
@@ -5751,6 +5755,7 @@ private:
     std::array<ds41::tp2::Tp2HostNumaSlab, ds41::tp2::kPrefillScratchBanks> tp2_prefill_bank_slabs_{};
     ds41::tp2::Tp2HostNumaSlab tp2_pad_slab_{};
     ds41::router_pred::Config  tp2_router_pred_{};    // DS41_OFFLOAD_ROUTER_PRED*
+    unsigned                   offload_doorbell_first_ = 0u; // DS41_OFFLOAD_DOORBELL_FIRST
     ds41::cold_shield::Config  cold_shield_cfg_{};    // DS41_TP2_COLD_SHIELD*, off without the offload
     ds41::tp2::Tp2HostNumaSlab tp2_probation_slab_{}; // W13 bytes read ahead for the next layer
     ds41::tp2::Tp2ExpertCacheDir         tp2_cache_dir_{};

@@ -739,6 +739,16 @@ static void test_wave_b2_source_wiring_invariants() {
     CHECK(pos_b_pipe != std::string::npos && pos_b_cold != std::string::npos);
     CHECK(pos_fin_sh != std::string::npos && pos_comb != std::string::npos);
     CHECK(pos_b_pipe < pos_fin_sh && pos_b_cold < pos_fin_sh && pos_fin_sh < pos_comb);
+    // DS41_OFFLOAD_DOORBELL_FIRST: the request, the guess, the shared expert, the resident experts. The path with cold
+    // banks never starts it by itself: finish_shared() does before it waits, so no path reads the output of an old pass.
+    const size_t pos_bell  = dec_block.find("launch_tp2_split_hot_cold_csr(");
+    const size_t pos_guess = dec_block.find("!launch_offload_router_pred(");
+    const size_t pos_start = dec_block.find("!start_shared()");
+    CHECK(pos_bell < pos_guess && pos_guess < pos_start && pos_start < dec_block.find("launch_tp2_decode_phase_a_hot_slots("));
+    const size_t fin_beg = s26_src.find("auto finish_shared = [&]()");
+    const size_t fin_go  = s26_src.find("if (!start_shared()) return false;", fin_beg);
+    CHECK(fin_beg != std::string::npos && fin_go < s26_src.find("cudaStreamWaitEvent(stream_, ev_shared_done_, 0)", fin_beg));
+    CHECK(s26_src.find("shared_due = true;", fin_beg) < s26_src.find("if (!doorbell_first && !start_shared()) return false;", fin_beg));
     // DS41_TP2_EARLY_PROMOTE: behind the cold W13 compute, ahead of the wait for W2, and told to the promotion.
     const size_t pos_w13 = sp_src.find("rt_tp2_split_w1w3_m32_kernel<true, true, true>", pbp_pos);
     const size_t pos_ep  = sp_src.find("rt_tp2_promote_w13_early_kernel<<<", pbp_pos);
