@@ -74,9 +74,10 @@ inline bool short_tail_from_env(int world_size) noexcept {
 
 // DS41_PREFILL_COPY_COLD (one rank, default 0): so many cold experts of a wave go to device memory before the matrix
 // kernels of a joined launch (DS41_PREFILL_JOIN_CHUNKS) read them. The bank is pinned host memory, which the GPU never
-// keeps in its L2 cache, so every tile reads the weights from DRAM again. `1` = kCopySlots.
-inline constexpr int kCopySlots    = 24;
-inline constexpr int kMaxCopySlots = 48;
+// keeps in its L2 cache, so every tile reads the weights from DRAM again. `1` = kCopySlots: of the up to 18 cold experts
+// of a wave, 16 at most had enough rows (tma::kCopyMinRows) in captured routings of 64K rows.
+inline constexpr int kCopySlots    = 16;
+inline constexpr int kMaxCopySlots = 24;
 inline int copy_slots(int world_size, const char* v) noexcept {
     const int n = world_size == 1 && v ? std::atoi(v) : 0;
     return n == 1 ? kCopySlots : std::clamp(n, 0, kMaxCopySlots);

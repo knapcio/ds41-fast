@@ -1064,7 +1064,7 @@ void test_loan_plan() {
         }
     }
     // DS41_PREFILL_COPY_COLD: whole slots behind the frames of a layer, and no more than the layers can lend.
-    for (const uint32_t cap : {80u, 100u, 126u}) for (const uint32_t want : {1u, 24u, 48u}) for (const int chunks : {2, 4}) {
+    for (const uint32_t cap : {80u, 100u, 126u}) for (const uint32_t want : {1u, 16u, 48u}) for (const int chunks : {2, 4}) {
         std::array<uint32_t, ds41::kNumLayers> n{};
         for (int l = lm::kLowestLender; l < ds41::kNumLayers; ++l) n[size_t(l)] = lm::lendable_slots(cap, 0u);
         const lm::Loan plain = lm::plan_largest_loan(chunks, 16384, 18100224u, n);
