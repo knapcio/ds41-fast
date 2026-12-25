@@ -454,10 +454,10 @@ std::vector<Row> table() {
                  ? n(static_cast<int>(row_plan_from_env(1))) : std::string("other");
          }},
         {"DS41_TP2_EVICTION", "corouted", kValue, [] {
-             // One node. Two nodes: lfu.
+             // The same on two nodes.
              ds41::tp2::EvictionPolicy p{}, p2{};
              const bool ok = ds41::tp2::parse_eviction_policy(nullptr, 1, p) && ds41::tp2::parse_eviction_policy(nullptr, 2, p2) &&
-                             p2 == ds41::tp2::EvictionPolicy::DecayingLfu;
+                             p2 == ds41::tp2::EvictionPolicy::CoRouted;
              return std::string(ok ? ds41::tp2::eviction_policy_name(p) : "other");
          }},
         {"DS41_TP2_EARLY_PROMOTE", "1", kOn, {}, "include/ds41_tp2_split_moe.cuh", ": world_size == 1;"}, // off at two nodes
