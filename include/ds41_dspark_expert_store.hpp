@@ -48,12 +48,19 @@ struct Decision {
     const char* note  = nullptr; // why the answer differs from what the setting says
 };
 
+inline constexpr int kDefaultPercent = 50; // one node with experts of the main model on NVMe
+
 // `env` is DS41_TP1_DSPARK_EXPERT_CACHE: how many percent of the draft experts stay in memory.
 inline Decision decide(int world_size, bool nvme_offload, const char* env) noexcept {
-    if (!env_is_explicitly_set(env)) return {};
-    char* end = nullptr;
-    const long pct = std::strtol(env, &end, 10);
-    const bool valid = end != env && *end == '\0' && pct >= 0 && pct <= 100;
+    long pct = kDefaultPercent;
+    bool valid = true;
+    if (env_is_explicitly_set(env)) {
+        char* end = nullptr;
+        pct   = std::strtol(env, &end, 10);
+        valid = end != env && *end == '\0' && pct >= 0 && pct <= 100;
+    } else if (world_size != 1 || !nvme_offload) {
+        return {};
+    }
     if (valid && (pct == 0 || pct == 100)) return {};
     if (world_size != 1 || !nvme_offload) {
         return {0, false, "applies to one node that reads experts of the main model from NVMe"};
@@ -138,8 +145,8 @@ public:
     DsparkExpertStore(const DsparkExpertStore&) = delete;
     DsparkExpertStore& operator=(const DsparkExpertStore&) = delete;
 
-    // For one request, with all its reads and the time it leaves the drive to others. Less than the GPU waits, so that a
-    // drive that does not answer is reported as what it is.
+    // For one request, with all its reads and the time it leaves the drive to others. The last submission can add
+    // submit_retry_ms (1 s). Less than the GPU waits, so that a drive that does not answer is reported as what it is.
     static constexpr uint32_t kReadLimitMs = 8000u;
 
     // Before the pack is loaded. False: this node cannot read without blocking, so all experts have to stay in memory.

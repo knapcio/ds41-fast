@@ -300,7 +300,7 @@ std::vector<int> pick(std::mt19937& rng, int n) {
 
 void test_policy() {
     for (int w : {1, 2, 3, 4}) {
-        for (const char* off : {static_cast<const char*>(nullptr), "", "0", "100"}) {
+        for (const char* off : {"0", "100"}) {
             const auto d = dx::decide(w, w <= 2, off);
             CHECK(d.slots == 0 && !d.fatal && !d.note);
         }
@@ -308,6 +308,11 @@ void test_policy() {
             const auto d = dx::decide(w, w <= 2, bad);
             CHECK(d.slots == 0 && d.fatal == (w == 1) && d.note != nullptr);
         }
+    }
+    for (const char* unset : {static_cast<const char*>(nullptr), ""}) { // on where it applies, silent elsewhere
+        CHECK(dx::decide(1, true, unset).slots == 192 && !dx::decide(1, true, unset).fatal && !dx::decide(1, true, unset).note);
+        CHECK(dx::decide(1, false, unset).slots == 0 && !dx::decide(1, false, unset).note);
+        for (int w : {2, 3, 4}) CHECK(dx::decide(w, w == 2, unset).slots == 0 && !dx::decide(w, w == 2, unset).note);
     }
     CHECK(dx::decide(1, true, "50").slots == 192 && dx::decide(1, true, "34").slots == 131 && dx::decide(1, true, "99").slots == 381);
     CHECK(dx::decide(1, true, "33").fatal && dx::decide(1, true, "1").fatal);
