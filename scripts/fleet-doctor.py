@@ -15,6 +15,7 @@ Checks:
   4. InfiniBand / RoCE hardware & port error counters (zero error growth check)
   5. Pack & DS41EXPB expert-pack presence and header magic / layout validation
   6. Critical DS41_* runtime environment snapshot & deterministic parity digest
+  7. MemTotal and Kexec HandOver (KHO): memory that the kernel keeps for itself. Only warns
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import struct
 import sys
 from pathlib import Path
@@ -31,6 +33,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 DS41EXPB_MAGIC = b"DS41EXPB"
 DS41EXPB_HEADER_MIN_BYTES = 128
 DS41EXPB_MIN_DATA_OFFSET = 131072  # align_up(256 + N*64, 131072); 1 MiB for 40x384
+
+# MemTotal of a DGX Spark in MiB: 124,610 with kernel 6.17.0-1032-nvidia (read on six machines). From boot logs that other
+# owners posted: about 122,600 with kernel 6.11, and about 115,200 where 7 to 9 GiB were missing. The limit lies between the
+# last two, so a healthy older system gets no warning.
+SPARK_MEM_TOTAL_MIB = 124610
+SPARK_LOW_MEM_TOTAL_MIB = 120000
 
 ROCE_ERROR_COUNTERS: Tuple[str, ...] = (
     "port_rcv_errors",
@@ -93,6 +101,60 @@ def check_mem_available(meminfo_path: Path, min_free_mib: int) -> Dict[str, Any]
         "mem_total_mib": total_mib,
         "min_free_mib": min_free_mib,
         "detail": f"MemAvailable={avail_mib} MiB (min={min_free_mib} MiB)",
+    }
+
+
+def kho_state(release: str, cmdline: str, kernel_config: Optional[str]) -> str:
+    """Whether the kernel reserves memory for Kexec HandOver (KHO): "off", or a text that says why it is or may be on."""
+    enabled: Optional[bool] = None
+    for value in re.findall(r"(?:^|\s)kho=(\S*)", cmdline):  # read like the kernel does (kstrtobool), the last one counts
+        if re.match(r"[ety1]|on", value, re.I):
+            enabled = True
+        elif re.match(r"[dfn0]|of", value, re.I):
+            enabled = False
+    if enabled is not None:
+        return "is on (kernel command line)" if enabled else "off"
+    if kernel_config is not None:
+        on = re.search(r"^CONFIG_KEXEC_HANDOVER_ENABLE_DEFAULT=y$", kernel_config, re.M)
+        return "is on (default of this kernel, no kho=off on its command line)" if on else "off"
+    # 7.0.0-1019-nvidia turns it on by default, 7.0.0-1025 and 7.0.0-1027 do not.
+    return "may be on (default of some 7.x kernels, no kho=off on the command line)" if release.startswith("7.") else "off"
+
+
+def check_kernel_reserve(meminfo_path: Path, osrelease_path: Path, cmdline_path: Path, boot_dir: Path) -> Dict[str, Any]:
+    """Warns when the kernel seems to keep several GiB for itself. Never fails: its effect on ds41-fast is not measured."""
+    def read(path: Path) -> Optional[str]:
+        try:
+            return path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return None
+
+    total = re.search(r"^MemTotal:\s+(\d+)", read(meminfo_path) or "", re.M)
+    release = read(osrelease_path)
+    if total is None or not release:
+        return {
+            "name": "kernel_reserve",
+            "status": "skip",
+            "detail": f"{meminfo_path} or {osrelease_path} not readable (non-Linux host)",
+        }
+    total_mib = int(total[1]) // 1024
+    kho = kho_state(release, read(cmdline_path) or "", read(boot_dir / f"config-{release}"))
+    notes: List[str] = []
+    if total_mib < SPARK_LOW_MEM_TOTAL_MIB:
+        notes.append(f"a DGX Spark usually has about {SPARK_MEM_TOTAL_MIB} MiB")
+    if kho != "off":
+        # Its own check: Linux can count the reserved memory in MemTotal although only some allocations may use it.
+        notes.append(f"Kexec HandOver {kho}, and other owners report 7 to 9 GiB less memory with it")
+    detail = f"MemTotal={total_mib} MiB, kernel {release}"
+    if notes:
+        detail += f"; {'; '.join(notes)}. Only a warning, see docs/running.md"
+    return {
+        "name": "kernel_reserve",
+        "status": "warn" if notes else "pass",
+        "mem_total_mib": total_mib,
+        "kernel": release,
+        "kho": kho,
+        "detail": detail,
     }
 
 
@@ -332,6 +394,7 @@ def run_doctor(args: argparse.Namespace) -> Tuple[int, Dict[str, Any]]:
 
     checks: List[Dict[str, Any]] = [
         check_mem_available(Path(args.meminfo), min_free),
+        check_kernel_reserve(Path(args.meminfo), Path(args.osrelease), Path(args.cmdline), Path(args.boot_dir)),
         check_watermark_boost(Path(args.watermark_boost_path)),
         check_roce_mtu(Path(args.sys_net), args.roce_ifaces, args.expected_mtu),
         check_roce_counters(Path(args.sys_ib)),
@@ -357,6 +420,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--expected-mtu", type=int, default=9000, help="Expected RoCE interface MTU (default: 9000)")
     p.add_argument("--roce-ifaces", nargs="*", default=[], help="Explicit RoCE interface names to inspect")
     p.add_argument("--meminfo", type=str, default="/proc/meminfo")
+    p.add_argument("--osrelease", type=str, default="/proc/sys/kernel/osrelease")
+    p.add_argument("--cmdline", type=str, default="/proc/cmdline")
+    p.add_argument("--boot-dir", type=str, default="/boot", help="Directory with config-<kernel release>")
     p.add_argument("--watermark-boost-path", type=str, default="/proc/sys/vm/watermark_boost_factor")
     p.add_argument("--sys-net", type=str, default="/sys/class/net")
     p.add_argument("--sys-ib", type=str, default="/sys/class/infiniband")
