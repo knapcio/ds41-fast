@@ -578,7 +578,7 @@ public:
         const uint8_t sparse_a2a = (pf != 0u && sparse_a2a_enabled_) ? 1u : 0u;
         const uint8_t async_roce = (pf != 0u && async_roce_enabled_) ? 1u : 0u;
         const uint8_t dec_compact =
-            (pf != 0u && decode_compact_roce_enabled_ && gpu_dequant_enabled_ && !parse_fuse_decode_allowed()) ? 1u : 0u;
+            (pf != 0u && decode_compact_roce_enabled_ && gpu_dequant_enabled_) ? 1u : 0u; // also with fusion, which ends at 96 rows
         const uint32_t compact_max_m =
             (dec_compact != 0u) ? static_cast<uint32_t>(ds41::engram_dpf::kCompactRoceMaxM) : 0u;
         h = fnv1a_update(h, &act, sizeof(act));
