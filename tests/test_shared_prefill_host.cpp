@@ -303,7 +303,9 @@ struct TwoRanks {
 
 struct LoanRank {
     static constexpr size_t kSlot = size_t{8} << 20;
-    ds41::tp2::Tp2ExpertCacheDir dir;
+    // On the heap: one directory takes 0.7 MB, and test_loan() has a dozen of them.
+    std::unique_ptr<ds41::tp2::Tp2ExpertCacheDir> heap = std::make_unique<ds41::tp2::Tp2ExpertCacheDir>();
+    ds41::tp2::Tp2ExpertCacheDir& dir = *heap;
     std::set<int>    cannot_lend; // layers whose slots are in the display carveout
     bool             refuse = false;
     std::vector<int> work{3, 16384, 1, 0, 16384, 2, 0, 9000, 5, 0};
