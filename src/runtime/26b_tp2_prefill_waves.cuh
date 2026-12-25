@@ -589,7 +589,9 @@ bool Ds41Tp4Runtime::run_tp2_prefill_wave_sweep(int layer, int prestream_layer, 
             tp2_wave_trace_->text += "{\"k\":\"T\",\"L\":" + std::to_string(layer) + ",\"read\":" + std::to_string(t.read) +
                 ",\"guessed\":" + std::to_string(t.guessed) + ",\"used\":" + std::to_string(t.guess_used) +
                 ",\"dropped\":" + std::to_string(t.dropped) + ",\"evicted\":" + std::to_string(t.evicted) +
-                ",\"wait_ms\":" + std::to_string(static_cast<double>(t.wait_ns) * 1e-6) + "}\n";
+                ",\"wait_ms\":" + std::to_string(static_cast<double>(t.wait_ns) * 1e-6) +
+                ",\"busy_ms\":" + std::to_string(static_cast<double>(t.busy_ns) * 1e-6) +
+                ",\"full_ms\":" + std::to_string(static_cast<double>(t.full_ns) * 1e-6) + "}\n";
         }
         if (test_fault == wl::TestReadFault::Unused) {
             uint16_t e = 0u;

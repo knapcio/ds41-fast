@@ -495,6 +495,9 @@ public:
     void exit_prefill() noexcept {
         dec_saturating(prefill_active_);
     }
+    // The layer whose experts the prefill stream reads for the GPU, -1 before the first one.
+    void set_prefill_layer(int layer) noexcept { prefill_layer_.store(layer, std::memory_order_release); }
+    int  prefill_layer() const noexcept { return prefill_layer_.load(std::memory_order_acquire); }
 
     void enter_engram_critical() noexcept {
         engram_critical_.fetch_add(1u, std::memory_order_acq_rel);
@@ -872,6 +875,7 @@ private:
     std::atomic<uint32_t> expert_demand_active_{0u};
     std::atomic<uint32_t> p0_waiting_{0u};
     std::atomic<uint32_t> prefill_active_{0u};
+    std::atomic<int>      prefill_layer_{-1};
     std::atomic<uint32_t> decode_active_{0u};
     std::atomic<uint32_t> engram_critical_{0u};
     std::atomic<uint32_t> kv_write_qd_{0u};
