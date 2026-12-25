@@ -46,8 +46,12 @@ inline bool enabled_for(int inter_per_rank) noexcept {
 // DS41_TP2_PREFILL_TMA_ROWS: the smallest chunk that uses these kernels. The scalar kernels read each expert once per
 // 32 of its rows, these once per 96 or 128.
 // On their own both take the same time at 512 rows, below that the scalar ones win. Two nodes: with 768 the first token
-// of prompts of 1K to 3K tokens came about 1 % earlier. One node: same output with 768, speed not measured.
-inline constexpr int min_rows_default(int inter_per_rank) noexcept { return inter_per_rank == kInterTp1 ? 4096 : 768; }
+// of prompts of 1K to 3K tokens came about 1 % earlier. One node: with 768 the kernels of a layer need 33 instead of
+// 38 ms at 1,024 rows and 36 instead of 54 ms at 2,048 (`--time-rows` of the wave test), but the first token of such
+// prompts came only 0.1 % earlier (8 prompts, 8.1 to 9.9 s, same output). The reads probably hide it, not traced.
+inline constexpr int kMinRowsOneNode  = 4096;
+inline constexpr int kMinRowsTwoNodes = 768;
+inline constexpr int min_rows_default(int inter_per_rank) noexcept { return inter_per_rank == kInterTp1 ? kMinRowsOneNode : kMinRowsTwoNodes; }
 inline constexpr int kMinRowsFloor   = 129; // smaller batches take the decode path
 inline constexpr int kMinRowsCeiling = 4096;
 inline int parse_min_rows(const char* raw, int inter_per_rank) noexcept {
@@ -66,7 +70,9 @@ inline int env_min_rows(int inter_per_rank) noexcept {
 // ds41_prefill_w1w3_pipe.cuh, 0 = P43A for every chunk. The output is the same. On at two nodes, off at one.
 // Below these rows P43A is faster in one of the slot forms or CUDA versions: at 8,192 rows and width 1152 with raw slots
 // and CUDA 13.0, at 12,288 rows and width 2304 with both forms (`--time` of the wave test).
-inline constexpr int pipe_min_rows(int inter_per_rank) noexcept { return inter_per_rank == kInter ? 10240 : 16384; }
+inline constexpr int kPipeMinRowsOneNode  = 16384;
+inline constexpr int kPipeMinRowsTwoNodes = 10240;
+inline constexpr int pipe_min_rows(int inter_per_rank) noexcept { return inter_per_rank == kInter ? kPipeMinRowsTwoNodes : kPipeMinRowsOneNode; }
 inline constexpr bool pipe_default(int inter_per_rank) noexcept { return inter_per_rank == kInter; }
 inline bool parse_pipe(const char* raw, int inter_per_rank) noexcept {
     if (!raw || raw[0] == '\0') return pipe_default(inter_per_rank);

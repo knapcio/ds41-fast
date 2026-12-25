@@ -3158,12 +3158,13 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
 
     std::fprintf(stderr,
                  "[ds41_tp2] rank=%d %s NVMe offload ready: avg_cap=%u (total_slots=%u %s, min=%u max=%u, slabs=%u, "
-                 "o_direct=%d) staging=%u+%u prefill_bank=2x%u(%u borrowed) prefill_stream=%d prefill_tma=%d prefill_join=%d partials_max_m=%d carveout=%llu/%llu MiB "
+                 "o_direct=%d) staging=%u+%u prefill_bank=2x%u(%u borrowed) prefill_stream=%d prefill_tma=%d from %d rows prefill_join=%d partials_max_m=%d carveout=%llu/%llu MiB "
                  "preload=%.2fs residency_digest=0x%016llx cuda_graph=%d prefill_seed=%u from %d rows idle_load=%u early_promote=%d promo_stream=%d cold_beside=%d combine_tx=%d doorbell_first=%d eviction=%s\n",
                  weights_->rank(), is_mode_a ? "Mode-A(cudaMalloc)" : "Mode-B(HOST_NUMA)",
                  avg_cap, total_slots, ds41::tp2_budget::cap_profile_name(cap_profile), min_cap, max_cap, active_slabs,
                  used_o_direct ? 1 : 0, tp2_staging_slots_, tp2_overflow_staging_slots_, tp2_prefill_bank_slots_, pf_banks.borrowed,
-                 tp2_pf_stream_.ready() ? 1 : 0, tp2_pf_tma_ready_ ? 1 : 0, tp2_join_on_ ? 1 : 0, tp2_partials_max_m_,
+                 tp2_pf_stream_.ready() ? 1 : 0, tp2_pf_tma_ready_ ? 1 : 0, ds41::tp2_prefill_tma::env_min_rows(nvme_spec().inter_per_rank),
+                 tp2_join_on_ ? 1 : 0, tp2_partials_max_m_,
                  static_cast<unsigned long long>(tp2_display_carveout_.used_bytes() >> 20),
                  static_cast<unsigned long long>(tp2_display_carveout_.total_bytes() >> 20),
                  preload_s,

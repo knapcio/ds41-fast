@@ -20,9 +20,10 @@
 //
 // 1 to 5 run with W1/W3 in P43A and in the pipelined kernel (DS41_TP2_PREFILL_PIPE).
 //
-// Usage: test_tp2_prefill_waves_gpu_<width> [--time REPS | --time-w2 | --time-hints REPS] [rows...]   (default 129 512 1000 2048 3584 4100 8192 16384)
+// Usage: test_tp2_prefill_waves_gpu_<width> [--time REPS | --time-w2 | --time-hints REPS | --time-rows REPS] [rows...]   (default 129 512 1000 2048 3584 4100 8192 16384)
 //        --time: milliseconds of the two W1/W3 kernels instead, on captured routings. Run it from the repository root.
 //        --time-w2: 3 with the shared expert in front against 5, in milliseconds.
+//        --time-rows: a layer in the scalar and in the tensor-core kernels, in milliseconds, on captured routings.
 //        --time-hints: 5 without and with L2 hints, in milliseconds, on captured routings (width 1152, repository root).
 // Exit code: 0 = every byte equal, 1 = a difference or a CUDA error.
 #ifndef DS41_FIXTURE_INTER
@@ -860,6 +861,106 @@ void time_w1w3(const std::string& path, int reps, const std::vector<int>& rows) 
     }
 }
 
+// DS41_TP2_PREFILL_TMA_ROWS: W1/W3 and W2 of a layer in the scalar and in the tensor-core kernels in turn, on the captured
+// routings. One wave with every expert, then the waves of a node that holds about as many experts as in service. The bytes
+// of both are compared first.
+void time_rows(int reps, const std::vector<int>& rows) {
+    constexpr int kMostWaves = kE / kBank + 1;
+    const Slots slots(2300);
+    const int most = *std::max_element(rows.begin(), rows.end());
+    Rig rig(slots, most, most);
+    Buf<tma::WaveTable> maps{size_t(kMostWaves)};
+    Buf<const uint8_t*> table{size_t(kMostWaves) * kE};
+    Buf<int32_t> tile_ei{size_t(kMostWaves) * tma::kTileCap}, tile_moff{size_t(kMostWaves) * tma::kTileCap};
+    Buf<int32_t> tiles{size_t(kMostWaves)}, counts{size_t(kMostWaves)};
+    cudaEvent_t a, b;
+    CHECK_CUDA(cudaEventCreate(&a));
+    CHECK_CUDA(cudaEventCreate(&b));
+    const auto routes = load_routes("tests/w1w3_routes_32k.txt");
+    for (const int m : rows) for (const int resident : {int(kE), kI == tma::kInter ? 290 : 130}) {
+        const auto on = residents(resident, 5);
+        double ms[2]{}, saved = 0, least = 1e9, waves = 0;
+        int slower = 0;
+        for (const auto& r : routes) {
+            Chunk c(realize_counts(m, scale_counts(r.cnt, m), 77u + r.layer), 7000u + r.layer);
+            const auto plan = rig.begin({&c}, on, false);
+            const int n = int(plan.waves.size());
+            CHECK_TRUE(n <= kMostWaves, "waves");
+            std::vector<wl::WaveCsrSlice> parts;
+            for (int i = 0; i < n; ++i) {
+                const auto& wave = plan.waves[size_t(i)];
+                auto& h = rig.wave_host.p[i];
+                std::array<const uint8_t*, kE> bases{};
+                for (const uint16_t e : wave.active_eids) bases[e] = slots.ref(e, true);
+                CHECK_TRUE(tma::fill_wave_table(bases.data(), slots.index, slots.maps, h.table), "wave table");
+                const auto part = wl::find_wave_csr_slice(c.act.data(), int(c.act.size()), wave.e_lo, wave.e_hi);
+                parts.push_back(part);
+                h.experts = part.ei_count;
+                h.tiles = Rig::tiles(c, part.ei_begin, part.ei_count, h.ei, h.moff);
+                const auto up = [](auto* to, const void* from, size_t bytes) { CHECK_CUDA(cudaMemcpy(to, from, bytes, cudaMemcpyHostToDevice)); };
+                up(maps.p + i, &h.table, sizeof(h.table));
+                up(table.p + i * kE, bases.data(), sizeof(bases));
+                up(tile_ei.p + i * tma::kTileCap, h.ei, size_t(h.tiles) * 4);
+                up(tile_moff.p + i * tma::kTileCap, h.moff, size_t(h.tiles) * 4);
+                up(tiles.p + i, &h.tiles, 4);
+                up(counts.p + i, &h.experts, 4);
+            }
+            const auto run = [&](bool use_tma) {
+                CHECK_CUDA(cudaEventRecord(a, rig.compute));
+                for (int i = 0; i < n; ++i) {
+                    const auto& p = parts[size_t(i)];
+                    if (p.ei_count == 0) continue;
+                    CHECK_CUDA(cudaMemsetAsync(rig.ctr.p, 0, rig.ctr.bytes(), rig.compute));
+                    if (use_tma) {
+                        auto l = rig.wave_launch(c, p.ei_begin, p.ei_count, 0, 0, false, n == 1, counts.p + i, tiles.p + i);
+                        l.table = maps.p + i;
+                        l.tile_ei = tile_ei.p + i * tma::kTileCap;
+                        l.tile_moff = tile_moff.p + i * tma::kTileCap;
+                        CHECK_CUDA(ds41::runtime::launch_tp2_prefill_wave_tma(l, rig.compute));
+                        continue;
+                    }
+                    const int32_t *offs = c.csr.offs + p.ei_begin, *act = c.csr.act + p.ei_begin;
+                    const uint8_t* const* const t = table.p + i * kE;
+                    const bool cold = !plan.waves[size_t(i)].active_cold_eids.empty();
+                    CHECK_CUDA(sp::launch_tp2_prefill_w1w3_slots(c.x.p, c.xs.p, c.csr.rows, c.rw.p, offs, act, nullptr, counts.p + i, t,
+                        rig.inter.p, rig.inter_sc.p, rig.ctr.p, c.M(), kH, kI, kSms, rig.compute, true, cold, nullptr));
+                    CHECK_CUDA(sp::launch_tp2_prefill_w2_wave_accum_slots(rig.inter.p, rig.inter_sc.p, offs, act, p.ei_count, t,
+                        c.csr.rows, c.csr.slot, c.shared.p, c.out.p, c.M(), kH, kI, kSms, rig.compute, true, cold, nullptr));
+                }
+                CHECK_CUDA(cudaEventRecord(b, rig.compute));
+                return event_ms(a, b);
+            };
+            std::vector<uint8_t> fp8, sc;
+            std::vector<float> out;
+            for (const bool use_tma : {false, true}) { // warm-up, and the byte check
+                rig.inter.fill(0x55); rig.inter_sc.fill(0x55); c.out.fill(0x55);
+                CHECK_CUDA(cudaDeviceSynchronize());
+                run(use_tma);
+                rig.check_tickets();
+                if (!use_tma) { fp8 = rig.inter.get(); sc = rig.inter_sc.get(); out = c.out.get(); continue; }
+                rig.inter.compare(fp8, "timed wave: W1/W3 FP8");
+                rig.inter_sc.compare(sc, "timed wave: W1/W3 UE8M0");
+                c.out.compare(out, "timed wave: output");
+            }
+            std::vector<double> t[2], d;
+            for (int i = 0; i < reps; ++i) {
+                double v[2];
+                for (int k = 0; k < 2; ++k) v[k ^ (i & 1)] = run((k ^ (i & 1)) != 0);
+                for (int k = 0; k < 2; ++k) t[k].push_back(v[k]);
+                d.push_back(v[0] - v[1]);
+            }
+            const double s = median(d);
+            for (int k = 0; k < 2; ++k) ms[k] += median(t[k]) / double(routes.size());
+            saved += s / double(routes.size());
+            waves += double(n) / double(routes.size());
+            least = std::min(least, s);
+            slower += s <= 0;
+        }
+        std::printf("rows I=%d M=%5d resident=%d (%.1f waves), ms per layer: scalar %.2f, tensor-core %.2f, saved %.2f (%.1f %%), least %.2f, slower in %d of %zu\n",
+                    kI, m, resident, waves, ms[0], ms[1], saved, 100 * saved / ms[0], least, slower, routes.size());
+    }
+}
+
 // DS41_TP2_PREFILL_W2_HINTS: 0 and 1 in turn, on the captured routings. W1/W3 and W2 of a layer, W2 in it, and W2 as the
 // runtime launches it, with the half of the other node in the send buffer. The bytes of both are compared first.
 void time_hints(int reps, const std::vector<int>& rows) {
@@ -948,6 +1049,8 @@ int main(int argc, char** argv) {
     if (time) { --argc; ++argv; }
     int hint_reps = 0;
     if (argc > 2 && std::strcmp(argv[1], "--time-hints") == 0) { hint_reps = std::atoi(argv[2]); argc -= 2; argv += 2; }
+    int row_reps = 0;
+    if (argc > 2 && std::strcmp(argv[1], "--time-rows") == 0) { row_reps = std::atoi(argv[2]); argc -= 2; argv += 2; }
     if (argc > 1) {
         rows.clear();
         for (int i = 1; i < argc; ++i) rows.push_back(std::atoi(argv[i]));
@@ -977,6 +1080,10 @@ int main(int argc, char** argv) {
     if (hint_reps > 0) {
         CHECK_TRUE((tp2_w2_hints_v<true, true, false, kI>), "only width 1152 has a W2 kernel with hints");
         time_hints(hint_reps, rows);
+        return 0;
+    }
+    if (row_reps > 0) {
+        time_rows(row_reps, rows);
         return 0;
     }
     if (reps > 0) {
