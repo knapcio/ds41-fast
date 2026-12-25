@@ -37,12 +37,23 @@ case "$script" in
   *'GEN_ID="$3"; BIN_IN'*)
     [ "$rank" != 1 ] || { echo "FAIL $host: no GPU"; exit 1; }
     echo "LAUNCHED rank=$rank gen=$6 pid=11 watchdog=12 log=x" ;;
-  *) printf '%s\n' "COMPACT ok" "ENGRAM $(cat "engram$rank" 2>/dev/null || echo "- unchecked(no-manifest)")" "MEM 99999" "PACK rank$rank.ds41" "SHA $zeros $zeros $zeros $zeros $zeros" ;;
+  *) if [ -f "warn$rank" ]; then echo "WARN $(cat "warn$rank")"; fi
+     printf '%s\n' "COMPACT ok" "ENGRAM $(cat "engram$rank" 2>/dev/null || echo "- unchecked(no-manifest)")" "MEM 99999" "PACK rank$rank.ds41" "SHA $zeros $zeros $zeros $zeros $zeros" ;;
 esac
 """
 
 # Linux tools that the pre-flight needs, so that it also runs on macOS. sha256sum records what it reads.
+# With FAKE_PROC, awk reads the files of that directory instead of those in /proc.
 STUBS = {
+    "awk": """#!/bin/bash
+args=()
+for a in "$@"; do
+  case "$a" in /proc/*) [ -z "${FAKE_PROC:-}" ] || a="$FAKE_PROC/${a#/proc/}" ;; esac
+  args+=("$a")
+done
+exec /usr/bin/awk "${args[@]}"
+""",
+    "getconf": "#!/bin/sh\necho 4096\n",
     "flock": "#!/bin/sh\nexit 0\n",
     "setsid": "#!/bin/sh\nexit 1\n",
     "stat": """#!/usr/bin/env -S python3 -IS
@@ -117,11 +128,38 @@ class EngramShaTests(unittest.TestCase):
         result = subprocess.run(["bash", START], cwd=self.work, env=env, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("nothing started", result.stderr)
+        self.warnings = re.findall(r"^rank \d .*?: WARN (.*)$", result.stderr, re.M)
         errors = {int(rank): text for rank, text in re.findall(r"^rank (\d) .*?: FAIL \S+: (.*)$", result.stderr, re.M)}
         self.assertEqual(sorted(errors), list(range(self.world)), result.stderr)
         # The memory floor comes after the Engram check: whoever reaches it has passed.
         return ({rank: text for rank, text in errors.items() if "hard floor" not in text},
                 sorted(name for name in log.read_text().split() if name.startswith("engram_")))
+
+    def test_watermark_boost_only_warns(self):
+        """Linux hides memory while a zone has a watermark boost. The pre-flight says so and goes on, whatever /proc holds."""
+        self.make_pack(3)
+        proc = self.work / "proc"
+        (proc / "sys/vm").mkdir(parents=True)
+        (proc / "meminfo").write_text("MemTotal: 127600812 kB\nMemAvailable: 104857600 kB\n")
+        zones = ("Node 0, zone      DMA\n  pages free     875426\n        boost    {}\n        min      1\n"
+                 "Node 0, zone   Normal\n  pages free     456827\n        boost    {}\n        min      123175\n"
+                 "      nr_free_pages 456827\n")
+        active, factor = "holds a watermark boost of {} MiB", "vm.watermark_boost_factor=15000: Linux can report"
+        for setting, zoneinfo, text in (
+                ("15000", zones.format(0, 111946), active.format(437)), ("0", zones.format(0, 111946), active.format(437)),
+                ("15000", zones.format(512, 512), active.format(4)), ("15000", zones.format(0, 0), factor),
+                ("0", zones.format(0, 0), None), ("15000", None, factor), (None, None, None), ("0", "", None),
+                ("", "boost\nboost x\n", None), ("-1 x", "boost -5\n", None)):
+            with self.subTest(setting=setting, zoneinfo=zoneinfo):
+                for name, content in (("sys/vm/watermark_boost_factor", setting), ("zoneinfo", zoneinfo)):
+                    (proc / name).unlink(missing_ok=True)
+                    if content is not None:
+                        (proc / name).write_text(content + "\n")
+                # start() checks that every rank then stops at the memory floor, which comes after the warning.
+                self.assertEqual(self.start(FAKE_PROC=str(proc), DS41_VERIFY_ENGRAM="0")[0], {})
+                self.assertEqual(len(self.warnings), 0 if text is None else 3, self.warnings)
+                if text is not None:
+                    self.assertIn(text, self.warnings[0])
 
     def test_verified_once_then_only_after_a_change(self):
         for world, indent in ((4, 2), (3, 2), (3, None)):
@@ -446,6 +484,17 @@ class LauncherTests(unittest.TestCase):
                 self.assertIn(f"stop: all {world} ranks stopped", result.stderr)
                 self.assertEqual(sorted((Path(work) / "stops").read_text().splitlines()),
                                  [f"{host} rank={rank} gen={gen}" for rank, host in enumerate(hosts)])
+
+    def test_preflight_warnings_do_not_stop_the_start(self):
+        with tempfile.TemporaryDirectory() as work:
+            (Path(work) / "fake-ssh").write_text(FAKE_SSH)
+            (Path(work) / "warn1").write_text("free memory & more: 100 % 'reported' $HOME\\n")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+            env.update(DS41_SSH="bash fake-ssh", DS41_HOSTS="a b", DS41_PEERS="10.0.0.1:1,10.0.0.2:1")
+            result = subprocess.run(["bash", START], cwd=work, env=env, capture_output=True, text=True, timeout=30)
+            self.assertIn("launching 2 ranks", result.stdout, result.stderr)
+            self.assertEqual(re.findall(r"^.*WARNING: .*memory.*$", result.stderr, re.M),
+                             ["rank 1 (b): WARNING: free memory & more: 100 % 'reported' $HOME\\n"])
 
     def test_engram_exports_must_agree(self):
         good, other = "0x00000000000000aa ok(sha256)", "0x00000000000000bb ok(unchanged)"

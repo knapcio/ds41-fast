@@ -855,6 +855,16 @@ if [ "$PREBOOT_COMPACT" = "1" ]; then
     COMPACT_STATUS="skipped(no-sudo)"
   fi
 fi
+# While a zone has a watermark boost, Linux reports up to three times the boost less MemAvailable than there is. Only a warning.
+BOOST_FACTOR="$(awk "{print \$1; exit}" /proc/sys/vm/watermark_boost_factor 2>/dev/null)"
+BOOST_MIB="$(awk -v page="$(getconf PAGESIZE 2>/dev/null || echo 4096)" "\$1 == \"boost\" {n += \$2} END {printf \"%d\", n * page / 1048576}" /proc/zoneinfo 2>/dev/null)"
+case "$BOOST_FACTOR" in ""|*[!0-9]*) BOOST_FACTOR=0 ;; esac
+case "$BOOST_MIB" in ""|*[!0-9]*) BOOST_MIB=0 ;; esac
+if [ "$BOOST_MIB" -gt 0 ]; then
+  echo "WARN Linux holds a watermark boost of $BOOST_MIB MiB and reports up to three times that less free memory than there is. If this stays, put vm.watermark_boost_factor = 0 into a file in /etc/sysctl.d/ and restart the machine."
+elif [ "$BOOST_FACTOR" -gt 0 ]; then
+  echo "WARN vm.watermark_boost_factor=$BOOST_FACTOR: Linux can report up to 1.3 GiB less free memory than there is. Recommended: sudo sysctl -w vm.watermark_boost_factor=0"
+fi
 A="$(avail_mib)"
 [ -n "$A" ] && [ "$A" -ge "$MIN_FREE_MIB" ] || fail "MemAvailable ${A:-0} MiB < hard floor ${MIN_FREE_MIB} MiB"
 SHA_BIN="$(sha256sum "$BIN" | awk "{print \$1}")" || fail "sha256sum failed on $BIN"
@@ -1094,6 +1104,9 @@ for idx in $RANKS; do
     continue
   fi
   echo "$(rank_label "$idx"): pack=$pack compact=${compact:-unknown} engram=${engram#* } MemAvailable=${mem} MiB"
+  while IFS= read -r line; do
+    [[ "$line" != "WARN "* ]] || echo "$(rank_label "$idx"): WARNING: ${line#WARN }" >&2
+  done <"$out"
   if [[ "$engram" == 0x* ]]; then
     ref_engram="${ref_engram:-${engram%% *}}"
     if [[ "${engram%% *}" != "$ref_engram" ]]; then

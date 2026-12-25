@@ -227,6 +227,7 @@ The first requests after a start are slower, because the experts they need are n
 | `rank0.experts.bin` is missing or has a wrong header | Pack again with `--world-size 1` and without `--no-split-experts-bin` |
 | The memory plan does not fit | Set `DS41_TP2_AVG_CAP` to the value in the message, or close other programs |
 | `GB10 display carve-out unavailable` | Not an error. The engine runs with 1,968&nbsp;MiB less. It needs a Spark without a desktop session |
+| `WARNING:` with `watermark boost` or `vm.watermark_boost_factor` | The start goes on. When memory is fragmented, Linux can report up to 1.3&nbsp;GiB less free memory than there is, and this can last. `auto` then keeps fewer experts in RAM (76 fewer in one measured case), and images and long prompts can be refused earlier. `sudo sysctl -w vm.watermark_boost_factor=0` prevents it. To keep the setting, put `vm.watermark_boost_factor = 0` into a file in `/etc/sysctl.d/`. A boost that is already active and stays ends with a restart of the machine |
 | `io_uring` is not allowed in a container | Start the container with `--security-opt seccomp=scripts/seccomp-io-uring.json` |
 
 ## Credits
