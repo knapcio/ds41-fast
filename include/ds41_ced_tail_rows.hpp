@@ -7,6 +7,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <limits>
 
@@ -65,6 +66,31 @@ inline int reshard_plan(int world, int rank, int rows, int drop, int old_stride,
         }
     }
     return pair_cap;
+}
+
+// The three ways through a cut.
+//   Moved   only the rows that change their node. Send and receive buffer both lie in the scratch buffer.
+//   All     every row of the new blocks goes through the exchange, also from a rank to itself. The scratch buffer holds
+//           what is sent, and afterwards the new block as a whole.
+//   Gather  every rank gets all rows that are left.
+enum class Exchange { Moved, All, Gather };
+
+// Picks the way and fills the plan that belongs to it. The result is the same on all ranks. If the two buffers of Moved
+// do not fit (only with DS41_PREFILL_CHUNK of 5,121 or less), the rows are planned again as without DS41_CED_TAIL_ROWS:
+// All must never run with the plan of Moved, in which the rows that stay are missing.
+template <typename Range>
+inline Exchange plan_exchange(int world, int rank, int rows, int drop, int old_stride, int new_stride, bool moved_only,
+                              size_t row_bytes, size_t scratch_bytes, Range& send, Range& recv, int& pair_cap) noexcept {
+    const auto fits = [&](size_t buffers) {
+        return pair_cap < old_stride &&
+               buffers * static_cast<size_t>(world) * static_cast<size_t>(pair_cap) * row_bytes <= scratch_bytes;
+    };
+    if (moved_only) {
+        pair_cap = reshard_plan(world, rank, rows, drop, old_stride, new_stride, true, send, recv);
+        if (fits(2u)) return Exchange::Moved;
+    }
+    pair_cap = reshard_plan(world, rank, rows, drop, old_stride, new_stride, false, send, recv);
+    return pair_cap > 0 && fits(1u) ? Exchange::All : Exchange::Gather;
 }
 
 } // namespace ds41::ced_tail
