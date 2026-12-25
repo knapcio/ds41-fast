@@ -367,7 +367,7 @@ static void test_cap_profile() {
 
     bud::CapProfile p = bud::CapProfile::Tail;
     for (const int world : {1, 2, 3, 4}) {
-        const bud::CapProfile def = world == 1 ? bud::CapProfile::Routed : bud::CapProfile::Entropy;
+        const bud::CapProfile def = world <= 2 ? bud::CapProfile::Routed : bud::CapProfile::Entropy;
         for (const char* unset : {static_cast<const char*>(nullptr), ""}) {
             p = bud::CapProfile::Tail;
             REQ_CHECK(bud::parse_cap_profile(unset, world, p) && p == def);
