@@ -7,6 +7,7 @@
 //
 //   bench_split_moe_decode_gpu [--width 1152|2304] [--reps N] [--rows 2,3,4,5] [--experts 10,13,16,19] [--cold N]
 //                              [--pool SLOTS] [--shared N] [--only TEXT] [--miss LAYERS] [--drive W13_US,W2_US] [--eager 1] [--side 1|2]
+//                              [--mix STEPS]
 //
 // "stream N" is DS41_TP2_DECODE_STREAM=N. --pool 1 leaves the weights in the L2 and so shows the arithmetic alone.
 // --cold N: N experts of a layer are not resident, in --miss of the 40 layers (default all). With --drive they are not
@@ -17,7 +18,11 @@
 // stream beside the top-6 CSR, the split and the experts, as in the engine. --side 1: all of it beside the split. In both
 // cases it is part of the output. "doorbell first" (--side 2): the router alone in front of the split, the whole shared
 // expert behind it (DS41_OFFLOAD_DOORBELL_FIRST), also together with the two streams and with promotions that run on into
-// the next layer.
+// the next layer. Above 32 rows these arms take the common grid, as the engine does.
+//
+// --mix N: then N steps, each with another row count and any of the X arms, on the scratch memory and counters that the
+// step before has left. In the engine too the row counts share them: a step of 39 rows and the grid can stand between
+// two steps of the other order.
 //
 // Every variant must give the output bytes of the first one, in every repetition. Exit code: 0 = same bytes, 1 = different, 2 = CUDA error.
 
@@ -37,6 +42,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <memory>
 #include <random>
 #include <string>
 #include <thread>
@@ -58,7 +64,19 @@ struct Dev {
     ~Dev() { cudaFree(p); }
     Dev(const Dev&) = delete;
     void up(const std::vector<T>& v) { CK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); }
-    std::vector<T> down() const { std::vector<T> v(n); CK(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return v; }
+    std::vector<T> down(size_t k) const { std::vector<T> v(k); CK(cudaMemcpy(v.data(), p, k * sizeof(T), cudaMemcpyDeviceToHost)); return v; }
+};
+
+// Buffers that outlive one row count, for the graphs of --mix. `own`: the input of a row count. `same`: one for all of them.
+struct Buffers {
+    std::vector<std::shared_ptr<void>>           all;
+    std::map<std::string, std::shared_ptr<void>> named;
+    template <class T> Dev<T>& own(size_t n) { const auto b = std::make_shared<Dev<T>>(n); all.push_back(b); return *b; }
+    template <class T> Dev<T>& same(const char* name, size_t n) {
+        auto& b = named[name];
+        if (!b) b = std::make_shared<Dev<T>>(n);
+        return *std::static_pointer_cast<Dev<T>>(b);
+    }
 };
 
 constexpr int kH = 5120, kKbH = 160, kTopK = 6, kLayers = 40, kE = 384;
@@ -134,7 +152,7 @@ template <int kI>
 static int run(int argc, char** argv) {
     constexpr tp2::CompactSlotLayout kSlot = tp2::compact_slot_layout(kI);
     constexpr size_t kRaw = kSlot.raw.slot_bytes;
-    int reps = 15, cold = 0, shared = 0, miss = kLayers, w13_us = -1, w2_us = 0, eager = 0, beside = 0, pool = kI == 1152 ? 520 : 300;
+    int reps = 15, cold = 0, shared = 0, miss = kLayers, w13_us = -1, w2_us = 0, eager = 0, beside = 0, mix = 0, pool = kI == 1152 ? 520 : 300;
     std::vector<int> rows_list = {2, 3, 4, 5}, u_list = {10, 13, 16, 19};
     std::string only;
     auto ints = [](const char* s) { std::vector<int> v; for (const char* p = s; *p;) { v.push_back(std::atoi(p)); while (*p && *p != ',') ++p; if (*p) ++p; } return v; };
@@ -148,6 +166,7 @@ static int run(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--only")) only = argv[++i];
         else if (!std::strcmp(argv[i], "--miss")) miss = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--side")) beside = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--mix")) mix = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--eager")) eager = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--drive")) { const auto v = ints(argv[++i]); w13_us = v.at(0); w2_us = v.at(1); }
     }
@@ -252,13 +271,28 @@ static int run(int argc, char** argv) {
     });
 
     int bad = 0;
+    const auto check_promoted = [&] { // the promoted slots hold the expert that the proxy named last
+        CK(cudaDeviceSynchronize());
+        for (int v = 0; v < kVictims && drive; ++v) {
+            if (victim_kind[v] < 0) continue;
+            std::vector<uint8_t> got(kBlob);
+            CK(cudaMemcpy(got.data(), victims + v * kBlob, kBlob, cudaMemcpyDeviceToHost));
+            if (std::memcmp(got.data(), pk + victim_kind[v] * kBlob, kBlob) != 0) { std::printf("PROMOTED SLOT %d DIFFERS\n", v); bad = 1; }
+        }
+        if (*h_fault != 0) { std::printf("FAULT %u\n", *h_fault); bad = 1; }
+    };
+    Buffers buf;
+    struct Step { int M; std::string name; cudaGraphExec_t exec; std::shared_ptr<const std::vector<float>> ref; std::vector<const uint8_t*> tables; };
+    std::vector<Step> steps;
+    const size_t max_m = static_cast<size_t>(std::max(48, *std::max_element(rows_list.begin(), rows_list.end()))), max_np = max_m * kTopK;
     for (size_t ri = 0; ri < rows_list.size(); ++ri) {
         const int M = rows_list[ri], U = u_list[std::min(ri, u_list.size() - 1)];
         // One CSR per layer, all in one device buffer each.
         const size_t np = static_cast<size_t>(M) * kTopK;
-        Dev<int32_t> d_active(kLayers * kE), d_offs(kLayers * (kE + 1)), d_rows(kLayers * np), d_nact(kLayers);
-        Dev<uint8_t> d_slot(kLayers * np);
-        Dev<float>   d_rw(kLayers * np);
+        auto &d_active = buf.own<int32_t>(kLayers * kE), &d_offs = buf.own<int32_t>(kLayers * (kE + 1)),
+             &d_rows = buf.own<int32_t>(kLayers * np), &d_nact = buf.own<int32_t>(kLayers);
+        auto& d_slot = buf.own<uint8_t>(kLayers * np);
+        auto& d_rw   = buf.own<float>(kLayers * np);
         std::vector<int32_t> h_active(d_active.n), h_offs(d_offs.n), h_rows(d_rows.n), h_n(kLayers);
         std::vector<uint8_t> h_slot(d_slot.n);
         std::vector<float>   h_rw(d_rw.n);
@@ -285,20 +319,24 @@ static int run(int argc, char** argv) {
         std::copy(h_tables, h_tables + tables0.size(), tables0.begin());
         d_active.up(h_active); d_offs.up(h_offs); d_rows.up(h_rows); d_nact.up(h_n); d_slot.up(h_slot); d_rw.up(h_rw);
 
-        Dev<uint8_t> d_x(static_cast<size_t>(M) * kH), d_xs(static_cast<size_t>(M) * kKbH);
+        auto &d_x = buf.own<uint8_t>(static_cast<size_t>(M) * kH), &d_xs = buf.own<uint8_t>(static_cast<size_t>(M) * kKbH);
         {
             std::vector<uint8_t> x(d_x.n), xs(d_xs.n);
             for (auto& v : x) v = static_cast<uint8_t>(rng() & 0xBFu);
             for (auto& v : xs) v = static_cast<uint8_t>(122u + rng() % 6u);
             d_x.up(x); d_xs.up(xs);
         }
-        Dev<uint8_t>  d_act(np * kI), d_sc(np * (kI / 32));
-        Dev<uint32_t> d_strip_ctrs(ds41::split_strips::kCounterWords);
-        CK(cudaMemset(d_strip_ctrs.p, 0, d_strip_ctrs.n * sizeof(uint32_t)));
-        Dev<float>    d_part(np * kH), d_shared(static_cast<size_t>(M) * kH), d_out(static_cast<size_t>(kLayers) * M * kH);
-        Dev<int32_t>  d_hot_ei(kE), d_cold_ei(kE), d_cold_eids(kE), d_nhot(1), d_ncold(1), d_nmiss(1);
-        Dev<uint32_t> d_wait(1), d_ctrs(16), d_promo(sp::kTp2PromoCtrWords), d_sink(1);
-        Dev<uint64_t> d_seq(1), d_step(1);
+        // The scratch memory of the engine, for all row counts.
+        auto &d_act = buf.same<uint8_t>("act", max_np * kI), &d_sc = buf.same<uint8_t>("sc", max_np * (kI / 32));
+        auto& d_strip_ctrs = buf.same<uint32_t>("strips", ds41::split_strips::kCounterWords);
+        const size_t n_out = static_cast<size_t>(kLayers) * M * kH;
+        auto &d_part = buf.same<float>("part", max_np * kH), &d_shared = buf.same<float>("shared", max_m * kH),
+             &d_out = buf.same<float>("out", kLayers * max_m * kH);
+        auto &d_hot_ei = buf.same<int32_t>("hot_ei", kE), &d_cold_ei = buf.same<int32_t>("cold_ei", kE), &d_cold_eids = buf.same<int32_t>("cold_eids", kE),
+             &d_nhot = buf.same<int32_t>("nhot", 1), &d_ncold = buf.same<int32_t>("ncold", 1), &d_nmiss = buf.same<int32_t>("nmiss", 1);
+        auto &d_wait = buf.same<uint32_t>("wait", 1), &d_ctrs = buf.same<uint32_t>("ctrs", 16),
+             &d_promo = buf.same<uint32_t>("promo", sp::kTp2PromoCtrWords), &d_sink = buf.same<uint32_t>("sink", 1);
+        auto &d_seq = buf.same<uint64_t>("seq", 1), &d_step = buf.same<uint64_t>("step", 1);
         {
             std::vector<float> s(d_shared.n);
             for (size_t i = 0; i < s.size(); ++i) s[i] = 0.001f * static_cast<float>(i % 977);
@@ -307,11 +345,11 @@ static int run(int argc, char** argv) {
 
         // The shared expert: ten of them, so that none is still in the L2.
         constexpr size_t kShW = static_cast<size_t>(kI) * kH, kShS = kShW / 1024, kShN = 10;
-        Dev<uint8_t>  d_shw(beside ? 3 * kShN * kShW : 1), d_shs(beside ? 3 * kShN * kShS : 1);
-        Dev<uint8_t>  d_sh_act(static_cast<size_t>(M) * kI), d_sh_sc(static_cast<size_t>(M) * (kI / 32));
-        Dev<float>    d_sh_gu(2 * static_cast<size_t>(std::max(M, 32)) * kI);
-        Dev<uint32_t> d_sh_ctr(16 * (kI / 32));
-        if (beside) {
+        auto &d_shw = buf.same<uint8_t>("shw", beside ? 3 * kShN * kShW : 1), &d_shs = buf.same<uint8_t>("shs", beside ? 3 * kShN * kShS : 1);
+        auto &d_sh_act = buf.same<uint8_t>("sh_act", max_m * kI), &d_sh_sc = buf.same<uint8_t>("sh_sc", max_m * (kI / 32));
+        auto& d_sh_gu  = buf.same<float>("sh_gu", 2 * max_m * kI);
+        auto& d_sh_ctr = buf.same<uint32_t>("sh_ctr", 16 * (kI / 32));
+        if (beside && ri == 0) {
             std::vector<uint8_t> w(d_shw.n), sc(d_shs.n);
             for (size_t i = 0; i < w.size(); i += 4) { const uint32_t v = rng() & 0xBFBFBFBFu; std::memcpy(&w[i], &v, 4); }
             for (auto& v : sc) v = static_cast<uint8_t>(119u + rng() % 6u);
@@ -328,12 +366,14 @@ static int run(int argc, char** argv) {
         const size_t route = beside == 2 ? 1 : 0;
         cudaEvent_t  ev[7];
         for (auto& e : ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
-        Dev<uint16_t> d_rx(route * M * kH + 1), d_gate(route * 4 * kE * kH + 1);
-        Dev<float>    d_raw(static_cast<size_t>(M) * kE), d_bias(kE), d_r_w(np), d_r_pw(np);
-        Dev<int32_t>  d_r_ids(np), d_r_act(kE), d_r_offs(kE + 1), d_r_rows(np), d_r_pairs(np), d_r_n(1);
-        Dev<uint8_t>  d_r_slot(np);
-        Dev<uint32_t> d_r_ctr(64);
-        if (route) {
+        auto &d_rx = buf.same<uint16_t>("rx", route * max_m * kH + 1), &d_gate = buf.same<uint16_t>("gate", route * 4 * kE * kH + 1);
+        auto &d_raw = buf.same<float>("raw", max_m * kE), &d_bias = buf.same<float>("bias", kE), &d_r_w = buf.same<float>("r_w", max_np),
+             &d_r_pw = buf.same<float>("r_pw", max_np);
+        auto &d_r_ids = buf.same<int32_t>("r_ids", max_np), &d_r_act = buf.same<int32_t>("r_act", kE), &d_r_offs = buf.same<int32_t>("r_offs", kE + 1),
+             &d_r_rows = buf.same<int32_t>("r_rows", max_np), &d_r_pairs = buf.same<int32_t>("r_pairs", max_np), &d_r_n = buf.same<int32_t>("r_n", 1);
+        auto& d_r_slot = buf.same<uint8_t>("r_slot", max_np);
+        auto& d_r_ctr  = buf.same<uint32_t>("r_ctr", 64);
+        if (route && ri == 0) {
             for (auto* d : {&d_rx, &d_gate}) {
                 std::vector<uint16_t> v(d->n);
                 for (auto& x : v) x = static_cast<uint16_t>(0x3C00u | (rng() & 0x80FFu)); // about 0.01, both signs
@@ -440,10 +480,11 @@ static int run(int argc, char** argv) {
             // `two`: the cold experts on `side`. `late`: the promotions too, up to the split of the next layer (DS41_TP2_PROMO_STREAM).
             const auto doorbell_first = [&](bool two, bool late) {
                 return [&, two, late](int l, cudaStream_t s) {
-                    router_alone(l, s);
+                    const bool alone = M <= 32;
+                    if (alone) router_alone(l, s); else router_and_shared(l, s, aux);
                     if (late && l > 0) fork(side, s, 6);
                     csr_of(l, s);
-                    fork(s, aux, 4); shared_expert(l, aux); CK(cudaEventRecord(ev[5], aux));
+                    if (alone) { fork(s, aux, 4); shared_expert(l, aux); CK(cudaEventRecord(ev[5], aux)); }
                     if (two) fork(s, side, 2);
                     phase_a(l, s, true);
                     phase_b(l, two ? side : s, true);
@@ -489,7 +530,7 @@ static int run(int argc, char** argv) {
                 const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
                 if (r >= 2) t[a].push_back(us);
                 if (arms[a].compare) {
-                    const std::vector<float> out = d_out.down();
+                    const std::vector<float> out = d_out.down(n_out);
                     if (ref.empty()) {
                         ref = out;
                         size_t live = 0;
@@ -502,14 +543,7 @@ static int run(int argc, char** argv) {
                 }
             }
         }
-        CK(cudaDeviceSynchronize());
-        for (int v = 0; v < kVictims && drive; ++v) { // the promoted slots hold the expert that the proxy named last
-            if (victim_kind[v] < 0) continue;
-            std::vector<uint8_t> got(kBlob);
-            CK(cudaMemcpy(got.data(), victims + v * kBlob, kBlob, cudaMemcpyDeviceToHost));
-            if (std::memcmp(got.data(), pk + victim_kind[v] * kBlob, kBlob) != 0) { std::printf("PROMOTED SLOT %d DIFFERS\n", v); bad = 1; }
-        }
-        if (*h_fault != 0) { std::printf("FAULT %u\n", *h_fault); bad = 1; }
+        check_promoted();
         const double mb = static_cast<double>(experts) * 3.0 * kSlot.raw.w1_bytes * 1e-6;
         std::printf("width=%d rows=%d experts/layer=%.1f cold=%d in %d layers, %d served, %s, weights=%.0f MB, at 235 GB/s %.0f us\n", kI, M,
                     static_cast<double>(experts) / kLayers, cold, cold ? miss : 0, served.load(), eager ? "eager" : route ? "graph, router and shared expert" : beside ? "graph, shared expert" : "graph", mb, mb / 235e3 * 1e6);
@@ -533,9 +567,41 @@ static int run(int argc, char** argv) {
             std::printf("  %-20s min %8.0f  median %8.0f us\n", arms[a].name.c_str(), t[a][0], t[a][t[a].size() / 2]);
         }
         std::fflush(stdout);
-        for (auto& e : exec) CK(cudaGraphExecDestroy(e));
+        const auto keep_ref = std::make_shared<const std::vector<float>>(ref);
+        for (size_t a = 0; a < exec.size(); ++a) {
+            if (mix > 0 && arms[a].name[0] == 'X') steps.push_back({M, arms[a].name, exec[a], keep_ref, tables0});
+            else CK(cudaGraphExecDestroy(exec[a]));
+        }
         for (cudaStream_t x : {st, aux, side}) CK(cudaStreamDestroy(x));
         for (cudaEvent_t e : ev) CK(cudaEventDestroy(e));
+    }
+    if (!steps.empty()) {
+        cudaStream_t st;
+        CK(cudaStreamCreate(&st));
+        auto& d_out = buf.same<float>("out", 0);
+        int last = -1, over = 0, wrong = 0;
+        for (int i = 0; i < mix; ++i) {
+            size_t k = rng() % steps.size();
+            for (int t = 0; t < 100 && steps[k].M == last; ++t) k = rng() % steps.size();
+            const Step& s = steps[k];
+            over += last >= 0 && (last > 32) != (s.M > 32);
+            last = s.M;
+            CK(cudaMemset(d_out.p, 0xFF, d_out.n * sizeof(float)));
+            CK(cudaDeviceSynchronize());
+            std::copy(s.tables.begin(), s.tables.end(), h_tables);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            CK(cudaGraphLaunch(s.exec, st));
+            CK(cudaStreamSynchronize(st));
+            const std::vector<float> out = d_out.down(s.ref->size());
+            if (std::memcmp(out.data(), s.ref->data(), out.size() * sizeof(float)) != 0) {
+                if (++wrong <= 8) std::printf("BYTES DIFFER: mixed step %d, %s at M=%d\n", i, s.name.c_str(), s.M);
+                bad = 1;
+            }
+        }
+        check_promoted();
+        std::printf("%d mixed steps of %zu graphs, %d changes across 32 rows, %d served, %d wrong\n", mix, steps.size(), over, served.load(), wrong);
+        for (const Step& s : steps) CK(cudaGraphExecDestroy(s.exec));
+        CK(cudaStreamDestroy(st));
     }
     stop = true;
     proxy.join();
