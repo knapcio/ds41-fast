@@ -265,7 +265,7 @@ What a server does with none of these set (`0` also stands for unset). `on`: shi
 | `DS41_TP2_LOOKAHEAD_MAX` | `4` | value | Two nodes: most experts read ahead per layer from NVMe during decode, guessed from past requests, `0` = off ([tp2.md](tp2.md#settings--tuning)). One node: default `0`. Not used while `DS41_OFFLOAD_ROUTER_PRED` is on |
 | `DS41_TP2_C1_PLANNER_DEPTH` | `1` | on | Two nodes, one stream with a temperature above 0: the draft planner picks the depth from the confidence of each draft, up to 8 drafts. `0`, or temperature 0, stops at `DS41_SPEC_K`. One node: default `0`, up to 7 drafts with `1`. Same output |
 | `DS41_OFFLOAD_ROW_PLAN` | `0` | opt-in | One and two nodes, several chats: how a decode step picks its drafts. Sum of `1` = the step time of one node instead of that of two (one node), `2` = the row budget weighs every draft with the same step time as the planner, `4` = every chat drafts to its full depth and the row budget keeps the drafts most likely to hold, `8` = with 7 chats or more, no more than 8 rows per step or one per chat (one node; matters only with more than 32 `DS41_TP2_STAGING_SLOTS`). `0` = as before. Same output |
-| `DS41_TP2_EVICTION` | `corouted` | value | One node: which expert leaves RAM when a missing one comes in. `corouted` = learns which experts are used together, `corouted-next` = the same, but learns which experts come next (0.8 to 1.5 % fewer reads in replays, not measured live), `lfu` = the least used one. Two nodes: default `lfu`, same value on both. Same output |
+| `DS41_TP2_EVICTION` | `corouted` | value | One and two nodes, the same value on both: which expert leaves RAM when a missing one comes in. `corouted` = learns which experts are used together, `lfu` = the least used one. Two nodes, one stream at temperature 0: prose 48.9 instead of 48.5 tok/s and code 61.8 instead of 61.0 with `corouted`, structured text the same. One node only: `corouted-next` = learns which experts come next (0.8 to 1.5 % fewer reads in replays, not measured live). Same output |
 | `DS41_TP2_PREFILL_SEED_ROWS` | `128` | value | One node: the shortest prompt or turn, in new tokens, that leaves up to 16 of the experts it read per layer in RAM for its answer (`DS41_TP2_PREFILL_SEED` sets that number), `1` to `128`. Other node counts always use 128. Same output |
 | `DS41_TP2_IDLE_LOAD` | `0` | opt-in | One node: after a second without any request the server reads up to 16 experts per layer that recent prompts of up to 1,024 tokens had in common, so that the next new conversation reads fewer. They replace only experts that decoding would drop next. About 11 GB per pause, in pieces of about 12 ms, and a new request waits for one piece at most. If such a read fails, the idle load is off until the next start and requests run as before. `2` to `64` sets the number per layer. Needs `DS41_TP2_EVICTION=corouted` and `DS41_PREFILL_STREAM=1`. Same output |
 | `DS41_TP2_DECODE_STREAM` | `1` | on | One and two nodes, decode: reads the experts in RAM straight into GPU registers, in address order and all three matrices in one kernel. Covers passes of up to 64 rows. Three and four nodes ignore it. `0` = the kernels that stage them in shared memory, with the same output bits |
@@ -595,6 +595,13 @@ The table is a simulation, not a measurement (`make build/test_decode_share_host
 | `33` | 355 s | 145 / 108 s | 6 s | 735 (-33 %) | 25 s |
 | `40` | 324 s | 132 / 102 s | 6 s | 670 (-39 %) | 30 s |
 | `50` | 270 s | 119 / 89 s | 6 s | 530 (-52 %) | 39 s |
+
+Measured on one Spark at 2,200&nbsp;MHz with such a load, one run per setting:
+
+| `DS41_DECODE_SHARE` | Slowest chat answer | Longest pause of an answer | Slowest long prompt |
+| ---: | ---: | ---: | ---: |
+| `0` | {{tp1.share.off_chat_s}} s | {{tp1.share.off_pause_s}} s | {{tp1.share.off_prompt_s}} s |
+| `33` | {{tp1.share.on_chat_s}} s | {{tp1.share.on_pause_s}} s | {{tp1.share.on_prompt_s}} s |
 
 Set `50` if answers matter more to you than prompts, and `0` for a batch of prompts whose answers nobody watches. On two Sparks a chunk already stops after every second or third layer, which by estimate gives answers about a quarter of the time. There the same simulation gains little (slowest chat answer 178 to 160 s with `33`) and the first token comes later, so it is off unless you set it.
 
