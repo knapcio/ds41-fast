@@ -475,7 +475,7 @@ inline bool verify_cluster_agreement(const StartupAgreement* ranks, int world_si
         }
         if (rr.pack_digest_u64 != r0.pack_digest_u64) {
             detail::append_err(report, detail::fmt_u64_hex_mismatch(r, "pack_digest_u64", r0.pack_digest_u64, rr.pack_digest_u64) +
-                                           " (the rank packs hold different weights: copy them again from one packer run)");
+                                           " (the rank packs hold different weights or were packed with different options: copy them again from one packer run)");
             field_diff = true;
         }
         if (rr.glp_digest_u64 != r0.glp_digest_u64) {

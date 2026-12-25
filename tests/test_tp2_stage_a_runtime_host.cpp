@@ -25,6 +25,7 @@
 
 #define DS41_TP4_RUNTIME_HOST_TP2_ONLY 1
 #include "ds41_dspark_head_g16.hpp"
+#include "ds41_pack.h"
 #include "ds41_startup_agree.hpp"
 #include "ds41_tp4_runtime.hpp"
 
@@ -204,6 +205,14 @@ static void test_stage_a_gates_and_env_resolution() {
     REQ_CHECK(sa::resolve_tp2_experts_bin_path("/models/rank0.ds41", "/override/custom.experts.bin") ==
               "/override/custom.experts.bin");
     REQ_CHECK(sa::resolve_tp2_experts_bin_path("", nullptr).empty());
+
+    // Experts in the pack itself, starting at any layer. Those of the drafter don't count.
+    std::vector<ds41::pack::TensorEntry> table(2);
+    std::strcpy(table[0].name, "mtp.0.ffn.experts.0.w1.weight");
+    std::strcpy(table[1].name, "layers.3.ffn.shared_experts.w1.weight");
+    REQ_CHECK(!sa::pack_has_routed_experts(table));
+    std::strcpy(table[1].name, "layers.3.ffn.experts.255.w2.scale");
+    REQ_CHECK(sa::pack_has_routed_experts(table));
 
     // Missing in-pack routed experts gate: ONLY NVMe-offload worlds (W <= 2) + offload_active
     REQ_CHECK(!sa::allow_missing_pack_routed_experts(1, false));

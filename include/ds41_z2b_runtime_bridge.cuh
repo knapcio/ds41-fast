@@ -419,22 +419,29 @@ struct RuntimeBridge {
         if (!ram_budget_allows(avail_mib, need_mib, cfg.min_free_ram_mib, cfg.headroom_mib)) {
             if (eff_all_dense) {
                 // Gracefully downgrade to Pass 15N selective subset (wo_b + shared_w2 + idx_wq_b)
+                const uint64_t need_all_mib = need_mib;
                 eff_all_dense = false;
                 estimate_for(false, est_raw_bytes, max_w_bytes, max_s_bytes, any_strided, any_woa);
                 need_mib = need_mib_for(est_raw_bytes);
+                // On whichever rank it is: all ranks wait for the slowest one.
+                std::fprintf(stderr,
+                             "[ds41_z2b] rank=%d WARNING: packs only some matrices, decode is slower on every rank (MemAvailable=%llu MiB < floor=%llu + need=%llu + margin=%llu MiB)\n",
+                             rank,
+                             static_cast<unsigned long long>(avail_mib),
+                             static_cast<unsigned long long>(cfg.min_free_ram_mib),
+                             static_cast<unsigned long long>(need_all_mib),
+                             static_cast<unsigned long long>(cfg.headroom_mib));
             }
             if (est_raw_bytes == 0u ||
                 !ram_budget_allows(avail_mib, need_mib, cfg.min_free_ram_mib, cfg.headroom_mib)) {
                 stats_.disabled_by_ram_floor = true;
-                if (rank == 0) {
-                    std::fprintf(stderr,
-                                 "[ds41_z2b] rank=%d skipped (MemAvailable=%llu MiB < floor=%llu + need=%llu + margin=%llu MiB); using raw FP8\n",
-                                 rank,
-                                 static_cast<unsigned long long>(avail_mib),
-                                 static_cast<unsigned long long>(cfg.min_free_ram_mib),
-                                 static_cast<unsigned long long>(need_mib),
-                                 static_cast<unsigned long long>(cfg.headroom_mib));
-                }
+                std::fprintf(stderr,
+                             "[ds41_z2b] rank=%d WARNING: skipped, decode is slower on every rank (MemAvailable=%llu MiB < floor=%llu + need=%llu + margin=%llu MiB); using raw FP8\n",
+                             rank,
+                             static_cast<unsigned long long>(avail_mib),
+                             static_cast<unsigned long long>(cfg.min_free_ram_mib),
+                             static_cast<unsigned long long>(need_mib),
+                             static_cast<unsigned long long>(cfg.headroom_mib));
                 return false;
             }
         }
@@ -818,6 +825,13 @@ struct RuntimeBridge {
         const size_t est_bytes = (est_raw * 92u) / 100u + (16ULL << 20);
         const uint64_t need_mib = (est_bytes + (1ULL << 20) - 1ULL) >> 20;
         if (!ram_budget_allows(avail_mib, need_mib, cfg.min_free_ram_mib, cfg.headroom_mib)) {
+            std::fprintf(stderr,
+                         "[ds41_z2b_dspark] rank=%d WARNING: skipped, drafts are slower on every rank (MemAvailable=%llu MiB < floor=%llu + need=%llu + margin=%llu MiB); using raw FP8\n",
+                         rank,
+                         static_cast<unsigned long long>(avail_mib),
+                         static_cast<unsigned long long>(cfg.min_free_ram_mib),
+                         static_cast<unsigned long long>(need_mib),
+                         static_cast<unsigned long long>(cfg.headroom_mib));
             return false;
         }
 
@@ -830,6 +844,8 @@ struct RuntimeBridge {
             if (d_err_cnt) { cudaFree(d_err_cnt); d_err_cnt = nullptr; }
         };
         auto fail_dspark = [&]() noexcept -> bool {
+            std::fprintf(stderr, "[ds41_z2b_dspark] rank=%d FAIL-CLOSED (memory, copy or check failed; CUDA says: %s); falling back to raw FP8\n",
+                         rank, cudaGetErrorString(cudaPeekAtLastError()));
             (void)cudaGetLastError();
             cleanup_tmp();
             destroy_dspark();
