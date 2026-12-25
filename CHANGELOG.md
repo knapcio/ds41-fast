@@ -6,7 +6,7 @@ Adds **one Spark (TP=1)** and **two Sparks (TP=2)**, next to three and four. The
 
 ### Results (v0.19.0)
 
-One and two Sparks, default settings, CUDA 13.5.79 build, vision on, GPU clock capped at 2,200&nbsp;MHz. Speeds are in tok/s.
+One and two Sparks, default settings (with a limit of 320K tokens per request, now 1M), CUDA 13.5.79 build, vision on, GPU clock capped at 2,200&nbsp;MHz. Speeds are in tok/s.
 
 | Test | Two Sparks | One Spark |
 | :--- | ---: | ---: |
