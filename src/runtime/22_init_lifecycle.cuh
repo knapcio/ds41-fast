@@ -2910,6 +2910,9 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     ds41::tp2::Tp2NvmeEngineConfig dec_ucfg{};
     dec_ucfg.enable_apst_keepalive = true;
     dec_ucfg.apst_keepalive_ms     = ds41::tp2::kApstKeepaliveMs; // 7 ms
+    const bool ahead_tail =
+        ds41::tp2::resolve_read_ahead_tail(std::getenv("DS41_OFFLOAD_READ_AHEAD_TAIL"), weights_->world_size());
+    if (ahead_tail) dec_ucfg.read_ahead_chunks = ds41::tp2::kReadAheadTailChunks;
     if (!tp2_uring_.init(dec_ucfg,
                          ds41::tp2::create_linux_uring_backend(),
                          decode_bufs,
@@ -3022,6 +3025,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     pcfg.lookahead_max      = read_ahead.max_guesses;
     pcfg.guess_from_history = read_ahead.from_history;
     pcfg.lookahead_whole    = tp2_router_pred_.enabled && tp2_router_pred_.whole;
+    pcfg.lookahead_tail     = ahead_tail;
     pcfg.enable_role_major_pipeline =
         ds41::tp::expert_blob_form(slot_bytes).valid() &&
         env_flag_default_on("DS41_TP2_ROLE_MAJOR_PIPELINE");
@@ -3067,9 +3071,10 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
                  ds41::tp2::eviction_policy_name(eviction));
     if (tp2_proxy_.lookahead_enabled()) {
         std::fprintf(stderr,
-                     "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d, guessed %s\n",
+                     "[ds41_tp2] rank=%d next-layer read-ahead on: up to %u experts per layer, %llu MiB, w2=%d reach=%d tail=%d, guessed %s\n",
                      weights_->rank(), read_ahead.max_guesses, static_cast<unsigned long long>(ahead_bytes >> 20),
                      tp2_router_pred_.whole ? 1 : 0, tp2_router_pred_.two_layers ? 2 : 1,
+                     pcfg.lookahead_tail ? 1 : 0,
                      read_ahead.from_history ? "from past requests (DS41_TP2_LOOKAHEAD_MAX=0 turns it off)"
                                              : "by the router of the next layer (DS41_OFFLOAD_ROUTER_PRED=0 turns it off)");
     }

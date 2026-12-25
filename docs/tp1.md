@@ -145,6 +145,7 @@ The launcher sets good values for one Spark by itself. These are the ones worth 
 | `DS41_TP2_EVICTION` | `corouted` | Which expert leaves RAM when a missing one comes in. `corouted` learns while the server runs which experts are used together, and keeps those that go with the present text. `lfu` removes the one used least of late. The output is the same |
 | `DS41_OFFLOAD_ROUTER_PRED` | `1` | Read-ahead with the router of the next layer. `0` turns it off |
 | `DS41_OFFLOAD_ROUTER_PRED_K` | `5` | Most experts to read ahead per layer, `1` to `6`. Each takes 36&nbsp;MiB of memory |
+| `DS41_OFFLOAD_READ_AHEAD_TAIL` | `1` | Starts the read-ahead while the last bytes of the current layer are still on their way. `0` starts it after them |
 | `DS41_TP2_DYNAMIC_K` | `1` | Draft length follows the number of missing experts. `0` turns it off |
 | `DS41_C1_PLD_MAX_K` | `0` | `8` lets an answer that copies a long passage of the conversation take up to seven tokens per step from it instead of five. That is the default on two Sparks. The output does not change |
 | `DS41_TP2_C1_PLANNER_DEPTH` | `0` | `1` lets a single request with a temperature above 0 draft up to seven tokens when its drafts hold. That is the default on two Sparks, but on one it made no difference: longer drafts need more reads. The output does not change |

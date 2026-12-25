@@ -338,6 +338,7 @@ struct Tp2NvmeProxyConfig {
     uint32_t lookahead_max               = 0u;      // Most experts read ahead per layer (0 = off); needs probation slots
     bool     guess_from_history          = false;   // Plan them from the served requests, not only from doorbell hints
     bool     lookahead_whole             = false;   // Read W2 ahead too, once W13 of every guess is on its way
+    bool     lookahead_tail              = false;   // Start behind the last W2 bytes of a demand read, not after them
     bool     enable_role_major_pipeline  = true;    // Stage B W2: two-phase W13 (6 MiB) -> W2 (3 MiB) early wakeup
     uint64_t spin_budget_ns              = 2000000ULL; // 2 ms hot spin before short sleep
     uint32_t idle_sleep_us               = 50u;
@@ -1143,6 +1144,11 @@ private:
             latch_proxy_fault_locked(engine_->last_fault_code());
             return false;
         }
+        book_lookahead_results_locked();
+        return true;
+    }
+
+    void book_lookahead_results_locked() noexcept {
         for (const ReadAheadResult& r : la_results_) {
             if (r.slot_tag >= probation_.size()) continue;
             ProbationEntry& p = probation_[r.slot_tag];
@@ -1154,7 +1160,6 @@ private:
                 }
             }
         }
-        return true;
     }
 
     // Takes a committed hint that follows the request served last. One for a request that is still open stays where
@@ -1199,13 +1204,20 @@ private:
 
     // One round of read-ahead between two demand requests: books what has landed, takes a new hint and starts chunks,
     // best guess first. Stops as soon as a request arrives and never waits. Returns true if anything moved.
-    bool pump_lookahead_locked(uint64_t served_seq) {
-        if (!collect_lookahead_locked(/*wait=*/false)) return false;
+    // `tail` is the lane of a demand read that is about to end; then `served_seq` is the request of that read.
+    bool pump_lookahead_locked(uint64_t served_seq, Tp2NvmeUringEngine::TailLane* tail = nullptr) {
+        if (tail != nullptr) {
+            la_results_.clear();
+            tail->collect(la_results_);
+            book_lookahead_results_locked();
+        } else if (!collect_lookahead_locked(/*wait=*/false)) {
+            return false;
+        }
         bool moved = !la_results_.empty();
         moved |= take_lookahead_hint_locked(served_seq);
         while (la_next_ < la_count_) {
             if (doorbell_->load_req_seq_acquire() != served_seq) break;
-            if (arbiter_ && !arbiter_->lookahead_permitted()) break;
+            if (arbiter_ && !arbiter_->lookahead_permitted(tail != nullptr)) break;
             const LookaheadJob job   = la_jobs_[la_next_];
             const uint32_t     layer = job.layer;
             const uint16_t     eid   = job.eid;
@@ -1241,7 +1253,7 @@ private:
             op.byte_len    = std::min<uint32_t>(kReadAheadChunkBytes, end - p.submitted);
             op.buf_index   = backing_.probation_buf_idx;
             op.slot_tag    = static_cast<uint32_t>(ps);
-            if (!engine_->try_read_ahead(op)) {
+            if (!(tail != nullptr ? tail->start(op) : engine_->try_read_ahead(op))) {
                 if (engine_->is_faulted()) latch_proxy_fault_locked(engine_->last_fault_code());
                 break;
             }
@@ -1616,6 +1628,20 @@ private:
             }
         };
 
+        // DS41_OFFLOAD_READ_AHEAD_TAIL: the guesses for the next layer go out behind the last bytes of this read. The
+        // history has all it needs by then, and a hint of the GPU mostly is there: it follows this same request.
+        bool planned = false;
+        std::function<void(Tp2NvmeUringEngine::TailLane&)> read_ahead_at_tail;
+        if (lookahead_enabled_ && cfg_.lookahead_tail) {
+            read_ahead_at_tail = [&](Tp2NvmeUringEngine::TailLane& lane) {
+                if (!planned) {
+                    planned = true;
+                    plan_from_history_locked(layer, active_bm, res.cold_eids);
+                }
+                (void)pump_lookahead_locked(req_seq, &lane);
+            };
+        }
+
         bool w13_published = false;
         if (!nvme_ops.empty()) {
             const uint64_t io_t0 = steady_now_ns();
@@ -1635,7 +1661,8 @@ private:
                         ++stats_.w13_early_wakeups;
                     },
                     static_cast<uint32_t>(blob_form_.w13_block_bytes),
-                    static_cast<uint32_t>(blob_form_.w2_block_bytes));
+                    static_cast<uint32_t>(blob_form_.w2_block_bytes),
+                    read_ahead_at_tail);
                 if (io_ok) {
                     ++stats_.role_major_pipelined;
                 }
@@ -1753,7 +1780,7 @@ private:
 
         // Second explicit ARM64 `dmb osh` immediately BEFORE releasing `done_seq`!
         publish_done_seq_locked(req_seq);
-        plan_from_history_locked(layer, active_bm, res.cold_eids);
+        if (!planned) plan_from_history_locked(layer, active_bm, res.cold_eids);
         cache_->settle_step(layer);
         if (profile_nvme_ && (stats_.requests_handled % 4000ULL) == 0ULL) {
             print_profile_summary_locked(stderr);
