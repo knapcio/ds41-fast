@@ -716,8 +716,6 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     // (speeds up BOTH CED L20..L36 Cyclic-4 AND Mode-0 Block-SP PF_4K; 0-ULP & BINV=1 exact!).
     const bool p21b_mhc_on =
         env_prefill_mhc_p13e() && ds41::prefill_p21b::env_prefill_mhc_p21b() && (H == kHiddenSize);
-    const size_t p21b_o_local_bytes =
-        static_cast<size_t>(cfg_.max_batch_tokens) * ds41::tp::max_heads(weights_->world_size()) * kHeadDim * sizeof(__nv_bfloat16);
     auto get_p21b_hilo = [&](const DenseTensorView& hc_fn, const __nv_bfloat16* pre_hilo) -> const uint4* {
         if (!p21b_mhc_on) return nullptr;
         if (!mhc_onthefly_fp32_ && pre_hilo != nullptr) {
@@ -734,7 +732,7 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
     };
     auto get_p21b_x_scratch = [&](int grid) -> __nv_bfloat16* {
         if (d_o_local_ == nullptr) return nullptr;
-        if (p21b_o_local_bytes < ds41::prefill_p21b::mhc_p21b_x_scratch_bytes(grid, H)) return nullptr;
+        if (o_local_bytes_ < ds41::prefill_p21b::mhc_p21b_x_scratch_bytes(grid, H)) return nullptr;
         return d_o_local_;
     };
 

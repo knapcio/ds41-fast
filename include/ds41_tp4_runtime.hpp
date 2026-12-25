@@ -4745,7 +4745,8 @@ private:
     __nv_bfloat16* d_qr_          = nullptr; // [max_M, 1280]
     __nv_bfloat16* d_q_local_     = nullptr; // [max_M, H_local, 512]
     __nv_bfloat16* d_kv_win_cur_  = nullptr; // [max_M, 512]
-    __nv_bfloat16* d_o_local_     = nullptr; // [max_M, H_local, 512]
+    __nv_bfloat16* d_o_local_     = nullptr; // [scratch_arena::o_local_rows(), H_local, 512]
+    size_t         o_local_bytes_ = 0u;      // what it really has. Check this, not max_batch_tokens
     __nv_bfloat16* d_o_mid_local_ = nullptr; // [max_M, o_groups_local * 1024]
     float*         d_comp_ckv_    = nullptr; // [max_M, 512]
     float*         d_comp_cscore_ = nullptr; // [max_M, 512]
