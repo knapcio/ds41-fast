@@ -534,15 +534,21 @@ bool Ds41Tp4Runtime::init(
     // (ds41_tp2_ws_loan.hpp).
     tp2_ws_mode_ = ds41::tp2_ws::Mode::Off;
     tp2_ws_tails_.clear();
+    tp2_ws_owner_ = {};
     if (tp2_offload_planned && !ds41::tp2_ws::parse_mode(std::getenv("DS41_TP2_WS_LOAN"), tp2_ws_mode_)) {
         if (err_out) *err_out = "DS41_TP2_WS_LOAN must be 0, 1 or 2";
         destroy();
         return false;
     }
     const bool ws_loan = tp2_ws_mode_ != ds41::tp2_ws::Mode::Off;
+    if (ws_loan && !tp_policy_.uses_rdma && !ds41::tp2_ws::parse_head_rows(std::getenv("DS41_TP2_WS_LOAN_ROWS"), tp2_ws_owner_.head_rows)) {
+        if (err_out) *err_out = "DS41_TP2_WS_LOAN_ROWS must be a number from 640 to 1152";
+        destroy();
+        return false;
+    }
     const auto alloc_rows = [&](auto&& alloc, auto** ptr, size_t rows, size_t row_bytes, const char* tag) {
         if (!alloc(ptr, rows * row_bytes, tag)) return false;
-        if (ws_loan) ds41::tp2_ws::add_tail(tp2_ws_tails_, reinterpret_cast<uintptr_t>(*ptr), rows, row_bytes);
+        if (ws_loan) ds41::tp2_ws::add_tail(tp2_ws_tails_, reinterpret_cast<uintptr_t>(*ptr), rows, row_bytes, tp2_ws_owner_.head_rows);
         return true;
     };
 
@@ -1017,7 +1023,7 @@ bool Ds41Tp4Runtime::init(
             if (ws_loan) {
                 // The same buffers for a pass with few rows: each keeps that much from its start.
                 sa::RuntimeScratchDims few = sdims;
-                few.max_m = few.max_m_pad4 = std::min(sdims.max_m, static_cast<size_t>(ds41::tp2_ws::kHeadRows + ds41::tp2_ws::kPadRows));
+                few.max_m = few.max_m_pad4 = std::min(sdims.max_m, static_cast<size_t>(tp2_ws_owner_.head_rows + ds41::tp2_ws::kPadRows));
                 few.eng_chunk         = std::min(sdims.eng_chunk, few.max_m);
                 few.o_local_rows      = std::min(sdims.o_local_rows, few.max_m_pad4);
                 few.moe_pair_out_rows = std::min(sdims.moe_pair_out_rows, ds41::moe_w2::pair_out_rows(
