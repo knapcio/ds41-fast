@@ -123,8 +123,8 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
         } // !was_cancelled
     }
 
-    // Numerical faults may come from state adopted from a parked donor; drop the donor so a retry
-    // prefills cold. Grammar callback errors/dead-ends never implicate cached numerical KV state.
+    // Numerical faults may come from state adopted from a parked donor; drop the donor and every parked
+    // slot that shares pages with it, so a retry prefills cold. Grammar callback errors/dead-ends never implicate cached numerical KV state.
     const bool numerical_fault =
         it->second.faulted() && it->second.fault != ds41::numeric_guard::Fault::kGrammar;
     const int32_t suspect_donor =
@@ -153,8 +153,11 @@ ds41_status_t finish_request_tp4_locked(ds41_engine_t* engine, uint64_t id) {
     }
     if (it->second.inflight_hold.active()) note_prefix_outcome_locked(engine, it->second); // cancelled while held
     engine->reqs.erase(it);
-    if (suspect_donor >= 0 && !evict_parked_slot_lockstep_locked(engine, suspect_donor)) return DS41_ERR_INTERNAL;
-    if (suspect_live_donor >= 0 && !evict_parked_slot_lockstep_locked(engine, suspect_live_donor)) return DS41_ERR_INTERNAL;
+    for (const int32_t donor : {suspect_donor, suspect_live_donor}) {
+        for (const int32_t s : engine->parked_mgr.lineage(donor)) { // empty if the first donor's walk got it
+            if (!evict_parked_slot_lockstep_locked(engine, s)) return DS41_ERR_INTERNAL;
+        }
+    }
     if (parked_ok && !enforce_parked_limits_locked(engine, slot)) {
         if (fp) {
             fp->finish_req_ms += StepProfileStats::ms_since(t_fin0);

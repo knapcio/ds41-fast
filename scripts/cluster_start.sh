@@ -361,6 +361,8 @@ validate_config() {
   validate_hosts_and_ssh
   if [[ "$WORLD_SIZE" != 1 ]]; then
     validate_peer_list DS41_PEERS "${PEER_LIST[@]}"
+    (( 10#${PEER_LIST[0]##*:} <= 65435 - (WORLD_SIZE - 1) )) \
+      || die "DS41_PEERS: the port of rank 0 is too high, ports up to $((100 + WORLD_SIZE - 1)) above it are used"
     if [[ "$DRY_RUN" == 0 ]]; then
       local addr_kind="RoCE IPv4"
       [[ "$WORLD_SIZE" == 3 && "$DS41_TP3_SWITCHED" == 0 ]] && addr_kind="management-LAN IPv4"

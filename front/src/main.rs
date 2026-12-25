@@ -254,9 +254,10 @@ impl CliConfig {
         self.worker || self.rank != 0
     }
 
-    /// The model reads token IDs of its own tokenizer.json; the built-in vocabulary is for tests.
-    fn has_vocabulary(&self) -> bool {
-        self.tokenizer.is_some() || self.allow_scaffold
+    /// The model reads token IDs of its own tokenizer.json; the built-in vocabulary is for tests. `scaffold` says
+    /// whether the engine is a test engine, once it is loaded.
+    fn has_vocabulary(&self, scaffold: Option<bool>) -> bool {
+        self.tokenizer.is_some() || (self.allow_scaffold && scaffold != Some(false))
     }
 }
 
@@ -1199,42 +1200,65 @@ fn is_mandatory_tool_choice(root: &JsonVal) -> bool {
     matches!(tool_choice(root).1, Some("required" | "any" | "function" | "tool"))
 }
 
-fn parse_tools(root: &JsonVal) -> Result<Option<encoding1214::ContentBlock>, String> {
-    let (choice, kind) = tool_choice(root);
-    let forced = match kind {
-        Some("none") => return Ok(None),
-        Some("function" | "tool") => Some(choice.get("function").unwrap_or(choice)
-            .get("name").and_then(JsonVal::as_str).ok_or("tool_choice requires a name")?),
-        Some("auto" | "required" | "any") | None => None,
-        _ => return Err("unsupported tool_choice".to_string()),
-    };
-    let tools = match root.get("tools") {
-        None | Some(JsonVal::Null) => &[][..],
-        Some(v) => v.as_arr().ok_or("tools must be an array")?,
-    };
-    let forced = forced.map(|name| qualified_tool_name(name, None)).transpose()?;
-    let mut schemas = Vec::new();
-    for tool in tools {
-        let (schema, name) = tool_schema(tool)?;
-        if forced.as_ref().is_none_or(|selected| *selected == name) {
-            schemas.push(schema);
+/// What `tool_choice` leaves of the declared tools, wherever they are declared.
+struct ToolRules {
+    none: bool,
+    only: Option<String>,
+    /// The reference template has no tool_choice field. The visible schemas are constrained, and this
+    /// literal line follows them if the caller requires a tool.
+    instruction: String,
+}
+
+impl ToolRules {
+    fn of(root: &JsonVal) -> Result<Self, String> {
+        let (choice, kind) = tool_choice(root);
+        let mut rules = ToolRules { none: false, only: None, instruction: String::new() };
+        match kind {
+            Some("none") => rules.none = true,
+            Some("function" | "tool") => {
+                let name = choice.get("function").unwrap_or(choice).get("name").and_then(JsonVal::as_str);
+                let name = qualified_tool_name(name.ok_or("tool_choice requires a name")?, None)?;
+                rules.instruction = format!("You MUST call the tool \"{}\" in your next response.\n", json_escape(&name));
+                rules.only = Some(name);
+            }
+            Some("required" | "any") => {
+                rules.instruction = "You MUST call at least one tool in your next response.\n".to_string();
+            }
+            Some("auto") | None => {}
+            _ => return Err("unsupported tool_choice".to_string()),
+        }
+        Ok(rules)
+    }
+
+    fn schemas(&self, tools: &[JsonVal]) -> Result<Vec<String>, String> {
+        let mut schemas = Vec::new();
+        for tool in if self.none { &[][..] } else { tools } {
+            let (schema, name) = tool_schema(tool)?;
+            if self.only.as_ref().is_none_or(|only| *only == name) {
+                schemas.push(schema);
+            }
+        }
+        Ok(schemas)
+    }
+
+    /// The tools of the request itself.
+    fn request_schemas(&self, root: &JsonVal) -> Result<Vec<String>, String> {
+        match root.get("tools") {
+            None | Some(JsonVal::Null) => Ok(Vec::new()),
+            _ if self.none => Ok(Vec::new()),
+            Some(v) => self.schemas(v.as_arr().ok_or("tools must be an array")?),
         }
     }
-    // The reference template has no tool_choice field. Constrain the visible schemas
-    // and append a literal instruction only when the caller requires a tool.
-    let instruction = if let Some(name) = &forced {
-        format!("You MUST call the tool \"{}\" in your next response.\n", json_escape(name))
-    } else if matches!(kind, Some("required" | "any")) {
-        "You MUST call at least one tool in your next response.\n".to_string()
-    } else if schemas.is_empty() {
-        return Ok(None);
-    } else {
-        String::new()
-    };
-    if schemas.is_empty() {
-        return Err("tool_choice requires a matching tool".to_string());
+}
+
+fn parse_tools(root: &JsonVal) -> Result<Option<encoding1214::ContentBlock>, String> {
+    let rules = ToolRules::of(root)?;
+    let schemas = rules.request_schemas(root)?;
+    match (schemas.is_empty(), rules.instruction.is_empty()) {
+        (true, true) => Ok(None),
+        (true, false) => Err("tool_choice requires a matching tool".to_string()),
+        _ => Ok(Some(encoding1214::ContentBlock::Tools { schemas: schemas.join("\n"), instruction: rules.instruction })),
     }
-    Ok(Some(encoding1214::ContentBlock::Tools { schemas: schemas.join("\n"), instruction }))
 }
 
 /// Parse full multi-message conversation preserving `"system"`, `"user"`, `"assistant"`, `"tool"`
@@ -1244,6 +1268,7 @@ fn parse_chat_messages_with_images(
     root: &JsonVal,
     vision_enabled: bool,
 ) -> Result<(Vec<encoding1214::ChatMessage>, Vec<vision::PreparedImage>), String> {
+    let rules = ToolRules::of(root)?;
     let mut msgs = Vec::new();
     let mut images = Vec::new();
     let mut total_vis_tokens = 0u32;
@@ -1316,9 +1341,11 @@ fn parse_chat_messages_with_images(
         };
         // Message-level fields of the official format.
         let own_tools = item.get("tools").and_then(JsonVal::as_arr).unwrap_or_default();
+        let mut has_tools = !rules.none && !own_tools.is_empty();
         if matches!(role.as_str(), "system" | "developer") {
-            if !own_tools.is_empty() {
-                let schemas = own_tools.iter().map(|t| tool_schema(t).map(|s| s.0)).collect::<Result<Vec<_>, _>>()?;
+            let schemas = rules.schemas(own_tools)?;
+            has_tools = !schemas.is_empty();
+            if has_tools {
                 blocks.push(encoding1214::ContentBlock::Tools { schemas: schemas.join("\n"), instruction: String::new() });
             }
             if let Some(format) = item.get("response_format").filter(|f| !matches!(f, JsonVal::Null)) {
@@ -1332,7 +1359,7 @@ fn parse_chat_messages_with_images(
             tool_calls,
             tool_call_ids,
             tool_call_id: item.get("tool_call_id").and_then(JsonVal::as_str).unwrap_or("").to_string(),
-            has_tools: !own_tools.is_empty(),
+            has_tools,
             task: item.get("task").and_then(JsonVal::as_str).map(str::to_string),
             wo_eos: json_bool_or(item, "wo_eos", false),
         });
@@ -1342,17 +1369,24 @@ fn parse_chat_messages_with_images(
     }
     // Merge first: the images must follow the prompt order of the sorted tool results.
     let mut msgs = encoding1214::normalize_messages(msgs);
-    if let Some(tools) = parse_tools(root)? {
+    let schemas = rules.request_schemas(root)?;
+    let mut rule = Some(rules.instruction).filter(|line| !line.is_empty());
+    // A leading system message with tools of its own takes the place of the request's.
+    if !schemas.is_empty() && !(msgs[0].role == "system" && msgs[0].has_tools) {
         if msgs[0].role != "system" {
             msgs.insert(0, encoding1214::ChatMessage { role: "system".to_string(), ..Default::default() });
         }
-        if !msgs[0].has_tools {
-            // Before a response format, which the official encoder renders last.
-            let at = msgs[0].blocks.iter().position(|b| matches!(b, encoding1214::ContentBlock::ResponseFormat(_)));
-            let at = at.unwrap_or(msgs[0].blocks.len());
-            msgs[0].blocks.insert(at, tools);
-            msgs[0].has_tools = true;
-        }
+        // Before a response format, which the official encoder renders last.
+        let at = msgs[0].blocks.iter().position(|b| matches!(b, encoding1214::ContentBlock::ResponseFormat(_)));
+        let at = at.unwrap_or(msgs[0].blocks.len());
+        let instruction = rule.take().unwrap_or_default();
+        msgs[0].blocks.insert(at, encoding1214::ContentBlock::Tools { schemas: schemas.join("\n"), instruction });
+        msgs[0].has_tools = true;
+    }
+    if let Some(line) = rule {
+        let last = msgs.iter_mut().flat_map(|m| m.blocks.iter_mut()).rev()
+            .find_map(|b| if let encoding1214::ContentBlock::Tools { instruction, .. } = b { Some(instruction) } else { None });
+        *last.ok_or("tool_choice requires a matching tool")? = line;
     }
     let mut unordered: Vec<Option<vision::PreparedImage>> = images.into_iter().map(Some).collect();
     let images = encoding1214::image_order(&msgs).into_iter().map(|i| unordered[i].take().unwrap()).collect();
@@ -8236,12 +8270,14 @@ fn read_full_http_request_inner<R: Read>(
         };
         wire_bytes_read = wire_bytes_read.saturating_add(n);
         if is_chunked {
-            if wire_bytes_read > max_chunked_wire {
-                return Err(HttpReadError::PayloadTooLarge);
-            }
             let hend = header_end.unwrap();
             chunk_buf.extend_from_slice(&chunk[..n]);
-            if step_chunked_decoder(&mut chunk_buf, &mut decoded_body, &mut chunk_state, hend, max_bytes)? {
+            let done = step_chunked_decoder(&mut chunk_buf, &mut decoded_body, &mut chunk_state, hend, max_bytes)?;
+            // Bytes behind the end of the request don't count.
+            if wire_bytes_read - if done { chunk_buf.len() } else { 0 } > max_chunked_wire {
+                return Err(HttpReadError::PayloadTooLarge);
+            }
+            if done {
                 raw.truncate(hend);
                 raw.extend_from_slice(&decoded_body);
                 break;
@@ -8255,6 +8291,9 @@ fn read_full_http_request_inner<R: Read>(
         if header_end.is_none() {
             if let Some(pos) = raw[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
                 let hend = scan_from + pos + 4;
+                if hend > max_bytes {
+                    return Err(HttpReadError::PayloadTooLarge);
+                }
                 header_end = Some(hend);
                 let mut expect_continue = false;
                 let mut parsed_cl: Option<usize> = None;
@@ -8309,13 +8348,17 @@ fn read_full_http_request_inner<R: Read>(
                 }
                 if is_chunked {
                     chunk_buf = raw.split_off(hend);
-                    if step_chunked_decoder(
+                    let done = step_chunked_decoder(
                         &mut chunk_buf,
                         &mut decoded_body,
                         &mut chunk_state,
                         hend,
                         max_bytes,
-                    )? {
+                    )?;
+                    if wire_bytes_read - if done { chunk_buf.len() } else { 0 } > max_chunked_wire {
+                        return Err(HttpReadError::PayloadTooLarge);
+                    }
+                    if done {
                         raw.extend_from_slice(&decoded_body);
                         break;
                     }
@@ -8591,7 +8634,7 @@ fn main() {
             eprintln!("ds41-serve: {err}");
             std::process::exit(2);
         }
-        if !cli.has_vocabulary() {
+        if !cli.has_vocabulary(None) {
             eprintln!("ds41-serve: rank 0 needs --tokenizer <tokenizer.json of the checkpoint>");
             std::process::exit(2);
         }
@@ -8637,6 +8680,10 @@ fn main() {
     let info = engine.info();
     if let Err(err) = check_live_serving_allowed(&info, &cli.lib_path, cli.allow_scaffold) {
         eprintln!("ds41-serve: {err}");
+        std::process::exit(2);
+    }
+    if !cli.has_vocabulary(Some(is_scaffold_engine(&info, &cli.lib_path))) {
+        eprintln!("ds41-serve: this engine runs the real model and needs --tokenizer <tokenizer.json of the checkpoint>");
         std::process::exit(2);
     }
     if cli.glp_dual_model && !engine.supports_per_req_glp() {
@@ -8950,6 +8997,42 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         }
         assert_eq!(encode("{}").unwrap(), encode(r#""auto""#).unwrap());
         assert!(!is_mandatory_tool_choice(&parse_json(r#"{"tool_choice":{}}"#).unwrap()));
+    }
+
+    /// tool_choice also holds for the tools that system and developer messages declare.
+    #[test]
+    fn tool_choice_covers_the_tools_of_messages() {
+        let encode = |choice: &str, first: &str, tools: &str| {
+            let root = parse_json(&format!(r#"{{"messages":[{first}{{"role":"user","content":"A"}},
+                {{"role":"assistant","content":"B","reasoning_content":"because"}},
+                {{"role":"developer","content":"Now","tools":[{{"function":{{"name":"X"}}}},{{"function":{{"name":"Y"}}}}]}},
+                {{"role":"user","content":"Go"}}],"enable_thinking":true,"tool_choice":{choice},"tools":{tools}}}"#)).unwrap();
+            prepare_chat(&root).map(|(_, p, _)| p.text)
+        };
+        let (own, z) = (r#"{"role":"system","content":"S","tools":[{"function":{"name":"X"}}]},"#, r#"[{"function":{"name":"Z"}}]"#);
+        const MUST_X: &str = "MUST call the tool \"X\"";
+        let named = r#"{"type":"function","function":{"name":"X"}}"#;
+
+        let auto = encode(r#""auto""#, "", "null").unwrap();
+        assert!(auto.contains("\"X\"") && auto.contains("\"Y\"") && auto.contains("because"));
+        // As if there were no tools: neither schemas nor the reasoning of earlier turns.
+        for (first, tools) in [("", "null"), (own, z)] {
+            let none = encode(r#""none""#, first, tools).unwrap();
+            assert!(!none.contains("## Tools") && !none.contains("because") && none.contains("Now"), "{none}");
+        }
+        let only = encode(named, "", "null").unwrap();
+        assert!(only.contains("{\"name\": \"X\"}") && !only.contains("\"Y\""));
+        assert_eq!(only.matches(MUST_X).count(), 1);
+        // One line, after the request's tools or, without them, after the last tools.
+        let required = encode(r#""required""#, "", z).unwrap();
+        assert_eq!(required.matches("MUST call").count(), 1);
+        assert!(required.find("MUST call") < required.find("<｜User｜>A") && required.contains("\"Z\""));
+        for tools in ["null", z] {
+            let required = encode(r#""required""#, own, tools).unwrap();
+            assert_eq!(required.matches("MUST call").count(), 1);
+            assert!(required.find("MUST call") > required.find("Now") && !required.contains("\"Z\""));
+        }
+        assert!(encode(r#"{"type":"function","function":{"name":"Q"}}"#, own, z).is_err());
     }
 
     /// `python_number` against `repr(float(s))` of Python: numbers half-way between two shortest texts, random
@@ -9981,9 +10064,10 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(allow_cfg.allow_scaffold);
 
         // The built-in vocabulary has other token IDs than the model: only a test engine may use it.
-        assert!(!base_cfg.has_vocabulary() && allow_cfg.has_vocabulary());
+        assert!(!base_cfg.has_vocabulary(None) && allow_cfg.has_vocabulary(None));
+        assert!(allow_cfg.has_vocabulary(Some(true)) && !allow_cfg.has_vocabulary(Some(false)));
         let with_tokenizer: Vec<String> = base_args.iter().cloned().chain(["--tokenizer".into(), "t.json".into()]).collect();
-        assert!(parse_cli_args(&with_tokenizer).unwrap().has_vocabulary());
+        assert!(parse_cli_args(&with_tokenizer).unwrap().has_vocabulary(Some(false)));
 
         // Real loaded mock engine ("ds41-fast-mock-v1") must be blocked unless --allow-scaffold is set.
         let lib = default_lib_path();
@@ -13150,6 +13234,24 @@ sys.stdout.buffer.write(out.tobytes())
         let by_length = |body: usize| {
             format!("POST / HTTP/1.1\r\nContent-Length: {body}\r\n\r\n{}MORE BYTES", "x".repeat(body))
         };
+        // A header above the size limit fails, with a body in chunks too, and bytes behind such a body change nothing.
+        let empty = |pad: usize, behind: usize| {
+            format!("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nX: {}\r\n\r\n0\r\n\r\n{}", "x".repeat(pad), "y".repeat(behind))
+        };
+        let limit = 200 + empty(0, 0).len() - 5; // 5 bytes are the end of the body
+        for behind in [0, 9000] {
+            let (fits, too_long) = (empty(200, behind), empty(201, behind));
+            for piece in [1, 7, 4000, 8192] {
+                let read = |wire: &str| {
+                    read_full_http_request_with_limits(&mut Pieces(wire.as_bytes(), piece), Duration::from_secs(5), limit)
+                };
+                assert_eq!(read(&fits).map(|r| r.len()), Ok(limit), "{behind} bytes behind, pieces of {piece}");
+                assert_eq!(read(&too_long), Err(HttpReadError::PayloadTooLarge), "{behind} bytes behind, pieces of {piece}");
+            }
+            let (header, body) = fits.split_at(limit);
+            let mut parts = header.as_bytes().chain(body.as_bytes());
+            assert!(read_full_http_request_with_limits(&mut parts, Duration::from_secs(5), limit).is_ok());
+        }
         let chunked = |size: String, trailer: String| {
             format!("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{size}\r\n{{}}\r\n0\r\n{trailer}\r\n\r\n")
         };

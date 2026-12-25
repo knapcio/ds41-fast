@@ -402,11 +402,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 const char* env_expb = std::getenv("DS41_TP2_EXPERTS_BIN");
                 const std::string cand = ds41::runtime::tp2_stage_a::resolve_tp2_experts_bin_path(
                     cfg->pack_path ? std::string(cfg->pack_path) : std::string{}, env_expb);
-                const bool pack_has_routed = (eng->vmm_loader.find("layers.0.ffn.experts.0.w1.weight") != nullptr);
-                if ((env_expb != nullptr && env_expb[0] != '\0') ||
-                    (!cand.empty() && ::access(cand.c_str(), R_OK) == 0) ||
-                    !pack_has_routed) {
+                // A pack with experts of its own comes without the file: one next to it is from an earlier pack.
+                const bool named = env_expb != nullptr && env_expb[0] != '\0';
+                if (named || !ds41::runtime::tp2_stage_a::pack_has_routed_experts(eng->vmm_loader.entries())) {
                     tp2_expb_arg = cand;
+                } else if (!cand.empty() && ::access(cand.c_str(), F_OK) == 0) {
+                    std::fprintf(stderr, "[ds41_engine] rank=%u uses the experts in %s, not %s\n",
+                                 cfg->rank, cfg->pack_path, cand.c_str());
                 }
             }
             std::string bind_err;

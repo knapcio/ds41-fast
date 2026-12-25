@@ -37,6 +37,11 @@ bool parse_peers_csv(const char* peers_str, std::vector<PeerEndpoint>& out) {
     return !out.empty();
 }
 
+// Rank 0 listens on base_port + 100 + r for every other rank r.
+constexpr bool control_ports_fit(int base_port, int world_size) noexcept {
+    return base_port > 0 && base_port <= 65535 - 100 - (world_size - 1);
+}
+
 void parse_verbs_csv(const char* verbs_str, std::string& rail0_dev, std::string& rail1_dev, int& gid_idx) {
     rail0_dev = "rocep1s0f0";
     rail1_dev = "roceP2p1s0f0";
@@ -222,10 +227,43 @@ inline bool star_allgather_deadline(
 // others waiting without a word.
 inline constexpr int kStartupGreetingSec  = 10;  // a rank greets right after it has connected
 inline constexpr int kStartupConnectSec   = 180; // the ranks load their packs first, at different speeds
-inline constexpr int kStartupLinksSec     = 240; // setting up one RDMA link may take up to 180 s
+inline constexpr int kStartupLinksSec     = 60;  // on top of the time that the RDMA links may take
 inline constexpr int kStartupExchangeSec  = 120; // memory registration and small allocations
 inline constexpr int kStartupAgreementSec = 900; // the KV pool, experts from the SSD and the Engram cache come first
 inline constexpr int kStartupNoteSec      = 30;  // a line in the log while a rank is awaited
+
+// TCP connection to `addr`, or -1. One attempt ends after 10 s, and none goes past `deadline`: without that the
+// system decides, which can take minutes if nothing answers.
+inline int connect_until(const sockaddr_in& addr, std::chrono::steady_clock::time_point deadline) noexcept {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    const int fl = ::fcntl(fd, F_GETFL, 0);
+    bool ok = fl >= 0 && ::fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0;
+    if (ok && ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        const auto until = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::seconds(10));
+        ok = errno == EINPROGRESS;
+        for (int pr = 0; ok && pr == 0;) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now()).count();
+            struct pollfd pfd{fd, POLLOUT, 0};
+            pr = left > 0 ? ::poll(&pfd, 1, static_cast<int>(left)) : -1;
+            if (pr < 0) ok = left > 0 && errno == EINTR;
+            if (pr < 0 && ok) pr = 0;
+        }
+        int err = 0;
+        socklen_t err_len = sizeof(err);
+        ok = ok && ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &err_len) == 0 && err == 0;
+    }
+    if (ok && ::fcntl(fd, F_SETFL, fl) == 0) return fd;
+    ::close(fd);
+    return -1;
+}
+
+// The other side has closed this connection and nothing is left to read.
+inline bool closed_by_peer(int fd) noexcept {
+    char c = 0;
+    const ssize_t n = ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
 
 // recv_all_deadline() with a line in the log every `note_sec` while nothing comes, and the reason if it fails.
 inline bool recv_startup(

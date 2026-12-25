@@ -26,6 +26,7 @@
 #include "ds41_prefill_slice.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "ds41_propcal.hpp"
+#include "ds41_rdma.hpp"
 #include "ds41_sampler.hpp"
 #include "ds41_startup_agree.hpp"
 #include "ds41_tp1_layer_major.hpp"
@@ -84,10 +85,10 @@ using Clock = std::chrono::steady_clock;
 #include "../src/engine/04_net_helpers.cuh"
 #include "../src/engine/05_ctrl_protocol.cuh"
 
-// One RDMA link may take 180 s, so the barrier behind the links must wait longer than that.
-static_assert(kStartupLinksSec > 180 && kStartupConnectSec >= 180 && kStartupAgreementSec >= 600);
+static_assert(kStartupLinksSec >= 30 && kStartupConnectSec >= 180 && kStartupAgreementSec >= 600);
 
-int g_greeting_sec = 2, g_connect_sec = 8, g_links_sec = 2, g_exchange_sec = 2, g_agreement_sec = 2;
+// main() lets one RDMA link take 1 s, so rank 0 waits 3 s at the barrier of four nodes.
+int g_greeting_sec = 2, g_connect_sec = 8, g_links_sec = 0, g_exchange_sec = 2, g_agreement_sec = 2;
 #define kStartupGreetingSec g_greeting_sec
 #define kStartupConnectSec g_connect_sec
 #define kStartupLinksSec g_links_sec
@@ -377,6 +378,75 @@ void test_silent_rank_ends_the_start() {
     }
 }
 
+// The links between the other ranks may take longer than those of rank 0, up to the limit for each of them.
+void test_barrier_waits_for_slow_links() {
+    Cluster c(4);
+    const int base = free_base_port();
+    const double sec = seconds_of([&] {
+        c.run([&](Mesh& m) {
+            if (!connect_rank(m, base)) return false;
+            if (m.rank_ >= 2) std::this_thread::sleep_for(std::chrono::milliseconds(2300));
+            return m.control_ready_barrier();
+        });
+    });
+    CHECK(c.all_ok() && sec > 2.2);
+    std::printf("[PASS] the barrier waits as long as three links in a row may take\n");
+}
+
+// A rank that is gone when rank 0 answers: no other rank may hear that all is well.
+void test_agreement_with_a_rank_that_left() {
+    for (const bool reset : {false, true}) {
+        Cluster c(4);
+        const int base = free_base_port();
+        c.run([&](Mesh& m) { return connect_rank(m, base); });
+        CHECK(c.all_ok());
+        ds41::StartupAgreement a{};
+        a.abi_version = 1u;
+        a.world_size = 4u;
+        a.max_slots = 16u;
+        a.kv_pool_tokens = 524288u;
+        a.max_graph_m = 64u;
+        std::array<std::string, 4> err;
+        c.run([&](Mesh& m) {
+            if (m.rank_ == 1) {
+                CHECK(send_all(m.rank0_ctrl_fd_, &a, sizeof(a)));
+                std::this_thread::sleep_for(std::chrono::milliseconds(100)); // rank 0 has read it
+                const struct linger now{1, 0};
+                if (reset) (void)::setsockopt(m.rank0_ctrl_fd_, SOL_SOCKET, SO_LINGER, &now, sizeof(now));
+                return false;
+            }
+            if (m.rank_ == 3) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            return m.exchange_and_verify_startup_agreement(a, &err[static_cast<size_t>(m.rank_)]);
+        });
+        CHECK(!c.ok[0] && !c.ok[2] && !c.ok[3]);
+        CHECK(err[0].find("rank 1") != std::string::npos);
+    }
+    std::printf("[PASS] no rank starts if one has left during the agreement\n");
+}
+
+void test_connect_has_a_limit() {
+    const int l = loopback_socket();
+    sockaddr_in a = loopback(0);
+    socklen_t len = sizeof(a);
+    CHECK(::bind(l, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0 && ::listen(l, 1) == 0);
+    CHECK(::getsockname(l, reinterpret_cast<sockaddr*>(&a), &len) == 0);
+    std::vector<int> in;
+    double sec = 0;
+    for (int i = 0; i < 300; ++i) { // until the queue is full and the system no longer answers
+        int fd = -1;
+        sec = seconds_of([&] { fd = connect_until(a, Clock::now() + std::chrono::milliseconds(400)); });
+        CHECK(sec < 1.5);
+        if (fd < 0) break;
+        CHECK((::fcntl(fd, F_GETFL, 0) & O_NONBLOCK) == 0);
+        in.push_back(fd);
+    }
+    CHECK(!in.empty());
+    for (int fd : in) ::close(fd);
+    ::close(l);
+    CHECK(connect_until(a, Clock::now() + std::chrono::seconds(5)) < 0); // nobody listens
+    std::printf("[PASS] a connection attempt ends at the deadline (%zu connected, the last one took %.2f s)\n", in.size(), sec);
+}
+
 void test_waiting_is_reported() {
     int fd[2];
     CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
@@ -417,6 +487,7 @@ void engine::test_peer_list() {
                             "192.0.2.1:-1", "192.0.2.1: 1", "192.0.2.1", "host:1", "192.0.2.1:1,,192.0.2.2:1"}) {
         CHECK(!parse_peers_csv(bad, p));
     }
+    CHECK(control_ports_fit(29610, 4) && control_ports_fit(65433, 3) && !control_ports_fit(65433, 4));
     std::printf("[PASS] the list of ranks takes whole port numbers only\n");
 }
 
@@ -424,12 +495,16 @@ int main() {
     using namespace engine;
     test_peer_list();
     std::signal(SIGPIPE, SIG_IGN);
+    (void)::setenv("DS41_RDMA_SETUP_TIMEOUT_MS", "1000", 1);
     test_plain_start();
     test_strangers_do_not_take_a_port();
     test_silent_stranger_is_dropped();
     test_other_settings_fail_at_once();
     test_worker_checks_who_answers();
     test_silent_rank_ends_the_start();
+    test_barrier_waits_for_slow_links();
+    test_agreement_with_a_rank_that_left();
+    test_connect_has_a_limit();
     test_waiting_is_reported();
     std::printf("test_startup_sockets_host: OK\n");
     return 0;
