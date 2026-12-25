@@ -583,7 +583,7 @@ With the experts on the SSD, one Spark needs 5 to 15 s for a chunk of a prompt a
 
 - Prefill that ran for 5 s while an answer waited is followed by 5 s x share / (100 - share) of decode steps: 2.5 s with `33`. All running answers use that time together.
 - On one Spark, chunks of more than 512 tokens stop between two layers after about 5 s. The engine measures how long a layer takes and picks the stop. Whole pieces remain for up to 512 tokens, up to 1,024 with images or right behind a cached prefix, the last chunk of a prompt with a grammar, and the encoding of an image.
-- Next to an answer, a step takes one batch of short prompts instead of several, the oldest first. Every fourth turn at the latest goes to a long prompt.
+- Next to an answer, a step takes one batch of short prompts instead of several, the oldest first, and at most 512 tokens in all, because a batch cannot stop between two layers. Every fourth turn at the latest goes to a long prompt.
 - The chunks of a prompt keep their rows and their order, and so do the output bits and the reuse of prefixes.
 
 The table is a simulation, not a measurement (`make build/test_decode_share_host && build/test_decode_share_host sweep 100`): the real planners with step times measured on one Spark, six clients for 8 minutes, prompts of up to 60K tokens, images and chats, mean of 100 runs. For `0` it gives 422 s for the slowest chat answer, and three live runs gave 316, 340 and 493 s.

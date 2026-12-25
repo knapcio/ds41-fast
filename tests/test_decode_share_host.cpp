@@ -444,7 +444,8 @@ private:
         for (const auto& sl : plan) get(sl.request_id).wait_turns = 0;
         const bool image = std::any_of(plan.begin(), plan.end(), [&](const auto& sl) { return get(sl.request_id).whole; });
         bool first = true;
-        for (const auto& grp : ds41::group_prefill_slices(plan, kChunk, !image, 1024, kShort)) {
+        const int batch = ds::batch_rows(ds41::kPrefillBatchMaxRows, sc_.ranks == 1 && meter_.on() && answers(true) > 0);
+        for (const auto& grp : ds41::group_prefill_slices(plan, kChunk, !image, batch, kShort)) {
             if (!ds41::prefill_group_may_start(!pass_.parts.empty())) break;
             if (meter_.on() && !std::exchange(first, false) && answers(true) > 0) break; // the others wait for their next turn
             for (size_t i = grp.start_idx; i < grp.start_idx + grp.count; ++i) {
@@ -800,6 +801,23 @@ static void test_load() {
     CHECK(after.end < 1.1 * before.end); // the work is the same
 }
 
+// Short prompts that come together next to an answer. In one batch they would run whole.
+static void test_batches() {
+    const auto pause = [](int share, std::vector<int> prompts) {
+        Scenario sc;
+        sc.share = share;
+        sc.script.push_back({0.0, Job{"chat", 40, 1000}});
+        for (const int rows : prompts) sc.script.push_back({8.0, Job{"needle", rows, 6, 1.0}});
+        const Result res = Sim(sc, 1).run();
+        CHECK(res.reqs.size() == prompts.size() + 1u);
+        return res.longest_pause();
+    };
+    CHECK(pause(0, {600, 600}) > 9.0 && pause(33, {600, 600}) < 5.5);
+    CHECK(pause(0, {21, 21, 1935}) > 9.0 && pause(33, {21, 21, 1935}) < 6.0);
+    CHECK(pause(33, {100, 100, 100, 100}) < 7.5); // still one batch
+    CHECK(ds::batch_rows(2048, false) == 2048 && ds::batch_rows(2048, true) == ds::kWholeRows && ds::batch_rows(256, true) == 256);
+}
+
 static void script_line(const char* name, const Scenario& sc) {
     const Result r = Sim(sc, 1).run();
     double prompts = 0.0;
@@ -849,6 +867,7 @@ int main(int argc, char** argv) {
     test_budget();
     test_alone();
     test_model();
+    test_batches();
     test_load();
     std::printf("PASS test_decode_share_host: %ld checks\n", checks);
 }
