@@ -106,7 +106,7 @@ These prompts are synthetic; ordinary text needs more experts from the SSD, so i
 
 | [SparkModelBench](https://github.com/enntity/sparkmodelbench) | Result |
 | :--- | :--- |
-| **SparkIndex 2.3** | follows |
+| **SparkIndex 2.3** | **62.3** |
 | Decode, code / prose / structured | **27.1** / **21.4** / **49.1**&nbsp;tok/s |
 | 1 / 2 / 4 / 8 requests at once, code | 16.7 / 25.3 / 33.1 / 49.0&nbsp;tok/s |
 | Four long requests, one per second | done after 82.9&nbsp;s, longest pause 2.68&nbsp;s |
@@ -115,7 +115,7 @@ These prompts are synthetic; ordinary text needs more experts from the SSD, so i
 | 2-hop needles, 16K to 128K | 24 of 24 in 280&nbsp;s |
 | Prompt NLL, lower is better | 1.29573 short · 0.55490 at 32K · 0 non-finite |
 
-Low reasoning effort, suite `19827fe1b246`. The SparkIndex follows when the last part of the run has ended.
+Low reasoning effort, suite `19827fe1b246`. The SparkIndex was calculated with the script of the board on 2026-12-25. Its scale moves with new entries.
 
 ## Limits
 
