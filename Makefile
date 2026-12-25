@@ -2302,6 +2302,14 @@ $(BUILD)/test_prefill_fa_faststart_gpu: tests/test_prefill_fa_faststart_gpu.cu t
 test-prefill-fa-faststart-gpu: $(BUILD)/test_prefill_fa_faststart_gpu
 	./$< $(ARGS)
 
+# Flash attention of all 64 heads on one GB10: the 16-head blocks against the CQSP-64 kernels, every byte, then time.
+$(BUILD)/bench_fa_64h_gpu: tests/bench_fa_64h_gpu.cu tests/w2_gpu_fixture.cuh $(LIB_CUDA_HDRS) $(wildcard src/runtime/0*.cuh) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) -Xptxas=-v,--warn-on-spills $< -lcuda -o $@
+
+.PHONY: bench-fa-64h-gpu
+bench-fa-64h-gpu: $(BUILD)/bench_fa_64h_gpu
+	./$< $(ARGS)
+
 .PHONY: test-prefill-inv-rope-gpu
 test-prefill-inv-rope-gpu: $(BUILD)/test_prefill_inv_rope_gpu
 	./$<
