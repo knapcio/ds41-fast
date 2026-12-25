@@ -247,6 +247,9 @@ void test_job_table() {
     assert(!vj::memory_fits({false, 1u << 20, 0u}, 1u)); // MemAvailable unknown = no memory
     assert(vj::memory_fits({true, 8192u + 64u + mib, 8192u}, vj::job_bytes(93u, 93u)));
     assert(!vj::memory_fits({true, 8192u + 63u + mib, 8192u}, vj::job_bytes(93u, 93u)));
+    // A loaded encoder that has to grow by 164 MiB for this picture, and one whose buffers are large enough.
+    assert(vj::growth_fits({true, 8192u + 164u, 8192u}, 164u << 20) && !vj::growth_fits({true, 8192u + 163u, 8192u}, 164u << 20));
+    assert(!vj::growth_fits({false, 1u << 20, 0u}, 1u) && vj::growth_fits({true, 0u, 8192u}, 0u));
 
     vj::JobTable t;
     uint64_t id = 99u;
@@ -319,6 +322,7 @@ struct FakeGpu {
     bool early_work_running = true; // what the last decode step left
     int fail_at = -1, lose_at = -1; // unit whose launch / sync fails
     bool join_fails = false;
+    bool cannot_grow = false;       // no memory for the buffers of the next job
     int max_queued = 0;
 
     bool join() {
@@ -330,6 +334,10 @@ struct FakeGpu {
     bool open(vj::Job& j, std::string*) {
         assert(!early_work_running && queued == 0);
         log += 'O';
+        if (cannot_grow) {
+            vj::JobTable::fail(j, DS41_ERR_OOM_FLOOR);
+            return false;
+        }
         return units.begin(j.id, j.plan);
     }
     bool run(vj::Job& j, const vj::Ticket& t, std::string*) {
@@ -454,6 +462,21 @@ void test_interrupted_jobs() {
             assert(poll(t, next).state == DS41_VISION_JOB_DONE && !gpu.units.active());
             if (how == How::Deadline) assert(poll(t, id).state == DS41_VISION_JOB_FAILED && poll(t, id).error == DS41_ERR_ADMISSION);
         }
+    }
+
+    // The encoder cannot grow for one picture: that job fails with this reason, and the next one runs.
+    {
+        FakeGpu gpu;
+        vj::JobTable t;
+        vj::CostModel cost;
+        const uint64_t large = begin(t, 93u, 93u, gpu.now()), small = begin(t, 5u, 7u, gpu.now());
+        gpu.cannot_grow = true;
+        assert(gpu.step(t, cost) == vj::Outcome::Ran && gpu.log == "JCOSC");
+        assert(t.find(large)->state == vj::State::Failed && t.find(large)->error == DS41_ERR_OOM_FLOOR);
+        assert(!t.find(large)->patches && !t.find(large)->rows && t.find(small)->state == vj::State::Queued);
+        gpu.cannot_grow = false;
+        while (t.waits()) assert(gpu.step(t, cost) == vj::Outcome::Ran);
+        assert(poll(t, small).state == DS41_VISION_JOB_DONE);
     }
 
     // A lost GPU wait after any unit, or in the join: the engine must stop, and the buffers stay valid for the GPU.
