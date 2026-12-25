@@ -797,10 +797,10 @@ bool Ds41Tp4Runtime::run_kv_source_write_impl(
             if (prefix) {
                 const size_t table = (static_cast<size_t>(h_slot_ids[0]) * kNumKvSources + src_idx) *
                                      kv_pool_.max_pages_per_slot();
-                rt_repack_index_prefix_kernel<<<prefix, kIndexHeadDim, 0, stream_>>>(
+                rt_repack_index_prefix_kernel<<<prefix, kIndexHeadDim, 0, s>>>(
                     kv_pool_.d_page_tables() + table + first / kKvPageTokens, writer);
             }
-            rt_prefill_csa2_write_compressed_pool_opt_kernel<<<(n_emit + 7) / 8, 128, 0, stream_>>>(
+            rt_prefill_csa2_write_compressed_pool_opt_kernel<<<(n_emit + 7) / 8, 128, 0, s>>>(
                 d_comp_latent_,
                 static_cast<const __nv_bfloat16*>(lw.idx_wk.data),
                 lw.idx_k_norm.data, lw.idx_k_norm.dtype,
