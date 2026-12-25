@@ -1068,9 +1068,14 @@ SHARED_PREFILL_HOST_DEPS := tests/test_shared_prefill_host.cpp include/ds41_deco
 $(BUILD)/test_shared_prefill_host: $(SHARED_PREFILL_HOST_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< -o $@
 
-DECODE_SHARE_HOST_DEPS := tests/test_decode_share_host.cpp include/ds41_decode_share.hpp include/ds41_shared_prefill.hpp include/ds41_tp1_layer_major.hpp include/ds41_prefill_slice.hpp include/ds41_sched.hpp include/ds41_config.h
+# The admission budget of the engine, compiled against a stand-in for the engine.
+$(BUILD)/gen/kv_budget_host.inc: src/engine/10_step_common.cuh
+	@mkdir -p $(dir $@)
+	awk '/^inline void reserve_active_kv_budget_locked\(/ { on = 1 } on { print } on && /^}/ { exit }' $< > $@
+
+DECODE_SHARE_HOST_DEPS := tests/test_decode_share_host.cpp $(BUILD)/gen/kv_budget_host.inc include/ds41_decode_share.hpp include/ds41_shared_prefill.hpp include/ds41_tp1_layer_major.hpp include/ds41_prefill_slice.hpp include/ds41_sched.hpp include/ds41_config.h
 $(BUILD)/test_decode_share_host: $(DECODE_SHARE_HOST_DEPS) | $(BUILD)
-	$(CXX) $(CXXFLAGS) $< -o $@
+	$(CXX) $(CXXFLAGS) -I$(BUILD)/gen $< -o $@
 
 .PHONY: test-tp1 test-tp2
 test-tp1: $(TP1_HOST_BINS)

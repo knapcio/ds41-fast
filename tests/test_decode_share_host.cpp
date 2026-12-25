@@ -28,6 +28,8 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #define CHECK(c) do { ++checks; if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); std::exit(1); } } while (0)
@@ -648,6 +650,90 @@ static void test_queue() {
     CHECK(second_at == 1);
 }
 
+// Admission while a cancelled prompt still has its suspended chunk to finish: it needs its pages until then.
+struct ds41_engine_t {
+    struct Req { bool cancelled; int slot_id; std::vector<int> prompt; struct { uint64_t max_tokens; } params; };
+    struct Part { int first, rows; };
+    std::unordered_map<uint64_t, Req> reqs;
+    struct {
+        bool suspended = false;
+        std::vector<Part> parts;
+        std::vector<int32_t> slot_ids, positions;
+        bool active() const { return suspended; }
+    } slice;
+    bool kv_vmm_enabled = false;
+    struct { uint32_t world_size = 1; } cfg;
+};
+namespace ds41::runtime {
+struct Ds41KvPool {
+    int total = 0, used = 0;
+    std::map<std::pair<int, int>, int> len; // entries per slot and KV source
+    int slot_comp_len(int slot, int src) const {
+        const auto it = len.find({slot, src});
+        return it == len.end() ? 0 : it->second;
+    }
+    int total_pages() const { return total; }
+    int used_pages() const { return used; }
+};
+}
+#include "kv_budget_host.inc"
+
+static void test_budget() {
+    ds41_engine_t e;
+    const auto held = [&](uint32_t ranks, bool vmm) {
+        e.cfg.world_size = ranks;
+        e.kv_vmm_enabled = vmm;
+        ds41::KvAdmissionBudget b;
+        reserve_active_kv_budget_locked(&e, nullptr, b);
+        return b.tokens;
+    };
+    e.reqs[1] = {false, 0, std::vector<int>(4000), {96}};      // an answer
+    e.reqs[2] = {true, 1, std::vector<int>(40000), {500}};     // cancelled, in front of a layer with two chunks
+    CHECK(held(1, false) == 4096 && held(2, false) == 4096);   // not suspended: gone with the next step
+    e.slice.suspended = true;
+    e.slice.parts = {{0, 16384}, {16384, 3616}};
+    e.slice.slot_ids.assign(20000, 1);
+    e.slice.positions.resize(20000);
+    std::iota(e.slice.positions.begin(), e.slice.positions.end(), 0);
+    for (const uint32_t ranks : {1u, 2u}) CHECK(held(ranks, false) == 4096 + 20000 && held(ranks, true) == 4096 + 20000);
+    for (const uint32_t ranks : {3u, 4u}) CHECK(held(ranks, false) == 4096 && held(ranks, true) == 4096 + 20000); // as before
+    e.reqs[2].cancelled = false; // still wanted: its whole life counts, once
+    CHECK(held(1, false) == 4096 + 40500 && held(4, false) == 4096 + 40500);
+    e.reqs.erase(2);             // gone, but its chunk is not
+    CHECK(held(1, false) == 4096 + 20000);
+    e.reqs[3] = {false, 1, std::vector<int>(100), {10}}; // two prompts in one pass, the first slot belongs to a live request
+    e.slice.slot_ids.assign(20000, 2);
+    std::fill_n(e.slice.slot_ids.begin(), 16384, 1);
+    std::iota(e.slice.positions.begin() + 16384, e.slice.positions.end(), 0);
+    CHECK(held(2, false) == 4096 + 110 + 3616);
+
+    // A pool of 32K tokens. The answer has all of its 4,096 tokens, the cancelled prompt stopped behind its first KV source.
+    ds41::runtime::Ds41KvPool pool;
+    const auto pages = [](int end) { return ds41::kv_growth_pages(ds41::runtime::Ds41KvPool{}, -1, end); };
+    e.reqs = {{1, {false, 0, std::vector<int>(4000), {96}}}, {2, {true, 1, std::vector<int>(16384), {500}}}};
+    e.slice.parts = {{0, 16384}};
+    e.slice.slot_ids.assign(16384, 1);
+    e.slice.positions.resize(16384);
+    std::iota(e.slice.positions.begin(), e.slice.positions.end(), 0);
+    for (int src = 0; src < ds41::kNumKvSources; ++src) pool.len[{0, src}] = 4096 / ds41::kKvCompressRatios[src];
+    pool.len[{1, 0}] = 16384 / ds41::kKvCompressRatios[0];
+    pool.total = pages(32768);
+    pool.used = pages(4096) + ds41::kv_layout::kv_pages_for_entries(pool.len[{1, 0}]);
+    e.kv_vmm_enabled = false;
+    e.cfg.world_size = 1;
+    const auto admits = [&](int prompt, int answer) {
+        ds41::KvAdmissionBudget b;
+        reserve_active_kv_budget_locked(&e, &pool, b);
+        b.reserve(&pool, -1, prompt, answer);
+        return b.fits(&pool, 32768, 0);
+    };
+    CHECK(!admits(24448, 128)); // would leave no room for the rest of the suspended chunk
+    CHECK(admits(12000, 128));
+    e.slice.suspended = false;  // the chunk is done and its slot released
+    pool.used = pages(4096);
+    CHECK(admits(24448, 128));
+}
+
 static void test_alone() { // without a running answer nothing changes
     for (const int ranks : {1, 2}) {
         for (const int prompt : {40, 900, 2048, 5000, 16384, 18000, 31470, 65536, 70000, 300000}) {
@@ -746,6 +832,7 @@ int main(int argc, char** argv) {
     test_meter();
     test_cuts();
     test_queue();
+    test_budget();
     test_alone();
     test_model();
     test_load();
