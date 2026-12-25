@@ -179,14 +179,16 @@ An agent that adds, replaces or removes a screenshot keeps the cached text befor
 
 | Limit | Value | Enforced by |
 | :--- | ---: | :--- |
-| Images per request | `16` | Frontend + engine |
+| Images per request | `32` | Frontend + engine |
 | Input image size | `32 MP`, max side `16,384` | Frontend (`192 MiB` decoder budget) |
 | Tokens per image span | `1,024` | Grid planner + engine |
-| Image tokens per request | `4,096` | Frontend + engine |
+| Image tokens per request | `16,384` (16 full-size images) | Frontend + engine |
 | ViT grid side | `3,072` (max `16,384` patches) | Frontend + engine |
 | Concurrent image decodes | `2` | Frontend, held through decode and resize |
 | Outstanding vision buffers | `256 MiB` total | Frontend + engine |
 | Free RAM needed to admit an image | `min_free_ram_mib + 4 × slab + 64 MiB` | Checked before encoding |
+
+The limits per request count every image of the conversation, old ones too. Each request has its own, so several agents do not share them.
 
 Requests with images are parked in the prefix cache together with their image spans, and no prefix is reused at or after an image that differs ([details](#prefix-reuse-and-feature-cache)). `DS41_PREFIX_XMODAL=0` keeps them out of the cache.
 
