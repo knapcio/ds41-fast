@@ -80,7 +80,8 @@ struct TreeCostV2Config {
 
     // Limits of the prices. One rank needs wider ones: with many misses its nine-row step passes 250 ms,
     // where a cut-off table would call the last rows free, and it can emit less than 20 tokens/s.
-    double max_step_ms() const noexcept { return offload_world == 1 ? 600.0 : 250.0; }
+    // The same holds for the prices of one stream on two ranks (285 ms for nine rows at 50 % misses).
+    double max_step_ms() const noexcept { return offload_world == 1 ? 600.0 : stream_prices ? 300.0 : 250.0; }
     double max_row_ms() const noexcept { return offload_world == 1 ? 40.0 : offload_world == 2 ? 20.0 : 5.0; }
     double default_min_tps() const noexcept { return offload_world == 1 ? 5.0 : kDefaultMinTps; }
 
@@ -342,6 +343,17 @@ struct TreeCostV2Config {
         }
         out.canonicalize();
         return out;
+    }
+
+    // The prices of one step. The ones measured with one stream hold only while one request is live: with several, the
+    // scheduler can still hand out a batch of one, so `before_split` counts the runnable requests before it split them.
+    // `p_cold` < 0: no miss rate is measured, the assumed one stays.
+    TreeCostV2Config for_step(double p_cold, int live, int before_split) const noexcept {
+        TreeCostV2Config out = *this;
+        const bool several = stream_prices && !(live == 1 && before_split == 1);
+        if (several) out.stream_prices = false;
+        if (p_cold >= 0.0) return out.with_tp2_p_cold(p_cold);
+        return several ? out.with_tp2_p_cold(out.offload_prices().init_p_cold) : out;
     }
 
     int64_t sibling_us() const noexcept { return quant_us(sibling_ms); }

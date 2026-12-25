@@ -2396,10 +2396,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         tp2_force_k0 = (tp2_k_dec.chosen_k == 0u) && !tp2_knapsack_will_plan &&
                        !(engine->spec_trace.on() && active_decode == 1 && engine->spec_trace.root_depth(elig_ids[0]) > 0);
     }
-    const ds41::c1::TreeCostV2Config step_tree_cost_v2 =
-        (tp2_gov_step && engine->c1_tree_cost_v2.enabled && engine->tp3_cost.on())
-            ? engine->c1_tree_cost_v2.with_tp2_p_cold(engine->tp2_dynamic_k.p_cold_ewma())
-            : engine->c1_tree_cost_v2;
+    // One config for the plan, the dead-row limit and the feedback of this step.
+    const ds41::c1::TreeCostV2Config step_tree_cost_v2 = engine->c1_tree_cost_v2.for_step(
+        (tp2_gov_step && engine->tp3_cost.on()) ? engine->tp2_dynamic_k.p_cold_ewma() : -1.0,
+        live_request_count, pre_partition_elig_count);
     const double step_expert_cost_scale =
         (tp2_gov_step && engine->tp3_cost.on())
             ? ds41::tp3_cost::offload_scale_for_p_cold(static_cast<int>(engine->cfg.world_size),
@@ -4992,16 +4992,13 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     if (base_off + static_cast<size_t>(sds.k_slot) > draft_confs.size()) continue;
                     if (budget_prices) continue; // the budget has weighed these rows at the same prices
                     auto dr_cfg = engine->tp2_dynamic_k.dead_rows_cfg();
-                    if (tree_v2_step_planned && step_tree_cost_v2.stream_prices && !dr_cfg.from_user) continue; // the plan has weighed these rows
                     if (is_tp2_probe(sds)) dr_cfg.min_live_drafts = std::max(dr_cfg.min_live_drafts, 1u);
-                    const auto dr_plan = ds41::tp2::compute_dead_rows_plan(
+                    sds.k_slot = static_cast<int32_t>(ds41::tp2::live_draft_depth(
                         static_cast<uint32_t>(sds.k_slot),
                         draft_confs.data() + base_off,
                         dr_cfg,
-                        engine->tp2_dynamic_k.p_cold_ewma());
-                    if (dr_plan.pruned_rows > 0u) {
-                        sds.k_slot = static_cast<int32_t>(dr_plan.last_live_k);
-                    }
+                        engine->tp2_dynamic_k.p_cold_ewma(),
+                        tree_v2_step_planned && step_tree_cost_v2.stream_prices));
                 }
             }
 

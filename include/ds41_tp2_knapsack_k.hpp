@@ -201,6 +201,15 @@ inline DeadRowsMaskPlan compute_dead_rows_plan(
     return plan;
 }
 
+// The drafts of one slot that stay after the limit above. A plan at the measured prices of one stream has weighed every
+// row already (`plan_weighed_rows`), so there only a limit set by the user still cuts.
+inline uint32_t live_draft_depth(uint32_t k, const float* draft_confs, const DeadRowsTauConfig& cfg, double ewma_p_cold,
+                                 bool plan_weighed_rows) noexcept {
+    if (plan_weighed_rows && !cfg.from_user) return k;
+    const auto plan = compute_dead_rows_plan(k, draft_confs, cfg, ewma_p_cold);
+    return plan.pruned_rows > 0u ? plan.last_live_k : k;
+}
+
 // Strict prefix commit clamp helper:
 //   - Stamps `sampled_tokens[r] = kDeadRowSampledSentinel (0xFFFFFFFFu)` on all pruned rows `r > last_live_k`.
 //   - Guarantees greedy verification inspects ONLY live rows `0..last_live_k` (verifying drafts

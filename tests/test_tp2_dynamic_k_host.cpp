@@ -537,7 +537,71 @@ void test_stream_prices() {
     // Three and four ranks: the same prices (digests in test 3e) and the same plans, hashed before this change.
     CHECK(plan_hash(Tree::from_env({}, 3)) == 0x84b311a5a5067ff1ULL);
     CHECK(plan_hash(Tree::from_env({}, 4)) == 0xd537a00bf1afe210ULL);
-    CHECK(plan_hash(two) != 0xd537a00bf1afe210ULL);
+
+    // With many misses the ninth row still has a price: nothing is cut off at the limit.
+    const auto many = Tree::from_env(cost::offload_scale_from_env(2), 2).with_tp2_p_cold(0.50);
+    CHECK(std::fabs(many.step_ms[8] - 260.46) < 0.02 && std::fabs(many.step_ms[9] - 285.13) < 0.02);
+    CHECK(many.max_step_ms() == 300.0);
+
+    // One live request plans at its own prices. Several plan at the former ones, also when the scheduler hands out a
+    // batch of one, and so does DS41_STREAM_PRICES=0. The dead-row limit follows the same decision.
+    const auto same_prices = [](const Tree& a, const Tree& b) {
+        for (int m = 1; m <= Tree::kMaxM; ++m) if (a.step_ms[m] != b.step_ms[m]) return false;
+        return a.sibling_ms == b.sibling_ms && a.cont_ms == b.cont_ms && a.stream_prices == b.stream_prices &&
+               a.max_step_ms() == b.max_step_ms() && plan_hash(a) == plan_hash(b);
+    };
+    // The depth that is left after the plan and the limit, as the engine runs them.
+    const auto depth = [](const Tree& t, const DeadRowsTauConfig& limit, std::initializer_list<float> confs, double tps, double pc) {
+        float  conf[8]{};
+        double p1[8]{}, p2[8]{};
+        bool   ok[8]{};
+        int    n = 0;
+        for (const float c : confs) { conf[n] = c; p1[n] = c; ++n; }
+        const ds41::c1::OptTreeWeights as_given{{0.0, 1.0, 0.0}, 0.0, {0.0, 0.0, 0.0}}; // the drafter's own probabilities
+        const auto plan = ds41::c1::plan_opt_tree(n, conf, p1, p2, ok, 0, 8, tps, t, 0.0, nullptr, as_given, 0);
+        return live_draft_depth(static_cast<uint32_t>(plan.k), conf, limit, pc, t.stream_prices);
+    };
+    unsetenv("DS41_TP2_DEAD_ROWS_TAU");
+    for (const int w : {1, 2}) {
+        const double pc    = cost::stream_scale(w).init_p_cold;
+        const auto   base  = Tree::from_env(cost::offload_scale_from_env(w), w);
+        setenv("DS41_STREAM_PRICES", "0", 1);
+        const auto former = Tree::from_env(cost::offload_scale_from_env(w), w);
+        unsetenv("DS41_STREAM_PRICES");
+        auto limit = DeadRowsTauConfig::from_env(w, true);
+        limit.tau = 0.20; // as the engine sets it
+        CHECK(limit.enabled && !limit.from_user);
+        auto user = limit;
+        user.from_user = true;
+
+        for (const double p : {0.0, 0.05, 0.30, -1.0}) { // -1: no measured miss rate
+            const double rate = p < 0.0 ? pc : p;
+            CHECK(same_prices(base.for_step(p, 1, 1), base.with_tp2_p_cold(rate)));
+            CHECK(!same_prices(base.for_step(p, 1, 1), former.with_tp2_p_cold(rate)));
+            CHECK(plan_hash(base.for_step(p, 1, 1)) != plan_hash(former.with_tp2_p_cold(rate)));
+            for (const auto& [live, before] : {std::pair{2, 1}, std::pair{2, 2}, std::pair{1, 2}, std::pair{8, 1}}) {
+                CHECK(same_prices(base.for_step(p, live, before), former.for_step(p, live, before)));
+                CHECK(same_prices(base.for_step(p, live, before), former.with_tp2_p_cold(rate)));
+            }
+            CHECK(same_prices(former.for_step(p, 1, 1), former.with_tp2_p_cold(rate)));
+        }
+        const auto one_live = base.for_step(pc, 1, 1), two_live = base.for_step(pc, 2, 1), back = former.for_step(pc, 1, 1);
+
+        // A third draft reached in 19 % of the steps pays when tokens are slow. Only the limit drops it.
+        const std::initializer_list<float> late = {0.9f, 0.6f, 0.352f};
+        const double slow = w == 1 ? 8.0 : 25.0;
+        CHECK(depth(one_live, limit, late, slow, pc) == 3u);
+        CHECK(depth(one_live, user, late, slow, pc) == 2u);
+        CHECK(depth(two_live, limit, late, slow, pc) == 2u);
+        CHECK(depth(back, limit, late, slow, pc) == 2u);
+        // A draft between the two prices of a further row: the former one takes it, the measured one does not.
+        const double fast = 1000.0 / (one_live.step_ms[2] - one_live.step_ms[1]);
+        const float  mid  = static_cast<float>(0.5 * (1.0 + (two_live.step_ms[2] - two_live.step_ms[1]) * fast * 0.001));
+        CHECK(mid > 0.20f && mid < 1.0f);
+        CHECK(depth(one_live, limit, {mid}, fast, pc) == 0u);
+        CHECK(depth(two_live, limit, {mid}, fast, pc) == 1u);
+        CHECK(depth(back, limit, {mid}, fast, pc) == 1u);
+    }
 
     // One setting brings the former prices back, bit for bit (digests from before this change).
     setenv("DS41_STREAM_PRICES", "0", 1);
@@ -990,7 +1054,8 @@ void test_engine_wiring_contracts() {
     CHECK(after_probe("sds.k_slot = sds.k_neural + added;"));
     CHECK(e12.find("if (is_tp2_probe(sds)) continue;") < e12.find("sds.k_slot = sds.k_neural + added;"));
     // Live deterministic p_cold fed to step_tree_cost_v2
-    CHECK(e12.find("with_tp2_p_cold(engine->tp2_dynamic_k.p_cold_ewma())") != std::string::npos);
+    CHECK(e12.find("engine->c1_tree_cost_v2.for_step(\n"
+                   "        (tp2_gov_step && engine->tp3_cost.on()) ? engine->tp2_dynamic_k.p_cold_ewma() : -1.0,") != std::string::npos);
     // Exact token or block verification: the text of a seed depends on the depth, so the governor stays out
     CHECK(e12.find("engine->tp2_dynamic_k_active && !any_exact_bv_elig;") != std::string::npos);
     // Exact per-stream rejects passed into observe_step
@@ -1003,7 +1068,8 @@ void test_engine_wiring_contracts() {
     CHECK(e12.find("offload_scale_for_p_cold(static_cast<int>(engine->cfg.world_size),") != std::string::npos);
     CHECK(e14.find("eng->tree_policy = ds41::p36c::TreePolicy::from_env(eng->tp3_cost); // the prices at T=1") != std::string::npos);
     CHECK(e14.find("nvme_slope_boost = 1.50;") != std::string::npos);
-    CHECK(e12.find("if (tree_v2_step_planned && step_tree_cost_v2.stream_prices && !dr_cfg.from_user) continue;") != std::string::npos);
+    CHECK(e12.find("tree_v2_step_planned && step_tree_cost_v2.stream_prices));") != std::string::npos);
+    CHECK(e12.find("live_request_count, pre_partition_elig_count);") != std::string::npos);
     // The depth of a lone request: read at startup, only with confidence-pruned drafts, before the final clamp
     CHECK(e14.find("dk_cfg.c1_planner_depth = ds41::tp2::c1_planner_depth_from_env(static_cast<int>(cfg->world_size));") != std::string::npos);
     const size_t lone_at = e12.find("const int tp2_k_cap = ds41::tp2::lone_request_depth_cap(");
@@ -1032,6 +1098,7 @@ void test_engine_wiring_contracts() {
 } // namespace
 
 int main() {
+    unsetenv("DS41_STREAM_PRICES"); // the defaults are under test
     test_defaults_and_full_k_ladder();
     test_geometric_mle_observe_step();
     test_tp2_nvme_aware_tree_cost_v2();
