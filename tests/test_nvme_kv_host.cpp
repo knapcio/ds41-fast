@@ -400,6 +400,69 @@ static void test_cancel() {
     t.down();
 }
 
+// While a decode step needs the drive, the copy callback reports kBusy. The job waits and is stored later, and neither
+// an eviction nor a shutdown waits for the engine.
+static void test_busy_copy() {
+    const auto sc = cfg_for(fresh_dir(), 60);
+    Tier t;
+    CHECK(t.up(sc, id_of(1)));
+    std::atomic<bool> busy{true}, touched{false};
+    std::atomic<int> asked{0};
+    auto submit = [&](Conv& c, int32_t slot) {
+        SpillJob j;
+        CHECK(t.store->reserve(c.m, &j.rec));
+        j.slot = slot;
+        j.read = [&, s = c.segs()](uint64_t off, size_t n, uint8_t* dst) -> CopyResult {
+            ++asked;
+            if (busy) return CopyResult::kBusy;
+            touched = true;
+            return copy_stream(s, off, n, dst);
+        };
+        t.w.submit(std::move(j));
+    };
+    auto wait_asked = [&](int more) {
+        const int want = asked + more;
+        const auto end = Clock::now() + std::chrono::seconds(20);
+        while (asked < want && Clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(asked >= want);
+    };
+    // Busy for much longer than one decode step: not a failure, and nothing is published meanwhile.
+    Conv a(71, 20000, 900);
+    submit(a, 3);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    wait_asked(2);
+    CHECK(!touched && t.w.pending() == 1u && !t.store->find(71, nullptr));
+    // Writes held back: the callback is not even asked (one call may be under way).
+    t.w.pause(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    const int held = asked;
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(asked == held);
+    t.w.pause(false);
+    busy = false;
+    CHECK(t.w.drain(20000, false) && t.w.stats().spilled == 1u && t.w.stats().failed == 0u);
+    Conv o = a.blank();
+    CHECK(t.restore(71, &o) && o.same(a));
+    // An eviction of the slot ends the wait and gives the blocks back.
+    busy = true;
+    touched = false;
+    const uint32_t free_before = t.store->free_blocks();
+    Conv b(72, 20000, 900);
+    submit(b, 4);
+    wait_asked(2);
+    t.w.cancel_slot(4);
+    busy = false;
+    CHECK(t.w.drain(5000, false) && !touched && !t.store->find(72, nullptr));
+    CHECK(t.store->free_blocks() == free_before && t.w.stats().cancelled == 1u && t.w.stats().failed == 0u);
+    // Shutdown while the engine stays busy: the thread ends by itself and is not left behind.
+    busy = true;
+    Conv d(73, 20000, 900);
+    submit(d, 5);
+    wait_asked(2);
+    CHECK(t.w.stop(2000) && !touched);
+    t.down();
+}
+
 static void test_rate_limit() {
     const auto sc = cfg_for(fresh_dir(), 60);
     Tier t;
@@ -939,6 +1002,7 @@ int main(int argc, char** argv) {
     test_overlapping_entries();
     test_eviction_bound();
     test_cancel();
+    test_busy_copy();
     test_rate_limit();
     test_deadline();
     test_open_refusals();

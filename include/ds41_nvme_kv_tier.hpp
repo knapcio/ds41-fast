@@ -195,13 +195,20 @@ private:
 };
 
 // ---------------------------------------------------------------------------- writer thread
+// What SpillJob::read reports; `true` and `false` stand for kDone and kFailed.
+struct CopyResult {
+    enum Kind : uint8_t { kFailed, kDone, kBusy } kind; // kBusy: nothing was copied, the engine needs the drive now
+    constexpr CopyResult(bool ok) noexcept : kind(ok ? kDone : kFailed) {}
+    constexpr CopyResult(Kind k) noexcept : kind(k) {}
+};
 struct SpillJob {
     Record rec;
     int32_t slot = -1;
     std::vector<uint64_t> supersede; // dropped once this record is published
     // Copies stream bytes [off, off + n) to dst and returns when they have landed. Runs on the
-    // tier thread, never after cancel_slot(slot) returned.
-    std::function<bool(uint64_t off, size_t n, uint8_t* dst)> read;
+    // tier thread, never after cancel_slot(slot) returned. It must not wait for the engine, which may be waiting
+    // in cancel_slot: it returns kBusy and is called again later.
+    std::function<CopyResult(uint64_t off, size_t n, uint8_t* dst)> read;
 };
 
 // Shared with the threads, so a thread stuck in a disk syscall can be left behind safely.
@@ -428,6 +435,17 @@ private:
         }
     }
 
+    // A block could not be copied yet: wait without copy_mu, at most 20 ms and as long as writes are held back.
+    // False = the job was cancelled (cancel_slot, stop) or the GPU is lost; both end the wait at once.
+    static bool wait_busy(State& s) {
+        std::unique_lock<std::mutex> lk(s.mu);
+        const auto gone = [&] { return s.cancel_cur || s.is_gpu_faulted(); };
+        do {
+            if (s.cv.wait_for(lk, std::chrono::milliseconds(20), gone)) return false;
+        } while (s.paused.load());
+        return true;
+    }
+
     static End write_job(State& s, SpillJob& j, bool& published, bool& released) {
         published = false;
         released = false;
@@ -446,13 +464,17 @@ private:
             if (s.is_gpu_faulted()) return End::kFailed;
             const uint64_t off = static_cast<uint64_t>(b) * kBlockBytes;
             const size_t n = static_cast<size_t>(std::min<uint64_t>(kBlockBytes, r.m.payload_bytes - off));
-            {
-                std::lock_guard<std::mutex> copy(s.copy_mu);
-                if (cancelled(s)) return End::kCancelled; // checked under copy_mu: see cancel_slot
-                if (s.is_gpu_faulted()) return End::kFailed;
-                if (n < kBlockBytes) std::memset(s.staging + n, 0, kBlockBytes - n);
-                if (!j.read(off, n, s.staging)) return End::kFailed;
-                if (s.is_gpu_faulted()) return End::kFailed;
+            for (;;) {
+                {
+                    std::lock_guard<std::mutex> copy(s.copy_mu);
+                    if (cancelled(s)) return End::kCancelled; // checked under copy_mu: see cancel_slot
+                    if (s.is_gpu_faulted()) return End::kFailed;
+                    if (n < kBlockBytes) std::memset(s.staging + n, 0, kBlockBytes - n);
+                    const CopyResult got = j.read(off, n, s.staging);
+                    if (got.kind == CopyResult::kFailed || s.is_gpu_faulted()) return End::kFailed;
+                    if (got.kind == CopyResult::kDone) break;
+                }
+                if (!wait_busy(s)) return s.is_gpu_faulted() ? End::kFailed : End::kCancelled;
             }
             r.crc[b] = block_crc(s.staging);
             if (crash("data", b)) return End::kCrashed;
