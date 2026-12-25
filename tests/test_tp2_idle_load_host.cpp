@@ -61,6 +61,20 @@ void test_state() {
     CHECK(on.piece() == 8u);
     on.loaded(3u); // fewer than asked for: the layer has no more
     CHECK(on.layer() == 2u && on.piece() == 8u);
+    // A stream with fewer places than a piece: the pieces get smaller, the layer still gets all 20.
+    for (const uint32_t slots : {0u, 1u, 4u, 6u, 8u, 96u}) {
+        idle::IdleLoad s;
+        s.init(20u, slots);
+        s.note_prompt(0u, a.data(), 10);
+        CHECK(s.wait_ms(1u, 0u) == idle::kPauseMs && s.wait_ms(1u, 1000u * ms) == 0u);
+        uint32_t sum = 0u;
+        while (s.layer() == 0u) {
+            CHECK(s.piece() > 0u && s.piece() <= std::max(1u, std::min(slots, idle::kPiece)));
+            sum += s.piece();
+            s.loaded(s.piece());
+        }
+        CHECK(sum == 20u && s.layer() == 1u);
+    }
     // A request in between: the next pause starts at the first layer again.
     CHECK(on.wait_ms(4u, 12000u * ms) == idle::kPauseMs && on.layer() == 0u);
     for (uint32_t l = 0u; l < kNumLayers; ++l) on.loaded(0u);

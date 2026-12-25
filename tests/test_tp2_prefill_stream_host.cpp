@@ -1,5 +1,6 @@
 // The expert stream of a prefill (ds41_tp2_prefill_stream.hpp) around a drive and a GPU that finish whenever they like:
 // every wave gets the bytes of its experts and keeps them until it is done, and nothing can stall.
+#include "ds41_tp2_idle_load.hpp"
 #include "ds41_tp2_prefill_wave_lm.cuh"
 
 #include <array>
@@ -343,6 +344,34 @@ void a_reset_takes_back_a_failed_read() {
     }
 }
 
+// DS41_TP2_IDLE_LOAD takes a whole piece at once. Every piece has to fit, also into the smallest stream there is.
+void an_idle_load_fits_into_every_stream() {
+    for (const bool thread : {false, true}) for (const uint32_t slots : {PrefillStream::kMinSlots, 6u, 8u, 20u}) {
+        Rig rig(slots, 17u, thread);
+        ds41::tp2_idle::IdleLoad load;
+        load.init(ds41::tp2_idle::kPerLayer, rig.stream.slot_count());
+        const std::array<bool, kNumExperts> one{true};
+        load.note_prompt(0u, one.data(), 10);
+        (void)load.wait_ms(1u, 0u);
+        CHECK(load.wait_ms(1u, 1000000000ULL) == 0u);
+        uint32_t next[3] = {};
+        while (load.layer() < 3u) {
+            const uint32_t layer = load.layer(), n = load.piece();
+            std::vector<uint16_t> need;
+            for (uint32_t i = 0u; i < n; ++i) need.push_back(static_cast<uint16_t>(3u * next[layer]++));
+            rig.stream.begin_layer(static_cast<int>(layer), need);
+            CHECK(rig.stream.next_wave(0u, {n, n}) == n);
+            for (const uint16_t e : need) CHECK(holds(rig.stream.slot_ref(static_cast<int>(layer), e), layer, e));
+            const uint64_t id = rig.stream.next_id();
+            CHECK(rig.stream.launched(id, 0u, n, {}, [] { return true; }));
+            rig.gpu_done.store(id);
+            CHECK(rig.stream.reset());
+            load.loaded(n);
+        }
+        for (const uint32_t n : next) CHECK(n == ds41::tp2_idle::kPerLayer);
+    }
+}
+
 // A read ahead that no layer takes fails after the last wave. The prefill has to see it before it ends.
 void a_failed_unused_read_fails_the_prefill() {
     for (const bool thread : {false, true}) for (const bool hook : {false, true}) {
@@ -481,6 +510,7 @@ int main() {
         a_small_wave_waits_for_the_work_in_front();
         a_failed_read_ends_the_sweep();
         a_reset_takes_back_a_failed_read();
+        an_idle_load_fits_into_every_stream();
         a_failed_unused_read_fails_the_prefill();
         the_end_of_a_prefill_waits_for_the_drive_only();
         a_dropped_guess_stops_reading();
