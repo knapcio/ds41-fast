@@ -87,7 +87,7 @@ struct Payload {
     uint64_t slot_bytes = 0ULL;
     uint64_t block      = 0ULL;
 
-    explicit Payload(uint64_t slot) : slot_bytes(slot), block(slot >= kMiB ? 128u * 1024u : slot / 2u) {}
+    explicit Payload(uint64_t slot) : slot_bytes(slot), block(slot < kMiB ? slot / 2u : slot % (128u * 1024u) == 0u ? 128u * 1024u : kPageBytes) {}
 
     void write(uint64_t file_offset, uint8_t* dst, uint64_t len) const {
         CHECK((file_offset - kTmaAlignBytes) % block == 0u && len % block == 0u);
@@ -221,9 +221,11 @@ public:
         for (const Read& r : log_) n += r.len;
         return n;
     }
-    size_t in_flight() const {
+    size_t in_flight() const { // without the pad reads
         std::lock_guard<std::mutex> lk(mu_);
-        return flying_.size() + ready_.size();
+        return static_cast<size_t>(
+            std::count_if(flying_.begin(), flying_.end(), [](const Flying& f) { return !f.sqe.is_pad; }) +
+            std::count_if(ready_.begin(), ready_.end(), [](const UringCqe& c) { return !user_data_is_pad(c.user_data); }));
     }
     void forget_reads() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -408,7 +410,7 @@ public:
     bool w13_done(uint64_t seq) const { return doorbell->load_w13_done_seq_acquire() >= seq; }
 
     void check_expert(uint32_t layer, uint16_t eid) const {
-        const uint8_t* p = slots->load_ptr_acquire(layer, eid);
+        const uint8_t* p = slot_ref_address(slots->load_ptr_acquire(layer, eid));
         CHECK(p != nullptr);
         if (const int64_t s = resident_index(p); s >= 0) {
             CHECK(content_[static_cast<size_t>(s)] == expert_key(layer, eid));
@@ -1191,13 +1193,20 @@ void test_whole_and_second_layer(int world, uint64_t w13, uint64_t w2) {
 }
 
 // ---------------------------------------------------------------------------
-void test_tail(int world, uint64_t w13, uint64_t w2) {
-    std::printf("[9] W=%d: guesses behind the end of a demand read, with more chunks in flight\n", world);
+void test_tail(int world, bool compact) {
+    const uint64_t raw_slot = ds41::tp::NvmeOffloadSpec::for_world(world).slot_bytes;
+    const ds41::tp::ExpertBlobForm form = ds41::tp::expert_blob_form(
+        compact ? ds41::tp::compact_slot_layout(world == 1 ? ds41::kInter1 : ds41::kInter2).stride_bytes : raw_slot);
+    const uint64_t w13 = form.w13_block_bytes, w2 = form.w2_block_bytes;
+    CHECK(form.valid() && form.compact == compact);
+    std::printf("[9] W=%d, %s experts: guesses behind the end of a demand read, with more chunks in flight\n", world,
+                compact ? "compact" : "raw");
     CHECK(!resolve_read_ahead_tail(nullptr) && !resolve_read_ahead_tail("0") && resolve_read_ahead_tail("1"));
 
     for (const bool tail : {false, true}) {
         RigConfig cfg{};
         cfg.world = world;
+        cfg.slot_bytes = form.slot_bytes;
         cfg.tail  = tail;
         Rig r(cfg);
         FakeDrive& d = *r.drive;
@@ -1248,7 +1257,7 @@ void test_tail(int world, uint64_t w13, uint64_t w2) {
         CHECK(stays([&] { return d.guesses() == 0u; }));
         r.hint(8u, e, s2);
         // No engine statistics while a demand read is open: they wait for it.
-        CHECK(tail ? eventually([&] { return d.guesses() == w13 / kReadAheadChunkBytes; })
+        CHECK(tail ? eventually([&] { return d.guesses() == (w13 + kReadAheadChunkBytes - 1u) / kReadAheadChunkBytes; })
                    : stays([&] { return d.guesses() == 0u; }));
         // Not while Engram needs the drive.
         r.arbiter.enter_engram_critical();
@@ -1299,8 +1308,10 @@ int main(int argc, char** argv) {
     test_faults_and_teardown(12u * kMiB);
     test_whole_and_second_layer(1, 12u * kMiB, 6u * kMiB);
     test_whole_and_second_layer(2, 6u * kMiB, 3u * kMiB);
-    test_tail(1, 12u * kMiB, 6u * kMiB);
-    test_tail(2, 6u * kMiB, 3u * kMiB);
+    for (const bool compact : {false, true}) {
+        test_tail(1, compact);
+        test_tail(2, compact);
+    }
     std::printf("PASS (%d checks)\n", g_checks.load());
     return 0;
 }
