@@ -354,9 +354,11 @@ bool Ds41Tp4Runtime::tp2_launch_wave(const Tp2PrefillChunk& c, int s, int ei_beg
     w.num_work    = d_p16a_num_work_;
     w.work_cap    = p16a_work_cap_;
     // The kernels index the activations by pair. All pairs of one chunk have room, of the joined ones those of a launch.
+    // The address of pair 0 can lie in front of the buffer. It is a number here, and the kernels only use it with a pair.
     const size_t skip = c.joined ? static_cast<size_t>(c.expert_offs[static_cast<size_t>(ei_begin)]) * static_cast<size_t>(I_rank) : 0u;
-    w.inter_fp8   = d_moe_act_fp8_ - skip;
-    w.inter_scale = d_moe_act_sc_ - skip / 32u;
+    const auto back = [](uint8_t* p, size_t n) { return reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(p) - n); };
+    w.inter_fp8   = back(d_moe_act_fp8_, skip);
+    w.inter_scale = back(d_moe_act_sc_, skip / 32u);
     w.joined      = c.joined;
     w.band        = d_moe_out_band_;
     w.ticket      = d_tp2_pf_ticket_ + tp2_ticket_words(c.first_row);
@@ -815,14 +817,31 @@ bool Ds41Tp4Runtime::init_tp2_prefill_tma(const std::array<uint32_t, ds41::tp2::
     ok = cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_pf_tma_), 2u * sizeof(tma::WaveTable), cudaHostAllocDefault) == cudaSuccess &&
          cudaMalloc(reinterpret_cast<void**>(&d_tp2_pf_tma_), 2u * sizeof(tma::WaveTable)) == cudaSuccess &&
          cudaMalloc(reinterpret_cast<void**>(&d_tp2_pf_ticket_), ticket_bytes) == cudaSuccess;
-    if (ok && tma::join_from_env(weights_->world_size())) {
-        const size_t pairs = static_cast<size_t>(tp2_sweep_max_rows()) * kTopK, tab = tma::kJoinTabWords * sizeof(int32_t);
-        ok = cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_join_tab_), tab, cudaHostAllocDefault) == cudaSuccess &&
-             cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_tab_), tab) == cudaSuccess &&
-             cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_expert_rows_), pairs * sizeof(int32_t)) == cudaSuccess &&
-             cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_pair_rw_), pairs * sizeof(float)) == cudaSuccess &&
-             cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_pair_slot_), pairs) == cudaSuccess;
-        tp2_join_on_ = ok;
+    if (!ok) return off("its tables could not be allocated");
+    tp2_join_on_ = tma::join_from_env(weights_->world_size()) && init_tp2_join();
+    return true;
+}
+
+// The kernels and tables of DS41_PREFILL_JOIN_CHUNKS. After a failure every chunk has its own launches, same bits.
+bool Ds41Tp4Runtime::init_tp2_join() {
+    const size_t pairs = static_cast<size_t>(tp2_sweep_max_rows()) * kTopK;
+    const size_t tab   = ds41::tp2_prefill_tma::kJoinTabWords * sizeof(int32_t);
+    if (init_tp2_join_kernels(nvme_spec().inter_per_rank) == cudaSuccess &&
+        cudaHostAlloc(reinterpret_cast<void**>(&h_tp2_join_tab_), tab, cudaHostAllocDefault) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_tab_), tab) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_expert_rows_), pairs * sizeof(int32_t)) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_pair_rw_), pairs * sizeof(float)) == cudaSuccess &&
+        cudaMalloc(reinterpret_cast<void**>(&d_tp2_join_pair_slot_), pairs) == cudaSuccess) {
+        return true;
     }
-    return ok || off("its tables could not be allocated");
+    (void)cudaGetLastError();
+    const auto drop = [](auto*& p, auto free) { if (p) (void)free(p); p = nullptr; };
+    drop(h_tp2_join_tab_, cudaFreeHost);
+    drop(d_tp2_join_tab_, cudaFree);
+    drop(d_tp2_join_expert_rows_, cudaFree);
+    drop(d_tp2_join_pair_rw_, cudaFree);
+    drop(d_tp2_join_pair_slot_, cudaFree);
+    std::fprintf(stderr, "[ds41_tp2] rank=%d WARNING: DS41_PREFILL_JOIN_CHUNKS is off, its kernels or tables failed\n",
+                 weights_->rank());
+    return false;
 }

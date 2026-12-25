@@ -453,6 +453,11 @@ void test_wiring() {
     CHECK(has(init, "ds41::tp2_prefill_tma::env_pipe(offload_spec.inter_per_rank))"));
     // A joined launch cannot take the pipelined kernel, so its tables hold the other maps.
     CHECK(has(waves, "tp2_pf_pipe_ = false; // reads the rows of one chunk only"));
+    // The joined kernels neither count for the P24D kernels of all world sizes nor for the waves of one chunk.
+    const std::string tiled = read_text("include/ds41_prefill_w1w3_tiled.cuh");
+    const auto own = tiled.find("init_prefill_w1w3_joined_kernel_attributes()");
+    CHECK(own != std::string::npos && tiled.find("_kernel<false, false, true, true>") > own && tiled.find("_kernel<false, 96, true, true>") > own);
+    CHECK(has(waves, "tp2_join_on_ = tma::join_from_env(weights_->world_size()) && init_tp2_join();\n    return true;"));
     CHECK(has(waves, "launch_tp2_prefill_w1w3_slots(") && has(waves, "launch_tp2_prefill_w2_wave_accum_slots("));
     CHECK(has(moe, "run_tp2_prefill_wave_sweep(") && has(fwd, "run_tp2_prefill_wave_sweep("));
     CHECK(has(fwd, "drain_tp2_pf_prestream("));

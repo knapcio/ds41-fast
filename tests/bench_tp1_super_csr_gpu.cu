@@ -170,7 +170,7 @@ struct Bench {
         l.tile_ei = dev(k, ei); l.tile_moff = dev(k, moff); l.num_tiles = dev(k, std::vector<int32_t>{int32_t(ei.size())});
         l.work_items = items.p; l.num_work = jobs.p; l.work_cap = kCap;
         l.inter_fp8 = inter.p - p0 * kI; l.inter_scale = inter_sc.p - p0 * kKBlks; l.band = band.p;
-        l.ticket = ticket.p + size_t(first) * tma::kW2Bands; l.w2_ctr = ctr.p; l.sm_count = kSms;
+        l.ticket = ticket.p + size_t(first) * tma::kW2Bands; l.w2_ctr = ctr.p; l.sm_count = kSms; l.one_fence = true;
         to.push_back(std::move(k));
     }
 
@@ -190,7 +190,7 @@ struct Bench {
             if (what & 1) w13(k.l);
             if (what & 2) {
                 CHECK_CUDA(cudaMemsetAsync(ctr.p, 0, ctr.bytes()));
-                ds41::runtime::launch_tp2_wave_w2<true, false, kI>(k.l, k.l.out, tma::kW2Bands, nullptr);
+                ds41::runtime::launch_tp2_wave_w2<true, false, true, kI>(k.l, k.l.out, tma::kW2Bands, nullptr);
             }
         }
         CHECK_CUDA(cudaEventRecord(b)); CHECK_CUDA(cudaEventSynchronize(b)); CHECK_CUDA(cudaGetLastError());
@@ -220,7 +220,6 @@ std::vector<float> pair_weights(const Csr& c, const std::vector<int32_t>& act, i
     return f;
 }
 
-double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
 
 void routing(Bench& b, const std::string& name, const std::array<bool, kE>& resident, const std::vector<double>& weights, int bank, bool check) {
     const int N = g_chunks, M = N * kChunk;
@@ -317,6 +316,7 @@ int main(int argc, char** argv) {
     CHECK_CUDA(cudaSetDevice(0));
     CHECK_TRUE(w::init_prefill_w1w3_p24d_kernel_attributes(), "P24D shared memory");
     CHECK_CUDA(ds41::runtime::init_tp2_wave_w2(kI));
+    CHECK_CUDA(ds41::runtime::init_tp2_join_kernels(kI));
     const Slots slots;
     Bench b(slots, g_chunks * kChunk);
     std::ifstream in(argv[1]);

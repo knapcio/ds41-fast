@@ -95,12 +95,24 @@ inline cudaError_t init_tp2_wave_w2(int inter) {
         for (const cudaError_t e : {set(rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aRawTx, true, false, false, I>),
                                     set(rt_prefill_moe_w2_p24a_kernel<true, false, false, false, P24aRawTx, false, false, false, I>),
                                     set(rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aRawTx, true, true, false, I>),
-                                    set(rt_prefill_moe_w2_p24a_kernel<true, false, false, false, P24aRawTx, false, true, false, I>),
-                                    set(rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aJoinedRows, true, false, false, I>),
-                                    set(rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aJoinedRows, true, true, false, I>)}) {
+                                    set(rt_prefill_moe_w2_p24a_kernel<true, false, false, false, P24aRawTx, false, true, false, I>)}) {
             if (e != cudaSuccess) return e;
         }
         return cudaSuccess;
+    });
+}
+
+// The same for W1/W3 and W2 of a joined launch.
+inline cudaError_t init_tp2_join_kernels(int inter) {
+    const cudaError_t err = ds41::prefill_w1w3_p24d::init_prefill_w1w3_joined_kernel_attributes();
+    if (err != cudaSuccess) return err;
+    return with_tp2_wave_width(inter, [](auto w) {
+        constexpr int I = decltype(w)::value;
+        const auto set = [](auto kernel) {
+            return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+        };
+        const cudaError_t e = set(rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aJoinedRows, true, false, false, I>);
+        return e != cudaSuccess ? e : set(rt_prefill_moe_w2_p24a_kernel<false, false, false, false, P24aJoinedRows, true, true, false, I>);
     });
 }
 
