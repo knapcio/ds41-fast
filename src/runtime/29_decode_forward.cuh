@@ -796,8 +796,9 @@ bool Ds41Tp4Runtime::forward_tokens(
     gin.graph_disabled_fault  = decode_graphs_.is_disabled_by_error();
     const bool want_prestage_decode = DecodeGraphGate::should_prestage_decode(gin);
 
+    // A part of a shared pass has its own buffers: a decode step between two of its layers writes the slab.
     const bool use_dec_meta_slab =
-        (M <= kDecodeGraphMaxM) && !use_inline_win_prev &&
+        (M <= kDecodeGraphMaxM) && !use_inline_win_prev && share_part_ == nullptr &&
         (d_dec_meta_slab_ != nullptr) && (h_dec_meta_slab_ != nullptr);
     // DS41_CSA2_SHARED_BIGM: the indexers of this step take their row groups from the slab.
     const int csa2_tiles = lctx_group_tiles(M, lctx_ws_max_m_);
