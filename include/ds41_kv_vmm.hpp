@@ -72,13 +72,25 @@ inline constexpr int64_t  kDefaultTxTimeoutMs        = 15000;       // single bo
 // A transaction that misses its deadline stops the server. Without free 2 MiB pages the kernel compacts memory for each
 // one, 0.1 to 3.7 s measured, and a slab has 22 of them. So a rank that has not mapped its slabs after kGrowBudgetMs (2 to
 // 46 ms with free pages) takes no more pages, rolls back and says no. It keeps the pages it got for the next try, which
-// gets further. After kMaxSlowGrows such tries the request is refused.
+// gets further. After kMaxSlowGrows tries without progress the request is refused.
 inline constexpr int64_t  kGrowBudgetMs              = 5000;
 inline constexpr int      kMaxSlowGrows              = 12;
 
-// After a refused transaction: was it short of time, and not of memory? A rank without memory says no at once.
-inline constexpr bool retry_slow_grow(int64_t took_ms, int& slow_grows_left) noexcept {
-    return took_ms >= kGrowBudgetMs && slow_grows_left > 0 && slow_grows_left-- > 0;
+// The tries of one growth on rank 0. `kept` is the most pages that rank 0 kept after a refused try.
+struct SlowGrows {
+    int    left = kMaxSlowGrows;
+    size_t kept = 0u;
+};
+
+// After a refused transaction: was it short of time, and not of memory? A rank without memory says no at once. A try with
+// more kept pages than ever before starts the count again. That ends, because a growth needs a fixed number of pages.
+inline constexpr bool retry_slow_grow(int64_t took_ms, size_t kept, SlowGrows& g) noexcept {
+    if (took_ms < kGrowBudgetMs) return false;
+    if (kept > g.kept) {
+        g = SlowGrows{kMaxSlowGrows, kept};
+        return true;
+    }
+    return g.left > 0 && g.left-- > 0;
 }
 
 // Allocation-free parser for Linux /proc/meminfo (`MemAvailable: <kb> kB`).

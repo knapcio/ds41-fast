@@ -562,10 +562,14 @@ bool Ds41Tp4Runtime::run_nvme_offload_moe_routed(
             (void)drain_tp2_pf_prestream();
             return false;
         }
-        if (!run_tp2_prefill_wave_sweep(layer_id, tp2_prestream_after(layer_id, M), tp2_bulk_cold(layer_id, M), &chunk, 1,
-                                        nullptr, err_out, one_w2)) {
+        // Without room for the copies the waves make the whole output, as without one_w2, and the bands of the caller send it.
+        const bool w2_in_waves = one_w2 && !tp2_w2_has_room(layer_id, chunk);
+        if ((w2_in_waves && !finish_shared()) ||
+            !run_tp2_prefill_wave_sweep(layer_id, tp2_prestream_after(layer_id, M), tp2_bulk_cold(layer_id, M), &chunk, 1,
+                                        nullptr, err_out, one_w2 && !w2_in_waves)) {
             return false;
         }
+        if (w2_in_waves) return tp2_w2_from_rows(d_moe_out, M, err_out);
         if (one_w2) return check_cuda(cudaGetLastError(), "run_nvme_offload_moe_routed w1w3 waves", err_out);
         const size_t pairs = static_cast<size_t>(M) * kTopK;
         if (!check_cuda(ds41::ptx_l2::launch_discard_dead_scratch_l2(
@@ -2955,7 +2959,13 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                         }
                     }
                     uint32_t* ctr_ptr = d_moe_work_ctr_ + (ctr_idx++);
-                    if (a4_m_tile == 64) {
+                    if (one_w2 && tp2_w2_layer_.in_rows) {
+                        if (!check_cuda(launch_tp2_rows_to_band({d_shared_out_, M, nt0 * 256, cur_nt * 256, nt0 * 256 - b * dmr_bcols,
+                                                                 dmr_bcols, dmr_q_rows, ring_ds, desc_idx, d_local_q_b}, band_sm, stream_),
+                                        "tp2 rows to band", err_out)) {
+                            return false;
+                        }
+                    } else if (a4_m_tile == 64) {
                         if (use_p16b_discard) {
                             rt_prefill_moe_w2_p16b_kernel<64, false, true, true><<<band_sm, 512, 49152, stream_>>>(
                                 d_moe_act_fp8_, d_moe_act_sc_, d_expert_rows_, d_pair_slot_,

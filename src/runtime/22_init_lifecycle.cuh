@@ -259,6 +259,7 @@ bool Ds41Tp4Runtime::init(
     }
 
     owns_resources_ = true; // from here on destroy() has something to release
+    tp2_one_w2_ = OneW2::Unknown; // the ranks agree again, perhaps other ones
     weights_ = weights;
     cfg_ = cfg;
     ds41::tp::TpCapabilities tp_caps{weights_->world_size(), 0};
