@@ -58,7 +58,7 @@ typedef struct ds41_init_cfg_t {
     uint32_t    world_size;          // offset  8 (4 B) - 4 for TP4 (1 allowed in mock/unit mode; 3 is refused until the TP3 kernels land)
     uint32_t    max_model_len;       // offset 12 (4 B) - up to 1,048,576
     uint32_t    kv_pool_tokens;      // offset 16 (4 B)
-    uint32_t    max_slots;           // offset 20 (4 B) - 1..64
+    uint32_t    max_slots;           // offset 20 (4 B) - 1..128, at most 64 of them running
     uint32_t    min_free_ram_mib;    // offset 24 (4 B) - hard floor (default 8192 MiB)
     uint8_t     reuse_exact;         // offset 28 (1 B) - default 1 (lossless KV 2:1 boundary replay)
     uint8_t     enable_skeleton_sam; // offset 29 (1 B) - default 1

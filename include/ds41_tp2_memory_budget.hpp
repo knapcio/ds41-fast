@@ -138,7 +138,7 @@ struct Tp2ReclamationPolicy {
         p.drop_cert_router_copy  = false;
         p.drop_caches_preboot    = true;
         p.max_model_len          = kMaxCtx;
-        p.max_slots              = static_cast<uint32_t>(kMaxSlots);
+        p.max_slots              = static_cast<uint32_t>(kMaxActiveRequests);
         p.engram_cache_mib       = 2048ULL;
         p.direct_mr_mib          = kTp2DirectMrMiB;
         p.nvme_staging_mib       = 963ULL; // ~0.94 GiB

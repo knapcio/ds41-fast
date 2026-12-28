@@ -2,7 +2,7 @@
 // tests/test_tage_ras_host.cpp — Host Verification Suite
 //
 // Verifies `include/ds41_tage_ras.hpp` (`ds41::tage_ras`):
-//   Test 1: Memory footprint strictly <= 3.5 MiB (static_assert + runtime) &
+//   Test 1: Memory footprint strictly <= 3.75 MiB (static_assert + runtime) &
 //           DS41_TAGE_RAS env-gate (default 1).
 //   Test 2: Exact Seznec TAGE table allocation, longest-match override, u>0
 //           protection & u-decrement, periodic usefulness aging, altpred
@@ -129,21 +129,21 @@ ToyVocab build_realistic_vocab() {
 }
 
 // ============================================================================
-// Test 1: Memory Footprint <= 3.5 MiB & Env Gate (DS41_TAGE_RAS default = 1)
+// Test 1: Memory Footprint <= 3.75 MiB & Env Gate (DS41_TAGE_RAS default = 1)
 // ============================================================================
 
 void test_1_memory_footprint_and_env() {
-    static_assert(sizeof(TageRasPredictor) <= 3670016u,
-                  "TageRasPredictor must be strictly <= 3.5 MiB!");
-    static_assert(TageRasPredictor::memory_footprint_bytes() <= 3670016u,
-                  "memory_footprint_bytes() must be strictly <= 3.5 MiB!");
+    static_assert(sizeof(TageRasPredictor) <= 3932160u,
+                  "TageRasPredictor must be strictly <= 3.75 MiB!");
+    static_assert(TageRasPredictor::memory_footprint_bytes() <= 3932160u,
+                  "memory_footprint_bytes() must be strictly <= 3.75 MiB!");
 
     const size_t total_b = TageRasPredictor::memory_footprint_bytes();
     const size_t tables_b = TageRasPredictor::tage_tables_bytes();
     const double total_mib = static_cast<double>(total_b) / (1024.0 * 1024.0);
     const double tables_mib = static_cast<double>(tables_b) / (1024.0 * 1024.0);
 
-    REQUIRE(total_b <= 3670016u);
+    REQUIRE(total_b <= 3932160u);
     REQUIRE(tables_b == 3145728u); // 8 x 32768 x 12 B == 3.000 MiB exact
 
     // Env gate check: DS41_TAGE_RAS defaults to 1 (enabled!)
@@ -157,7 +157,7 @@ void test_1_memory_footprint_and_env() {
     REQUIRE(TageRasConfig::from_env().enabled == true);
     unsetenv("DS41_TAGE_RAS");
 
-    std::printf("[PASS] Test 1: Footprint = %zu B (%.3f MiB <= 3.500 MiB; 8-table TAGE = %.3f MiB), DS41_TAGE_RAS default=1\n",
+    std::printf("[PASS] Test 1: Footprint = %zu B (%.3f MiB <= 3.750 MiB; 8-table TAGE = %.3f MiB), DS41_TAGE_RAS default=1\n",
                 total_b, total_mib, tables_mib);
 }
 

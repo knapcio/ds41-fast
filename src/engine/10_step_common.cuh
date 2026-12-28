@@ -248,6 +248,11 @@ inline bool nvme_kv_cancel_and_check_fence_locked(ds41_engine_t* engine, int32_t
     return true;
 }
 
+// Requests that run at the same time. Slots above this only hold parked conversations.
+inline uint32_t max_active_requests(const ds41_engine_t* engine) noexcept {
+    return std::min<uint32_t>(engine->cfg.max_slots, static_cast<uint32_t>(ds41::kMaxActiveRequests));
+}
+
 inline bool has_free_slot_locked(const ds41_engine_t* engine) noexcept {
     if (!engine) return false;
     for (uint8_t used : engine->slot_in_use) {
@@ -1720,7 +1725,7 @@ inline int short_batch_rows(const ds41_engine_t* engine) {
     return clamp ? std::min(rows, cap) : rows;
 }
 inline int32_t max_short_prompts(const ds41_engine_t* engine) noexcept {
-    return engine->batch_prefill_enabled ? static_cast<int32_t>(std::max<uint32_t>(16u, engine->cfg.max_slots)) : 4;
+    return engine->batch_prefill_enabled ? static_cast<int32_t>(std::max<uint32_t>(16u, max_active_requests(engine))) : 4;
 }
 inline ds41::PrefillOrder prefill_order_of(const ds41_engine_t* engine) {
     ds41::PrefillOrder order = engine->prefill_order;

@@ -135,7 +135,8 @@ inline constexpr bool dspark_router_rows_ok(int rows) noexcept {
     return rows > 0 && rows <= kDsparkRouterRows;
 }
 static_assert(kMaxVerifyRows <= kDsparkRouterRows && kDsparkRouterRows * kDsparkTopK < 65536);
-inline constexpr int kMaxSlots               = 64;
+inline constexpr int kMaxSlots               = 128; // running and parked conversations together
+inline constexpr int kMaxActiveRequests      = 64;  // running ones: the decode batch, its kernels and tables end here
 inline constexpr int kMaxProseSpecRowsPerReq = 12;  // 1 root + variable-length Markov/EAGLE tree
 inline constexpr int kMaxCopySpecRowsPerReq  = 256; // 8 -> 32 -> 64 -> 128 -> 192 -> 256 copy verifier
 inline constexpr int kMaxSpecRowsPerReq      = 12;  // backward-compatible alias

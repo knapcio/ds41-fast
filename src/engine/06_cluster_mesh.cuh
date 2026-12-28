@@ -4001,7 +4001,7 @@ public:
         if (hdr.op == CMD_DRAFT_DSPARK) {
             const uint32_t B = hdr.count;
             const uint32_t K = hdr.flags & kDraftDepthMask;
-            if (B == 0 || B > static_cast<uint32_t>(ds41::kMaxSlots) ||
+            if (B == 0 || B > static_cast<uint32_t>(ds41::kMaxActiveRequests) ||
                 K == 0 || K > static_cast<uint32_t>(ds41::runtime::kMaxSpecK)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
@@ -4124,7 +4124,7 @@ public:
         }
         if (hdr.op == CMD_SNAPSHOT_SPEC) {
             const uint32_t B = hdr.count;
-            if (B == 0 || B > static_cast<uint32_t>(ds41::kMaxSlots)) {
+            if (B == 0 || B > static_cast<uint32_t>(ds41::kMaxActiveRequests)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -4337,7 +4337,7 @@ public:
         }
         if (hdr.op == CMD_BLOCK_VERIFY) {
             const uint32_t N = hdr.count;
-            if (N == 0 || N > static_cast<uint32_t>(ds41::kMaxSlots) || !out_bv_reqs) {
+            if (N == 0 || N > static_cast<uint32_t>(ds41::kMaxActiveRequests) || !out_bv_reqs) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }
@@ -4374,7 +4374,7 @@ public:
         }
         if (hdr.op == CMD_EVAL_DSPARK_PROBS) {
             const uint32_t N = hdr.count;
-            if (N == 0 || N > static_cast<uint32_t>(ds41::kMaxSlots)) {
+            if (N == 0 || N > static_cast<uint32_t>(ds41::kMaxActiveRequests)) {
                 poisoned_ = true;
                 return WorkerPollStatus::Error;
             }

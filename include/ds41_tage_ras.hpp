@@ -83,7 +83,7 @@ inline constexpr int32_t  kMaxCloseSeq      = 4;      // up to 4 closing tokens 
 inline constexpr int32_t  kMaxDirectPairs   = 256;    // direct open->close token pairs
 
 inline constexpr uint8_t  kRasProviderLen   = 255u;   // sentinel provider_len for explicit RAS hit
-inline constexpr size_t   kMaxFootprintBytes = 3670016u; // 3.5 MiB hard ceiling
+inline constexpr size_t   kMaxFootprintBytes = 3932160u; // 3.75 MiB: 3.5 MiB and the state of slots 64..127, cold while parked
 
 // ============================================================================
 // Configuration (Env-Gated: DS41_TAGE_RAS, Default = 1)
@@ -2553,7 +2553,7 @@ private:
     // ------------------------------------------------------------------------
     std::array<std::array<TageEntry, kTableEntries>, static_cast<size_t>(kNumTables)> tables_{}; // 3.000 MiB
     VocabSyntaxTable vocab_{};                                                                    // ~133 KiB
-    std::array<SlotState, static_cast<size_t>(kMaxSlots)> slots_{};                               // ~245 KiB
+    std::array<SlotState, static_cast<size_t>(kMaxSlots)> slots_{};                               // ~490 KiB
     std::array<uint64_t, static_cast<size_t>(kNumTables)> pow_b_len_m1_{};
     TageRasConfig cfg_{};
     TageRasStats  stats_{};
@@ -2563,7 +2563,7 @@ private:
 };
 
 static_assert(sizeof(TageRasPredictor) <= kMaxFootprintBytes,
-              "TageRasPredictor total memory footprint must be strictly <= 3.5 MiB (Grace L3 resident)!");
+              "TageRasPredictor total memory footprint must be strictly <= 3.75 MiB (Grace L3 resident)!");
 static_assert(TageRasPredictor::tage_tables_bytes() == 3145728u,
               "8-table TAGE storage must be exactly 3.0 MiB (8 x 32768 x 12 B)!");
 

@@ -20,7 +20,7 @@
 namespace ds41::engram_stall {
 
 inline constexpr int kSteps = 50;     // decode passes logged per response
-inline constexpr int kMaxSlotIds = 64; // kMaxSlots of ds41_config.h, checked where both are visible
+inline constexpr int kMaxSlotIds = 128; // kMaxSlots of ds41_config.h, checked where both are visible
 
 inline uint64_t now_ns() noexcept {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(

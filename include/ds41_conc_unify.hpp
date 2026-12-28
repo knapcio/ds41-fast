@@ -94,7 +94,7 @@ inline bool env_cert_int8_wide_fused() noexcept {
 }
 
 // C64 K=0 target-only slot crossover:
-//   - Explicit valid DS41_C64_K0_MIN_SLOTS (0 or 17..kMaxSlots+1) ALWAYS takes precedence.
+//   - Explicit valid DS41_C64_K0_MIN_SLOTS (0 or 17..kMaxActiveRequests+1) ALWAYS takes precedence.
 //   - Zero disables the crossover.
 inline int resolve_c64_k0_min_slots(bool conc_unify, const char* env_val) noexcept {
     const int def_slots = conc_unify ? kUnifyC64K0Slots : kDefaultC64K0Slots;
@@ -102,7 +102,7 @@ inline int resolve_c64_k0_min_slots(bool conc_unify, const char* env_val) noexce
     char* end = nullptr;
     const long n = std::strtol(env_val, &end, 10);
     if (end && end != env_val && *end == '\0' &&
-        (n == 0L || (n > 16L && n <= static_cast<long>(ds41::kMaxSlots + 1)))) {
+        (n == 0L || (n > 16L && n <= static_cast<long>(ds41::kMaxActiveRequests + 1)))) {
         return static_cast<int>(n);
     }
     return def_slots;
@@ -200,8 +200,8 @@ struct CopyOnlySlot {
 // match: one draft per slot and round, longest match first (ties: lower index). Writes every slot's
 // draft count to `k_out` and returns their sum; 0 = run the plain target-only step. Rank 0 only.
 inline int plan_copy_only_drafts(const CopyOnlySlot* in, int slots, int row_cap, int* k_out) noexcept {
-    if (!in || !k_out || slots <= 0 || slots > ds41::kMaxSlots) return 0;
-    int order[ds41::kMaxSlots];
+    if (!in || !k_out || slots <= 0 || slots > ds41::kMaxActiveRequests) return 0;
+    int order[ds41::kMaxActiveRequests];
     int n = 0;
     for (int i = 0; i < slots; ++i) {
         k_out[i] = 0;

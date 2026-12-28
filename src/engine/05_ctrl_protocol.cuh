@@ -257,7 +257,7 @@ static_assert(sizeof(StepCmdHeader) + ds41::kMaxVerifyRows * kDecodeRowBytes +
     kDecodeTrailerBytes + sizeof(ds41::cold_shield::Rows) <= ds41::ctrl::kRdmaCtrlMaxPayloadBytes);
 static_assert(std::is_trivially_copyable<ds41::cold_shield::Rows>::value);
 static_assert(sizeof(StepCmdHeader) + sizeof(uint64_t) + kDecodeTrailerBytes +
-    ds41::kMaxSlots * (kDecodeRowBytes + sizeof(ds41::propcal_p19c::DevicePropCalTable5x4) +
+    ds41::kMaxActiveRequests * (kDecodeRowBytes + sizeof(ds41::propcal_p19c::DevicePropCalTable5x4) +
         sizeof(ds41::propcal_p19c::DeviceSlotSuffixTable) + sizeof(float) +
         sizeof(ds41::p25b::DeviceSamSoftPriorTable) + sizeof(int32_t)) <=
     ds41::ctrl::kRdmaCtrlMaxPayloadBytes);

@@ -68,7 +68,7 @@ namespace ds41::dspark_p17f {
 // 1. Host + Device Configuration, Bucket Policy, & Coalesced Metadata Slab
 // ============================================================================
 
-inline constexpr int kMaxMetaBatch   = ds41::kMaxSlots;
+inline constexpr int kMaxMetaBatch   = ds41::kMaxActiveRequests;
 inline constexpr int kMaxMetaDraftM  = ds41::kDsparkRouterRows;
 inline constexpr int kMaxMhcRingRows = 128;
 static_assert(kMaxMetaDraftM == 256 && kMaxMetaBatch + 1 <= 256);

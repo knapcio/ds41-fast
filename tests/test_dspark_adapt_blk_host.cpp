@@ -162,7 +162,7 @@ void test_bounds_every_batch() {
     std::array<bool, 17 * 9> shapes{};
     long steps = 0;
     int max_body = 0, max_rows = 0;
-    for (int B = 1; B <= ds41::kMaxSlots; ++B) {
+    for (int B = 1; B <= ds41::kMaxActiveRequests; ++B) {
         for (const int max_m : {96, 128, 160, 192}) {
             for (const int chunk : {64, 256, 2048}) {
                 for (const int c16 : {0, 2, 3}) {

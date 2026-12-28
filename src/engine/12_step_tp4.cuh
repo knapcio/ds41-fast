@@ -2489,7 +2489,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     // requests only: each row's token is the target's own sample with or without drafts.
     int copy_only_k[ds41::kMaxSlots]{};
     bool copy_only_step = false;
-    static_assert(ds41::runtime::kMaxDecodeBatch <= ds41::kMaxSlots);
+    static_assert(ds41::runtime::kMaxDecodeBatch == ds41::kMaxActiveRequests && ds41::kMaxActiveRequests <= ds41::kMaxSlots);
     if (k0_crossover && engine->c64_copy_only && engine->copy_draft_enabled && (dspark_ready || use_spec_copy_only)) {
         const int ctx_cap = engine->cfg.max_model_len ? static_cast<int>(engine->cfg.max_model_len) : ds41::kMaxCtx;
         ds41::conc_unify::CopyOnlySlot cand[ds41::kMaxSlots]{};

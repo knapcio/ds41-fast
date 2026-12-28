@@ -321,7 +321,7 @@ inline uint64_t fold_runtime_collective_agreement(
 // A3: Batched Speculative KV Snapshot Metadata Packing (0-ULP Exact)
 // ============================================================================
 
-inline constexpr int kMaxBatchSnapSlots = 64; // Matches kMaxSlots (64); 772 B by-value kernel arg
+inline constexpr int kMaxBatchSnapSlots = 64; // Matches kMaxActiveRequests (64); 772 B by-value kernel arg
 
 struct SpecSnapshotSlotDesc {
     int32_t slot_id = -1;

@@ -249,7 +249,7 @@ void check_kv() {
     assert(layout.pages == int(pages) && layout.bytes() > UINT32_MAX);
     assert(!kv_pool_layout_checked(64, limit + 1, 40, kMaxCtx, true, layout));
     assert(!layout.pages && !layout.bytes());
-    assert(!kv_valid_capacity(0, 1, 1) && !kv_valid_capacity(65, 1, 1));
+    assert(!kv_valid_capacity(0, 1, 1) && !kv_valid_capacity(129, 1, 1) && kv_valid_capacity(128, 20971520, kMaxCtx));
     assert(!kv_valid_capacity(1, 0, 1) && !kv_valid_capacity(1, UINT64_MAX, 1));
     assert(!kv_valid_capacity(1, 1, 0) && !kv_valid_capacity(1, 1, kMaxCtx + 1));
     assert(!kv_pool_layout_checked(1, 1, UINT64_MAX, 1, true, layout));
