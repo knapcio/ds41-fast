@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Vision accepts `image/webp`.** OpenAI `image_url` data URLs, Anthropic `base64` sources and Responses `input_image` parts take WebP files: lossy, lossless, with or without alpha, and the first frame of animated files, the frame Pillow returns for the same file. This is one of the formats the official DeepSeek API accepts for this model, so agents that paste or upload WebP screenshots no longer get `unsupported image media type 'image/webp'`. Decoding goes through a vendored single-file libwebp 1.6.0 amalgamation (`front/img/vendor/webpdec.h`, portable C99, threads/SIMD/file I/O disabled) behind the same bounded-memory allocator as the PNG/JPEG path; the per-file, dimension, pixel-count and concurrency limits are unchanged, and the decoder is chosen by the file's magic bytes, as the official API does. Text-only answers are unchanged.
 - Fixed: on some systems (reported with kernel 7.0 and driver 580) `DS41_PAGE_KINDS` gave up with "not sorted … too few pages are certain", and the start went on without sorted memory. The answers were right, only the speedup was missing. A page that was read a moment ago is faster there, and the sorting checked itself with such pages.
 
 ## v0.20.2 — 2026-12-27

@@ -962,7 +962,7 @@ fn parse_image_block_to_prepared(item: &JsonVal, request: &vision::Preparing) ->
                         .ok_or_else(|| "base64 image source missing 'media_type'".to_string())?;
                     if !vision::is_supported_media_type(media_type) {
                         return Err(format!(
-                            "unsupported image media_type '{media_type}' (expected image/png or image/jpeg)"
+                            "unsupported image media_type '{media_type}' (expected image/png, image/jpeg or image/webp)"
                         ));
                     }
                     source
@@ -12067,7 +12067,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     // Minimal valid 2x2 RGB PNG (red, green, blue, white) encoded with uncompressed zlib store block.
-    fn tiny_valid_png_base64() -> String {
+    pub(crate) fn tiny_valid_png_base64() -> String {
         // filter=0 + 2 RGB pixels per row
         png_base64(2, 2, &[0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 255])
     }
@@ -12145,6 +12145,36 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             }
         }
         b64
+    }
+
+    // Deterministic WebP fixtures, written by Pillow (libwebp) from a fixed gradient:
+    // 64x48 lossy, 64x48 lossless, 48x32 lossy with alpha, and 40x30 animated (two
+    // frames; frame 1 is the same gradient). The exact pixel assertions in the WebP
+    // tests are the reference decode of exactly these bytes, so the fixtures and the
+    // expected pixels stay in lockstep.
+    const WEBP_LOSSY_B64: &str = "UklGRt4AAABXRUJQVlA4INIAAABQBgCdASpAADAAPm0wk0Y1IyGhLUgCoA2JZgGEAdmJfEPhU4YJeWpz7/NTbE+jSzH8Z/rYJItZ///xgAD+/7yn7vmBWac/oNxwyVEdFvbO+FDxGueyFDuR8jcVeMg5kklsLk8B9g1h7Tb4xItNj59zOchbBa5vuVfrjYJk5TR9pFRIoOh1vasInYSpzXmehV486awsPOnL7hE3qramJPlpMns6H7xnVxwDR/2310GcHrEojcThN/gOMnjRAzd9YIVS9ogzt6htry+tSat4PTpwAAA=";
+    const WEBP_LOSSLESS_B64: &str = "UklGRvgAAABXRUJQVlA4TOsAAAAvP8ALAM1lRP9jIRZM5s/dFUElBrz/EyD9gSO3bQNJF/v/j56ZNWxkz0KCFBJ0AoKJ20aCQHb3WEOiewMQQujvL0ajNYxEa7iIILwpIyIoa8qYCMKaMjJbw5oyJlpDeFNGRFDWlAk+HjZNGRNBeFNGRFDWlLG/eSg2ZUQE4U0ZE0FZU0ZGENaUERGEN2VMBGVNGRlBWFPGRBDelBERlDVlbARhTRkRQXhTRoSJbsrY89038+6LefftvPvifPftvPti3n0z776cd9/Muy/Od9/Muy/m3bfz7ot59828+/J89828+3LeffPv/7s5AA==";
+    const WEBP_ALPHA_B64: &str = "UklGRvIAAABXRUJQVlA4WAoAAAAQAAAALwAAHwAAQUxQSCUAAAABuYzof0Bp20jM7b/wP3veK4iYACEBQZOtkKAtUYf5pz/5O3wCAFZQOCCmAAAA0AQAnQEqMAAgAD5pLpNFvKKiGqQByAaEtQBWGWXdVCACbuyciIZei+oIWwWf1wAA/v5PnaZr0LZAy6cC7ZDLKwx7gNbUjG/ndPMf/xSkVY0RM0Uzl6f3Y/ST/xQoqMcg7AK901uv1G+K2K1eDZhEpKF5DxOIvGRlX93ubhvbJAdJgQRrlNQBqJBXSH8Z9mtbeaMVPHdYBebRRgo3se9h06WVLgAAAA==";
+    const WEBP_ANIM_B64: &str = "UklGRmIBAABXRUJQVlA4WAoAAAACAAAAJwAAHQAAQU5JTQYAAAAAAAAAAABBTk1G1gAAAAAAAAAAACcAAB0AAGQAAAJWUDggvgAAABAGAJ0BKigAHgA+ZSqORaQioRqt/gBABkS1H0JQw6iIANPxXRsmsj/XL0AE3P05vC+Nzc8RyP/qAAD+/nbyXrxBEc8F/7mX2NfREmang846cu+vyGH5tJ/5rjj+rAzHGDj98j6VPSU99x+bsbpz2koC4o9WFHqkmmr768Hu6vzv/+vPj/nCf/8empsiqXKdc42Ap3aVifWbvzGzpuIF4O9TTw0MxxyVohf9frQRyOlW/cH3b4CiqQmDrt2AAABBTk1GWAAAAAAAAAAAACcAAB0AAGQAAABWUDggQAAAANQCAJ0BKigAHgA+bS6RSIJWAADYlnANDM7FXdsvwQAA/vCwNbZaJQP/9tD//20P//bQ/6jv+YrrcP8xECVAAAA=";
+
+    pub(crate) fn webp_lossless_base64() -> String {
+        WEBP_LOSSLESS_B64.to_string()
+    }
+
+    pub(crate) fn webp_lossless_bytes() -> Vec<u8> {
+        vision::decode_base64(WEBP_LOSSLESS_B64).expect("lossless WebP fixture base64")
+    }
+
+    pub(crate) fn webp_lossy_bytes() -> Vec<u8> {
+        vision::decode_base64(WEBP_LOSSY_B64).expect("lossy WebP fixture base64")
+    }
+
+    pub(crate) fn webp_alpha_bytes() -> Vec<u8> {
+        vision::decode_base64(WEBP_ALPHA_B64).expect("alpha WebP fixture base64")
+    }
+
+    pub(crate) fn webp_anim_bytes() -> Vec<u8> {
+        vision::decode_base64(WEBP_ANIM_B64).expect("animated WebP fixture base64")
     }
 
     fn vl_body(parts: &[(&str, Option<&str>)]) -> String {
@@ -13621,6 +13651,66 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
+    fn test_webp_vision_end_to_end() {
+        let b64 = webp_lossless_base64();
+        let webp_url = format!("data:image/webp;base64,{b64}");
+
+        // 1. WebP through the full preprocess pipeline: decode, upscale to the
+        //    minimum pixel area at the file's own aspect, 34x45 grid, 194-token span.
+        let raw = vision::parse_data_image_url(&webp_url).expect("webp data URL");
+        assert_eq!(&raw[..4], b"RIFF");
+        assert_eq!(&raw[8..12], b"WEBP");
+        let prep = vision::prepare_image_from_bytes(&raw).expect("decode + preprocess WebP");
+        assert_eq!((prep.n_vit_h, prep.n_vit_w, prep.n_llm_h, prep.n_llm_w, prep.span_tokens), (34, 45, 12, 15, 194));
+        assert_eq!(prep.patches_f32.len(), (34 * 45) * vision::VISION_PATCH_DIM);
+        assert!(prep.patches_f32.iter().all(|&v| v.is_finite() && (-1.001..=1.001).contains(&v)));
+
+        // 2. Animated WebP through the same pipeline (first frame, composited canvas).
+        let anim_prep = vision::prepare_image_from_bytes(&webp_anim_bytes()).expect("decode + preprocess animated WebP");
+        assert!(anim_prep.span_tokens > 0);
+        assert_eq!(
+            anim_prep.patches_f32.len(),
+            (anim_prep.n_vit_h * anim_prep.n_vit_w) as usize * vision::VISION_PATCH_DIM
+        );
+
+        // 3. Full E2E OpenAI data URL + Anthropic base64 source with the vision mock engine.
+        let tok = default_fallback_tokenizer();
+        let oai_body = format!(
+            r#"{{"model":"deepseek-v4.1-flash-1214","max_tokens":4,"temperature":0,"messages":[{{"role":"user","content":[{{"type":"text","text":"Describe this."}},{{"type":"image_url","image_url":{{"url":"{webp_url}"}}}}]}}]}}"#
+        );
+        let vis_cfg = ffi::EngineLoadConfig {
+            max_slots: 4,
+            enable_vision: true,
+            ..ffi::EngineLoadConfig::default()
+        };
+        let engine = ffi::LoadedEngine::load_with_cfg(default_lib_path(), &vis_cfg).expect("load vision mock engine");
+        let resp_oai = handle_chat_completions(&engine, tok, &oai_body, &|| false);
+        assert!(resp_oai.starts_with("HTTP/1.1 200 OK"), "OpenAI WebP failed: {resp_oai}");
+
+        let anth_body = format!(
+            r#"{{"model":"deepseek-v4.1-flash-1214","max_tokens":4,"messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/webp","data":"{b64}"}}}},{{"type":"text","text":"Describe this."}}]}}]}}"#
+        );
+        let resp_anth = handle_anthropic_messages(&engine, tok, &anth_body, &|| false);
+        assert!(resp_anth.starts_with("HTTP/1.1 200 OK"), "Anthropic WebP failed: {resp_anth}");
+
+        // count_tokens with an animated WebP exercises the animation decode end to end.
+        let anim_b64 = to_base64(&webp_anim_bytes());
+        let cnt_body = format!(
+            r#"{{"model":"deepseek-v4.1-flash-1214","messages":[{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/webp","data":"{anim_b64}"}}}},{{"type":"text","text":"Count."}}]}}]}}"#
+        );
+        let cnt_resp = handle_anthropic_count_tokens(tok, &cnt_body, true);
+        assert!(cnt_resp.starts_with("HTTP/1.1 200 OK"), "{cnt_resp}");
+
+        // 4. A text-only engine rejects a WebP request before base64 decoding.
+        let text_only_eng = ffi::LoadedEngine::load(default_lib_path(), 4).expect("load default text-only mock");
+        let resp_off = handle_chat_completions(&text_only_eng, tok, &oai_body, &|| false);
+        assert!(
+            resp_off.starts_with("HTTP/1.1 400 Bad Request") && resp_off.contains("vision is disabled"),
+            "{resp_off}"
+        );
+    }
+
+    #[test]
     fn test_v07_vision_jpeg_trailing_bytes_and_pil_bicubic_psnr() {
         // 1. Valid 2x2 baseline JPEG (PIL quality=95) + benign trailing camera/EXIF bytes must
         //    decode cleanly, while truncated/corrupt JPEG must still be rejected cleanly!
@@ -13672,34 +13762,34 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             0x02, 0x11, 0x03, 0x11, 0x00, 0x3F, 0x00, 0xF8, 0x6E, 0x8A, 0x28, 0xAE, 0x73, 0xFA,
             0x50, 0xFF, 0xD9,
         ];
-        let (w, h, rgb) = vision::decode_png_or_jpeg_rgb(valid_jpeg_2x2).expect("decode 2x2 JPEG");
+        let (w, h, rgb) = vision::decode_image_rgb(valid_jpeg_2x2).expect("decode 2x2 JPEG");
         assert_eq!((w, h, rgb.len()), (2, 2, 12));
 
         let mut jpeg_with_trailing = valid_jpeg_2x2.to_vec();
         jpeg_with_trailing.extend_from_slice(b"\x00\x00CAMERA_TRAILING_METADATA_12345");
         let (tw, th, trgb) =
-            vision::decode_png_or_jpeg_rgb(&jpeg_with_trailing).expect("JPEG with benign trailing bytes");
+            vision::decode_image_rgb(&jpeg_with_trailing).expect("JPEG with benign trailing bytes");
         assert_eq!((tw, th, &trgb), (2, 2, &rgb));
 
         let truncated_jpeg = &valid_jpeg_2x2[..valid_jpeg_2x2.len() - 4];
-        assert!(vision::decode_png_or_jpeg_rgb(truncated_jpeg).is_err());
+        assert!(vision::decode_image_rgb(truncated_jpeg).is_err());
 
         // Trailing all-1s byte-stuffed 0xFF 0x00 pad byte before EOI (emitted by jpeg-js when a
         // scan ends on a byte boundary) must decode identically, while non-0xFF garbage or
         // repeated extra bytes before EOI must still be rejected.
         let mut jpeg_with_ff00_pad = valid_jpeg_2x2[..valid_jpeg_2x2.len() - 2].to_vec();
         jpeg_with_ff00_pad.extend_from_slice(&[0xFF, 0x00, 0xFF, 0xD9]);
-        let (pw, ph, prgb) = vision::decode_png_or_jpeg_rgb(&jpeg_with_ff00_pad)
+        let (pw, ph, prgb) = vision::decode_image_rgb(&jpeg_with_ff00_pad)
             .expect("JPEG with trailing 0xFF 0x00 pad byte");
         assert_eq!((pw, ph, &prgb), (2, 2, &rgb));
 
         let mut jpeg_with_corrupt_pre_eoi = valid_jpeg_2x2[..valid_jpeg_2x2.len() - 2].to_vec();
         jpeg_with_corrupt_pre_eoi.extend_from_slice(&[0x12, 0xFF, 0xD9]);
-        assert!(vision::decode_png_or_jpeg_rgb(&jpeg_with_corrupt_pre_eoi).is_err());
+        assert!(vision::decode_image_rgb(&jpeg_with_corrupt_pre_eoi).is_err());
 
         let mut jpeg_with_double_ff00_pad = valid_jpeg_2x2[..valid_jpeg_2x2.len() - 2].to_vec();
         jpeg_with_double_ff00_pad.extend_from_slice(&[0xFF, 0x00, 0xFF, 0x00, 0xFF, 0xD9]);
-        assert!(vision::decode_png_or_jpeg_rgb(&jpeg_with_double_ff00_pad).is_err());
+        assert!(vision::decode_image_rgb(&jpeg_with_double_ff00_pad).is_err());
 
         let entropy = &valid_jpeg_2x2[..valid_jpeg_2x2.len() - 2];
         for tail in [
@@ -13707,16 +13797,16 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             b"\xff\x00\xff\xfe\x00\x02\xff\xd9", // COM before EOI
             b"\xff\x00\xff", // missing EOI code
         ] {
-            assert!(vision::decode_png_or_jpeg_rgb(&[entropy, tail].concat()).is_err());
+            assert!(vision::decode_image_rgb(&[entropy, tail].concat()).is_err());
         }
 
         // Same tables, DC +1 then zero differences and EOBs. Six fill bits
         // complete the last byte, so another FF 00 would leave 14 bits.
         let mut partial = entropy[..entropy.len() - 8].to_vec();
         partial.extend_from_slice(&[0x5a, 0x28, 0xa2, 0x80, 0x3f]);
-        assert!(vision::decode_png_or_jpeg_rgb(&[&partial[..], b"\xff\xd9"].concat()).is_ok());
+        assert!(vision::decode_image_rgb(&[&partial[..], b"\xff\xd9"].concat()).is_ok());
         partial.extend_from_slice(b"\xff\x00\xff\xd9");
-        assert!(vision::decode_png_or_jpeg_rgb(&partial).is_err());
+        assert!(vision::decode_image_rgb(&partial).is_err());
 
         // 2. Compare Rust PIL-compatible antialiased bicubic `resize_and_pad_rgb` against Python
         //    `PIL.ImageOps.pad(..., method=Image.Resampling.BICUBIC, color=(127, 127, 127))` on a

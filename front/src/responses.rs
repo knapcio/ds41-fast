@@ -513,7 +513,7 @@ impl Conversation<'_> {
                 }
                 "input_image" if images_allowed => {
                     let Some(url) = str_field(part, "image_url") else {
-                        return Err(unsupported(&path, "Expected 'image_url' with a base64 PNG or JPEG data URL; file_id is not supported"));
+                        return Err(unsupported(&path, "Expected 'image_url' with a base64 PNG, JPEG or WebP data URL; file_id is not supported"));
                     };
                     self.ignored_detail |= field(part, "detail").is_some_and(|d| d.as_str() != Some("auto"));
                     // Same decoder, limits and errors as the chat API.

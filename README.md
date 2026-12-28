@@ -26,7 +26,7 @@ TP is the number of Sparks that share the model. A pack of the weights only work
 - **Fast:** 108&nbsp;tok/s for one stream and up to 553&nbsp;tok/s for 64 streams on four Sparks
 - **Long context:** up to 1M tokens per request and 128K tokens per answer
 - **Prefix caching:** a short new turn on a 64K chat gets its first token after 0.6 instead of 4.2&nbsp;s (four Sparks)
-- **Vision:** PNG and JPEG, up to 128 images per request, nothing extra to download
+- **Vision:** PNG, JPEG and WebP (lossy, lossless, with or without alpha; animated files use their first frame), up to 128 images per request, nothing extra to download
 - **Three APIs:** OpenAI Chat Completions and [Responses](docs/running.md#responses-api), Anthropic Messages (works with Claude Code), with streaming and tool calls
 
 All of this is on by default. You can also [turn vision off](docs/vision.md#enable-or-disable-vision), [steer the model with a GLP vector](docs/glp.md) or [change any setting](docs/tuning.md).

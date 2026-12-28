@@ -5,6 +5,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=img/decode.c");
     println!("cargo:rerun-if-changed=img/vendor/stb_image.h");
+    println!("cargo:rerun-if-changed=img/vendor/webpdec.h");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let obj_path = out_dir.join("ds41_img_decode.o");
@@ -29,4 +30,7 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=ds41_img");
+    // The vendored single-file libwebp decoder (img/vendor/webpdec.h) uses pow()
+    // for its gamma tables; harmless on platforms where libm is inside libc.
+    println!("cargo:rustc-link-lib=m");
 }

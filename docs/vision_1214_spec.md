@@ -84,7 +84,7 @@ An uneven split would be possible, but it is not worth it. Rank 0 would keep 6 o
 ## 3. Exact Forward Math
 
 1. **Image preprocessing** (Rust frontend, `front/src/vision.rs`):
-   - Decode base64 PNG/JPEG via bounded-memory `stb_image.h` (`STBI_ONLY_PNG`, `STBI_ONLY_JPEG`).
+   - Decode base64 PNG/JPEG via bounded-memory `stb_image.h` (`STBI_ONLY_PNG`, `STBI_ONLY_JPEG`), and WebP via a vendored single-file libwebp 1.6.0 amalgamation (`front/img/vendor/webpdec.h`, decode + demux only, threads/SIMD/file I/O disabled) behind the same bounded-memory allocator. Animated files decode their first composited frame; alpha is dropped, as in `convert('RGB')`.
    - Compute `(n_llm_h, n_llm_w, best_h, best_w) = plan_image_grid(width, height)`:
      - Upscale proportionally if `0 < w * h < 295936`.
      - Ceil to multiples of `p = 14`; shrink via `solve_resize_ratio` if `n_llm_h * (n_llm_w + 1) + 2 > 1024`.

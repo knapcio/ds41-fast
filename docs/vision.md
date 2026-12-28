@@ -138,14 +138,14 @@ The log line `vision job=... done: ... units in ... slices, gpu ... ms, wall ...
 
 ## Send an Image
 
-Images must be inline base64 PNG or JPEG. Remote and file URLs are rejected to prevent SSRF.
+Images must be inline base64 PNG, JPEG or WebP. Remote and file URLs are rejected to prevent SSRF.
 
 **OpenAI** `/v1/chat/completions`:
 
 ```json
 {
   "type": "image_url",
-  "image_url": { "url": "data:image/png;base64,..." }
+  "image_url": { "url": "data:image/webp;base64,..." }
 }
 ```
 
@@ -154,9 +154,11 @@ Images must be inline base64 PNG or JPEG. Remote and file URLs are rejected to p
 ```json
 {
   "type": "image",
-  "source": { "type": "base64", "media_type": "image/jpeg", "data": "..." }
+  "source": { "type": "base64", "media_type": "image/webp", "data": "..." }
 }
 ```
+
+WebP covers lossy and lossless files, with or without alpha, plus the first frame of animated files, the frame Pillow's WebP plugin returns for the same file. Decoding runs through a vendored single-file libwebp 1.6.0 amalgamation (`front/img/vendor/webpdec.h`, portable C99, threads/SIMD/file I/O disabled) behind the same bounded-memory allocator as PNG and JPEG, so decompression bombs fail within the budget instead of exhausting host RAM. The limits are unchanged: 18 MiB per file, 16384 pixels per side, 32M pixels, up to 128 images per request. Which decoder runs is decided by the magic bytes of the file, not by the declared media type, the same rule as the official API.
 
 Resizing uses a pure-Rust version of PIL's separable antialiased bicubic algorithm, equivalent to `PIL.ImageOps.pad(..., method=Image.Resampling.BICUBIC, color=(127, 127, 127))`. Output stays within 1 LSB of PIL (`91.69 dB` PSNR).
 

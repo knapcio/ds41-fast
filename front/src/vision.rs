@@ -1,7 +1,9 @@
 //! Clean-room image decoding and DeepSeek-V4.1-Flash-1214 vision preprocessing.
 //!
-//! Zero external crates: uses vendored `stb_image.h` (PNG + JPEG only, bounded
-//! memory allocator via `img/decode.c`) and pure-Rust base64 + PIL-compatible
+//! Zero external crates: uses vendored `stb_image.h` (PNG + JPEG) and a
+//! vendored single-file libwebp decoder (`img/vendor/webpdec.h`, WebP lossy,
+//! lossless, alpha and first-frame animation), both behind the bounded-memory
+//! allocator of `img/decode.c`, plus pure-Rust base64 and PIL-compatible
 //! antialiased bicubic resize (`ImageOps.pad(..., method=BICUBIC)`).
 
 use crate::ffi;
@@ -31,6 +33,12 @@ pub const MAX_RAW_IMAGE_BYTES: usize = 18 * 1024 * 1024;
 pub const MAX_IMAGE_DIM: u32 = 16_384;
 pub const MAX_IMAGE_PIXELS: u64 = 32_000_000;
 const DECODE_MEM_BUDGET: usize = 192 * 1024 * 1024;
+/// WebP needs the RGBA canvas plus libwebp's internal planes: measured ≈4.2
+/// bytes per pixel on a 512×512 lossless file, so 8 B/px at the
+/// `MAX_IMAGE_PIXELS` cap is 256 MiB and 384 MiB bounds a maximum-size image
+/// with margin. A decode above the budget fails cleanly inside libwebp
+/// (`NULL` from the interposed allocator) instead of exhausting host RAM.
+const WEBP_DECODE_MEM_BUDGET: usize = 384 * 1024 * 1024;
 
 extern "C" {
     fn ds41_img_info(
@@ -42,6 +50,23 @@ extern "C" {
     ) -> c_int;
 
     fn ds41_img_decode_rgb(
+        data: *const c_uchar,
+        len: c_int,
+        dst_rgb: *mut c_uchar,
+        expected_w: c_int,
+        expected_h: c_int,
+        budget: usize,
+    ) -> c_int;
+
+    fn ds41_webp_info(
+        data: *const c_uchar,
+        len: c_int,
+        w: *mut c_int,
+        h: *mut c_int,
+        budget: usize,
+    ) -> c_int;
+
+    fn ds41_webp_decode_rgb(
         data: *const c_uchar,
         len: c_int,
         dst_rgb: *mut c_uchar,
@@ -1013,18 +1038,18 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Validate supported image media types (`image/png`, `image/jpeg`, `image/jpg`).
+/// Validate supported image media types (`image/png`, `image/jpeg`, `image/jpg`, `image/webp`).
 pub fn is_supported_media_type(mt: &str) -> bool {
     let norm = mt.trim().to_ascii_lowercase();
-    matches!(norm.as_str(), "image/png" | "image/jpeg" | "image/jpg")
+    matches!(norm.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/webp")
 }
 
-/// The base64 text in an OpenAI `image_url` string. Strictly allows only `data:image/(png|jpeg|jpg);base64,...`.
+/// The base64 text in an OpenAI `image_url` string. Strictly allows only `data:image/(png|jpeg|jpg|webp);base64,...`.
 pub fn data_url_payload(url: &str) -> Result<&str, String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("data:") {
         return Err(
-            "only inline data:image/(png|jpeg);base64,... URLs are supported (remote/file URLs are disabled)"
+            "only inline data:image/(png|jpeg|webp);base64,... URLs are supported (remote/file URLs are disabled)"
                 .to_string(),
         );
     }
@@ -1036,7 +1061,7 @@ pub fn data_url_payload(url: &str) -> Result<&str, String> {
     let media_type = parts.next().unwrap_or("");
     if !is_supported_media_type(media_type) {
         return Err(format!(
-            "unsupported image media type '{media_type}' (expected image/png or image/jpeg)"
+            "unsupported image media type '{media_type}' (expected image/png, image/jpeg or image/webp)"
         ));
     }
     let has_base64 = parts.any(|p| p.trim().eq_ignore_ascii_case("base64"));
@@ -1051,32 +1076,45 @@ pub fn parse_data_image_url(url: &str) -> Result<Vec<u8>, String> {
     decode_base64(data_url_payload(url)?)
 }
 
-/// Check PNG or JPEG magic bytes before invoking C decoder.
+/// Check PNG or JPEG magic bytes before invoking the C decoder.
 fn has_valid_png_or_jpeg_magic(raw: &[u8]) -> bool {
     let is_png = raw.len() >= 8 && raw[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     let is_jpeg = raw.len() >= 3 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF;
     is_png || is_jpeg
 }
 
-/// Decode raw PNG/JPEG bytes to RGB24 `(width, height, rgb_bytes)`.
+/// Check WebP magic bytes: a RIFF container whose four-cc at offset 8 is `WEBP`.
+fn is_webp_magic(raw: &[u8]) -> bool {
+    raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP"
+}
+
+/// Decode raw PNG/JPEG/WebP bytes to RGB24 `(width, height, rgb_bytes)`.
+/// WebP (lossy, lossless, with or without alpha; animated files as their first
+/// frame, the frame Pillow returns) goes through the vendored single-file
+/// libwebp decoder behind the same bounded-memory allocator as stb_image.
 /// Production callers hold a `DecodePermit` across decode + resize.
-pub fn decode_png_or_jpeg_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+pub fn decode_image_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if raw.is_empty() {
         return Err("empty image data".to_string());
     }
     if raw.len() > MAX_RAW_IMAGE_BYTES || raw.len() > i32::MAX as usize {
         return Err("image payload too large".to_string());
     }
-    if !has_valid_png_or_jpeg_magic(raw) {
-        return Err("image bytes are neither valid PNG nor valid JPEG".to_string());
+    let webp = is_webp_magic(raw);
+    if !webp && !has_valid_png_or_jpeg_magic(raw) {
+        return Err("image bytes are neither valid PNG, valid JPEG nor valid WebP".to_string());
     }
     let mut w: c_int = 0;
     let mut h: c_int = 0;
     let info_ok = unsafe {
-        ds41_img_info(raw.as_ptr(), raw.len() as c_int, &mut w, &mut h, 2 * 1024 * 1024)
+        if webp {
+            ds41_webp_info(raw.as_ptr(), raw.len() as c_int, &mut w, &mut h, 2 * 1024 * 1024)
+        } else {
+            ds41_img_info(raw.as_ptr(), raw.len() as c_int, &mut w, &mut h, 2 * 1024 * 1024)
+        }
     };
     if info_ok == 0 || w <= 0 || h <= 0 {
-        return Err("failed to parse PNG/JPEG header".to_string());
+        return Err(if webp { "failed to parse WebP header" } else { "failed to parse PNG/JPEG header" }.to_string());
     }
     let wu = w as u32;
     let hu = h as u32;
@@ -1092,17 +1130,33 @@ pub fn decode_png_or_jpeg_rgb(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), String>
         .ok_or_else(|| "image RGB buffer size overflow".to_string())?;
     let mut rgb = vec![0u8; rgb_len];
     let dec_ok = unsafe {
-        ds41_img_decode_rgb(
-            raw.as_ptr(),
-            raw.len() as c_int,
-            rgb.as_mut_ptr(),
-            w,
-            h,
-            DECODE_MEM_BUDGET,
-        )
+        if webp {
+            ds41_webp_decode_rgb(
+                raw.as_ptr(),
+                raw.len() as c_int,
+                rgb.as_mut_ptr(),
+                w,
+                h,
+                WEBP_DECODE_MEM_BUDGET,
+            )
+        } else {
+            ds41_img_decode_rgb(
+                raw.as_ptr(),
+                raw.len() as c_int,
+                rgb.as_mut_ptr(),
+                w,
+                h,
+                DECODE_MEM_BUDGET,
+            )
+        }
     };
     if dec_ok == 0 {
-        return Err("failed to decode PNG/JPEG pixel data (corrupted or exceeded memory budget)".to_string());
+        return Err(if webp {
+            "failed to decode WebP pixel data (corrupted or exceeded memory budget)"
+        } else {
+            "failed to decode PNG/JPEG pixel data (corrupted or exceeded memory budget)"
+        }
+        .to_string());
     }
     Ok((wu, hu, rgb))
 }
@@ -1365,7 +1419,7 @@ fn prepare_image_from_bytes_until(
             ffi::DS41_ERR_INVALID_ARG
         })
     };
-    let (w, h, rgb) = decode_png_or_jpeg_rgb(raw).map_err(map_err)?;
+    let (w, h, rgb) = decode_image_rgb(raw).map_err(map_err)?;
     check_resolve_budget(deadline, disconnected)?;
     let plan = plan_image_grid_1214(w, h).map_err(map_err)?;
     let patch_bytes = (plan.n_vit_h as usize)
@@ -1404,7 +1458,7 @@ fn prepare_image_from_bytes_until(
 }
 
 fn prepare_image_from_bytes_with_permit(raw: Vec<u8>, decode_permit: DecodePermit) -> Result<PreparedImage, String> {
-    let (w, h, rgb) = decode_png_or_jpeg_rgb(&raw)?;
+    let (w, h, rgb) = decode_image_rgb(&raw)?;
     let plan = plan_image_grid_1214(w, h)?;
     let patch_bytes = (plan.n_vit_h as usize)
         .checked_mul(plan.n_vit_w as usize)
@@ -1496,6 +1550,86 @@ mod tests {
             assert_eq!(decode_base64(&s).unwrap(), raw[..n]);
             assert_eq!(decode_base64(&wrapped).unwrap(), raw[..n]);
         }
+    }
+
+    #[test]
+    fn webp_media_types_and_data_urls() {
+        assert!(is_supported_media_type("image/webp"));
+        assert!(is_supported_media_type(" IMAGE/WEBP "));
+        assert!(!is_supported_media_type("image/webp2"));
+        assert!(!is_supported_media_type("image/gif"));
+        let b64 = crate::tests::webp_lossless_base64();
+        let raw = parse_data_image_url(&format!("data:image/webp;base64,{b64}")).expect("webp data URL");
+        assert_eq!(&raw[..4], b"RIFF");
+        assert_eq!(&raw[8..12], b"WEBP");
+        // The rejection of an unsupported type names the formats now accepted.
+        let err = parse_data_image_url(&format!("data:image/gif;base64,{b64}")).unwrap_err();
+        assert_eq!(err, "unsupported image media type 'image/gif' (expected image/png, image/jpeg or image/webp)");
+        assert!(parse_data_image_url(&format!("data:image/webp,notbase64")).is_err());
+    }
+
+    #[test]
+    fn webp_decode_lossy_lossless_alpha_and_first_frame() {
+        // Lossless: exact pixels of the reference decode (fixed gradient).
+        let (w, h, rgb) = decode_image_rgb(&crate::tests::webp_lossless_bytes()).expect("lossless WebP decode");
+        assert_eq!((w, h, rgb.len()), (64, 48, 64 * 48 * 3));
+        let px = |x: usize, y: usize| rgb[(y * 64 + x) * 3..(y * 64 + x) * 3 + 3].to_vec();
+        assert_eq!(px(0, 0), vec![0, 0, 0]);
+        assert_eq!(px(63, 0), vec![255, 0, 146]);
+        assert_eq!(px(0, 47), vec![0, 255, 108]);
+        assert_eq!(px(63, 47), vec![255, 255, 255]);
+        assert_eq!(px(32, 24), vec![129, 130, 129]);
+
+        // Lossy: dimensions and the exact pixels the reference decoder produces.
+        let (wy, hy, rgby) = decode_image_rgb(&crate::tests::webp_lossy_bytes()).expect("lossy WebP decode");
+        assert_eq!((wy, hy, rgby.len()), (64, 48, 64 * 48 * 3));
+        let pxy = |x: usize, y: usize| rgby[(y * 64 + x) * 3..(y * 64 + x) * 3 + 3].to_vec();
+        assert_eq!(pxy(0, 0), vec![4, 0, 8]);
+        assert_eq!(pxy(63, 47), vec![255, 255, 251]);
+
+        // Lossy with alpha: alpha is dropped, RGB matches the reference convert('RGB').
+        let (wa, ha, rgba) = decode_image_rgb(&crate::tests::webp_alpha_bytes()).expect("alpha WebP decode");
+        assert_eq!((wa, ha, rgba.len()), (48, 32, 48 * 32 * 3));
+        let pxa = |x: usize, y: usize| rgba[(y * 48 + x) * 3..(y * 48 + x) * 3 + 3].to_vec();
+        assert_eq!(pxa(0, 0), vec![11, 3, 6]);
+        assert_eq!(pxa(47, 31), vec![234, 230, 227]);
+
+        // Animated: frame 1 composited on the canvas, as Pillow returns it.
+        let (wn, hn, rgbn) = decode_image_rgb(&crate::tests::webp_anim_bytes()).expect("animated WebP decode");
+        assert_eq!((wn, hn, rgbn.len()), (40, 30, 40 * 30 * 3));
+        let pxn = |x: usize, y: usize| rgbn[(y * 40 + x) * 3..(y * 40 + x) * 3 + 3].to_vec();
+        assert_eq!(pxn(0, 0), vec![6, 0, 1]);
+        assert_eq!(pxn(39, 29), vec![252, 251, 254]);
+    }
+
+    #[test]
+    fn webp_magic_truncation_and_content_dispatch() {
+        let good = crate::tests::webp_lossless_bytes();
+        assert!(is_webp_magic(&good));
+        // RIFF without the WEBP four-cc is not a WebP file.
+        let mut riff_only = good.clone();
+        riff_only[8..12].copy_from_slice(b"WAVE");
+        assert!(!is_webp_magic(&riff_only));
+        assert!(decode_image_rgb(&riff_only).is_err());
+        assert!(!is_webp_magic(b"RIFF"));
+        assert!(!is_webp_magic(b"RIFF\x00\x00\x00\x00WEB")); // 11 bytes, one short
+        // Truncated files fail cleanly (verified boundary points of the fixture).
+        for cut in [56usize, 227] {
+            assert!(decode_image_rgb(&good[..cut]).is_err(), "truncated at {cut}");
+        }
+        // The decoder dispatches on the actual bytes, not the declared media type,
+        // the same rule as the official API: a PNG-labelled data URL carrying WebP
+        // bytes decodes as WebP, and a WebP-labelled one carrying PNG bytes as PNG.
+        let b64 = crate::tests::webp_lossless_base64();
+        for mt in ["image/png", "image/jpeg", "image/webp"] {
+            let raw = parse_data_image_url(&format!("data:{mt};base64,{b64}")).expect("media type valid");
+            let (w, h, _) = decode_image_rgb(&raw).expect("content-based dispatch decodes WebP bytes");
+            assert_eq!((w, h), (64, 48));
+        }
+        let png = crate::tests::tiny_valid_png_base64();
+        let raw = parse_data_image_url(&format!("data:image/webp;base64,{png}")).expect("media type valid");
+        let (w, h, _) = decode_image_rgb(&raw).expect("content-based dispatch decodes PNG bytes");
+        assert_eq!((w, h), (2, 2));
     }
 
     #[test]
@@ -1717,7 +1851,7 @@ mod tests {
         jpg.extend_from_slice(&[0x7F, 0x80, 0x00, 0x00]);
         jpg.extend_from_slice(&[0xFF, 0xD9]); // EOI
         assert!(
-            decode_png_or_jpeg_rgb(&jpg).is_err(),
+            decode_image_rgb(&jpg).is_err(),
             "#31 crafted 256-code <=9-bit JPEG must fail cleanly without aborting"
         );
 
@@ -1736,7 +1870,7 @@ mod tests {
         push_png_chunk(&mut png_pal, b"IDAT", &z_pal);
         push_png_chunk(&mut png_pal, b"IEND", &[]);
         for _ in 0..8 {
-            let (w, h, rgb) = decode_png_or_jpeg_rgb(&png_pal).expect("paletted PNG decode");
+            let (w, h, rgb) = decode_image_rgb(&png_pal).expect("paletted PNG decode");
             assert_eq!((w, h), (2, 1));
             assert_eq!(rgb, vec![255, 0, 0, 0, 0, 0], "#32 out-of-range palette index must be deterministic zero");
         }
@@ -1774,7 +1908,7 @@ mod tests {
         push_png_chunk(&mut png_many, b"IDAT", &z_many);
         push_png_chunk(&mut png_many, b"IEND", &[]);
         let t0 = Instant::now();
-        let (w, h, rgb) = decode_png_or_jpeg_rgb(&png_many).expect("50k fixed-block PNG decode");
+        let (w, h, rgb) = decode_image_rgb(&png_many).expect("50k fixed-block PNG decode");
         let elapsed = t0.elapsed();
         assert_eq!((w, h), (1, 1));
         assert_eq!(rgb, vec![12, 34, 56]);
