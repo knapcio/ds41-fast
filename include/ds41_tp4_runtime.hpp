@@ -2522,6 +2522,7 @@ struct EngramRuntimeProvider {
 struct ForwardConfig {
     int decode_max_m = kMaxVerifyRows;
     bool csa2_shared_bigm = csa2_shared_bigm_enabled();
+    bool idx_split = idx_split_enabled(); // DS41_IDX_SPLIT
     int  max_slots       = kMaxSlots;
     int  kv_pool_tokens  = 131072; // Aggregate tokens across slots, 890 B/token per rank plus slot state
     int  max_batch_tokens = 4096;  // supports prefill M = 1..4096 and decode M = 1..64
@@ -5112,6 +5113,12 @@ private:
     // DS41_CSA2_SHARED_BIGM: row groups of the running decode step in d_dec_meta_slab_, one entry per
     // indexer tile. Null outside such a step: the indexers then use their uniform query groups.
     const LctxQueryGroups* d_csa2_groups_ = nullptr;
+    // DS41_IDX_SPLIT: set at init when every condition holds; the cut of the running decode step,
+    // inactive outside one; the packets of the exchange ([cap, words] and [ranks, cap, words]).
+    bool idx_split_ready_ = false;
+    IdxSplit idx_split_{};
+    int32_t* d_idx_split_tx_ = nullptr;
+    int32_t* d_idx_split_rx_ = nullptr;
     // Points into the decode slab during a pass that may be cut (DS41_TP2_COLD_SHIELD), else null.
     ds41::cold_shield::Rows* d_cold_shield_ = nullptr;
     const uint64_t* d_run_key_ = nullptr; // into the decode slab as well, null without one

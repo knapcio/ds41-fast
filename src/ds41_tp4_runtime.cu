@@ -14,6 +14,7 @@
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_block_verify_cuda.cuh"
 #include "ds41_csa2_longctx.cuh"
+#include "ds41_idx_split.cuh"
 #include "ds41_csa2_prefill_prune.cuh"
 #include "ds41_decode_fused.cuh"
 #include "ds41_kv_search.cuh"

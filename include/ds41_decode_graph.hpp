@@ -327,6 +327,109 @@ inline int pack_lctx_query_groups(const int32_t* slots, int rows, int capacity,
     return tiles;
 }
 
+// DS41_IDX_SPLIT=1 (four ranks): each rank runs the history search of the decode index layers
+// (2, 8, 14, 20, 24, 28, 32, 36) for a run of whole requests only, and the ranks exchange the
+// top-512 lists. A request's rows share one read of its history, so whole requests go to one
+// rank, and the cut balances an estimate of the search cost. Every rank computes the same cut
+// from the same slots and positions. The rows reach the kernels through the decode slab, so one
+// captured graph per row count serves every cut.
+inline bool idx_split_enabled() noexcept {
+    const char* v = std::getenv("DS41_IDX_SPLIT");
+    return v && v[0] == '1' && v[1] == '\0';
+}
+
+struct IdxSplit {
+    static constexpr int ranks = 4;
+    static constexpr int words = kIndexTopK + 4; // key IDs, count, row and 8 bytes of padding
+    static constexpr int min_rows = 9;           // the grouped search starts above 8 rows
+    static constexpr int max_rows = 64;
+    static constexpr int min_ctx = 65536;        // shorter histories are cheaper than the exchange
+    static constexpr uint8_t graph_bit = 8u;
+    static constexpr int max_cap = (max_rows + 1) / 2;
+    int total = 0;  // rows of the step
+    int first = 0;  // this rank's rows [first, first + count)
+    int count = 0;
+    bool active = false;
+    // Rows one rank may own; a cut that needs more is not taken. Depends on the row count only.
+    DS41_GRAPH_HD constexpr int cap() const noexcept { return (total + 1) / 2; }
+    constexpr size_t bytes() const noexcept { return size_t(cap()) * words * sizeof(int32_t); }
+};
+
+// Cost of one request's search: one read of its history, plus a selection and a candidate scan
+// per row that also grow with it.
+inline double idx_split_cost(int len, int rows) noexcept { return double(len) * (4 + rows); }
+
+inline IdxSplit plan_idx_split(const int32_t* slots, const int32_t* positions, int M, int world, int rank) noexcept {
+    IdxSplit plan{};
+    if (world != IdxSplit::ranks || rank < 0 || rank >= world || !slots || !positions ||
+        M < IdxSplit::min_rows || M > IdxSplit::max_rows) return plan;
+    int first[IdxSplit::max_rows + 1];
+    double cost[IdxSplit::max_rows];
+    int n = 0, longest = 0;
+    compute_lctx_slot_runs(slots, M, [&](int start, int rows) {
+        int len = 0;
+        for (int i = start; i < start + rows; ++i) len = std::max(len, positions[i] + 1);
+        longest = std::max(longest, len);
+        first[n] = start;
+        cost[n++] = idx_split_cost(len, rows);
+    });
+    first[n] = M;
+    if (n < 2 || longest < IdxSplit::min_ctx) return plan;
+    // Contiguous cut of the n requests into at most four parts with the smallest largest part, among
+    // the cuts whose parts fit the packet. Checking only the best cut would miss a tie that fits.
+    const int cap = (M + 1) / 2;  // IdxSplit::cap() of this batch
+    constexpr double inf = std::numeric_limits<double>::infinity();
+    double best[IdxSplit::ranks + 1][IdxSplit::max_rows + 1];
+    int cut[IdxSplit::ranks + 1][IdxSplit::max_rows + 1];
+    double prefix[IdxSplit::max_rows + 1];
+    prefix[0] = 0;
+    for (int i = 0; i < n; ++i) prefix[i + 1] = prefix[i] + cost[i];
+    for (int k = 0; k <= IdxSplit::ranks; ++k)
+        for (int i = 0; i <= n; ++i) { best[k][i] = inf; cut[k][i] = 0; }
+    best[0][0] = 0;
+    for (int k = 1; k <= IdxSplit::ranks; ++k) {
+        for (int i = 0; i <= n; ++i) {
+            for (int j = 0; j <= i; ++j) {  // part k holds requests [j, i)
+                if (first[i] - first[j] > cap) continue;
+                const double v = std::max(best[k - 1][j], prefix[i] - prefix[j]);
+                if (v < best[k][i]) { best[k][i] = v; cut[k][i] = j; }
+            }
+        }
+    }
+    int bounds[IdxSplit::ranks + 1];
+    bounds[IdxSplit::ranks] = n;
+    for (int k = IdxSplit::ranks; k >= 1; --k) bounds[k - 1] = cut[k][bounds[k]];
+    plan.total = M;
+    for (int k = 0; k < IdxSplit::ranks; ++k) {
+        const int a = first[bounds[k]], b = first[bounds[k + 1]];
+        if (b - a > plan.cap()) return IdxSplit{};
+        if (k == rank) { plan.first = a; plan.count = b - a; }
+    }
+    plan.active = true;
+    return plan;
+}
+
+// The row groups of pack_lctx_query_groups restricted to rows [a, b). The cut falls between
+// requests, so every group equals the one of the full batch.
+inline int pack_idx_split_groups(const int32_t* slots, int rows, int capacity, int a, int b,
+                                 LctxQueryGroups* out, int max_tiles) noexcept {
+    const int tiles = lctx_group_tiles(rows, capacity);
+    if (!slots || !out || tiles > max_tiles) return 0;
+    for_each_lctx_group_tile(rows, capacity, [&](int tile, int first, int n) {
+        LctxQueryGroups groups{};
+        const int lo = std::max(a, first) - first, hi = std::min(b, first + n) - first;
+        if (lo < hi) {
+            compute_lctx_slot_runs(slots + first + lo, hi - lo, [&](int start, int length) {
+                for (int i = 0; i < length; i += LctxQueryGroups::max_width)
+                    groups.first[groups.count++] = static_cast<uint8_t>(lo + start + i);
+            });
+            groups.first[groups.count] = static_cast<uint8_t>(hi);
+        }
+        out[tile] = groups;
+    });
+    return tiles;
+}
+
 // Queries per CTA of the score kernel variant that fits a group.
 DS41_GRAPH_HD inline constexpr int lctx_group_width(int rows) noexcept {
     return rows <= 2 ? rows : rows <= 4 ? 4 : 8;

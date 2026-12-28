@@ -103,6 +103,9 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     if (env_prefill_cublaslt_enabled()) transport_flags |= 1ULL << 48;
     if (env_engram_sp_grid()) transport_flags |= 1ULL << 49; // block grid of the lockstep fetch_rows
     transport_flags |= static_cast<uint64_t>(kv_search_mode_) << 50; // bits 50 and 51
+    // DS41_IDX_SPLIT adds one AllGather per index layer: all ranks must agree on the request and the outcome.
+    if (cfg_.idx_split) transport_flags |= 1ULL << 52;
+    if (idx_split_ready_) transport_flags |= 1ULL << 53;
     mix(0x50465732454E5637ULL); // "PFW2ENV7"
     mix(transport_flags);
     mix(static_cast<uint64_t>(static_cast<uint32_t>(ds41::prefill_p16b::env_w2_direct_mr_bands())));
@@ -1184,6 +1187,26 @@ bool Ds41Tp4Runtime::init(
             destroy();
             return false;
         }
+    }
+
+    // DS41_IDX_SPLIT: the decode history search by whole requests per rank. Needs the grouped
+    // search (its row groups come from the slab) and a ring AllGather that graphs can capture.
+    idx_split_ready_ = false;
+    if (cfg_.idx_split && weights_->world_size() == IdxSplit::ranks && cfg_.csa2_shared_bigm &&
+        env_longctx_opt() && env_longctx_shared_idx() && cfg_.start_layer == 0 && cfg_.end_layer == kNumLayers &&
+        comm_.allgather_decode_bytes && comm_.allgather_decode_bytes_graph_capturable &&
+        lctx_ws_max_m_ > 0 && d_iq_packed_ && kv_pool_.d_idx_k_packed_pool() && d_dec_meta_slab_ && h_dec_meta_slab_) {
+        const size_t packet = static_cast<size_t>(IdxSplit::max_cap) * IdxSplit::words * sizeof(int32_t);
+        if (!alloc_z(&d_idx_split_tx_, packet, "d_idx_split_tx") ||
+            !alloc_z(&d_idx_split_rx_, IdxSplit::ranks * packet, "d_idx_split_rx")) {
+            destroy();
+            return false;
+        }
+        idx_split_ready_ = true;
+    }
+    if (cfg_.idx_split) {
+        std::fprintf(stderr, "[ds41_engine] rank=%d DS41_IDX_SPLIT=1 %s\n", weights_->rank(),
+                     idx_split_ready_ ? "on" : "requested, but a condition is missing: off");
     }
 
     // Cache SM count once (avoids per-layer driver query during CUDA Graph capture!)
@@ -4516,6 +4539,8 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_tp4_idx_local_val_); freep(d_tp4_idx_local_idx_);
     freep(d_tp4_idx_gather_val_); freep(d_tp4_idx_gather_idx_);
     tp4_idx_max_m_ = 0;
+    freep(d_idx_split_tx_); freep(d_idx_split_rx_);
+    idx_split_ready_ = false;
     freep(d_cand_blocks_); freep(d_cand_count_);
     freep(d_router_raw_); freep(d_router_eids_); freep(d_tetris_eids_); freep(d_router_rw_);
     freep(d_vis_chunk_rows_); freep(d_vis_embed_idx_); freep(d_vis_row_mask_);

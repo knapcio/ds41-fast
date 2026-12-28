@@ -238,6 +238,11 @@ struct alignas(64) DecodeMetaSlab {
     float             sample_temps[kMaxM];
     ds41::runtime::LctxQueryGroups csa2_groups[ds41::runtime::kLctxMaxTiles]; // DS41_CSA2_SHARED_BIGM
     uint64_t          run_key; // DS41_OFFLOAD_ROUTER_PRED_LEARN: router_pred::RunKey of this pass, 0 = no correction
+    // DS41_IDX_SPLIT: this rank's requests for the history search. Positions are 0 on the rows of
+    // other ranks, the groups hold only our rows, and idx_rows lists them in packet order (-1 = none).
+    alignas(64) int32_t idx_positions[kMaxM];
+    alignas(64) ds41::runtime::LctxQueryGroups idx_groups[ds41::runtime::kLctxMaxTiles];
+    alignas(64) int32_t idx_rows[kMaxM];
     alignas(64) ds41::cold_shield::Rows cold_shield; // DS41_TP2_COLD_SHIELD; the GPU lowers `live` during the pass
     alignas(64) int32_t batch_win_prev[kMaxM * ds41::kSwaWindow];
 };
@@ -253,6 +258,9 @@ static_assert(offsetof(DecodeMetaSlab, sample_seeds)   % 64u == 0u, "sample_seed
 static_assert(offsetof(DecodeMetaSlab, sample_pos)     % 64u == 0u, "sample_pos 64B align");
 static_assert(offsetof(DecodeMetaSlab, sample_temps)   % 64u == 0u, "sample_temps 64B align");
 static_assert(offsetof(DecodeMetaSlab, csa2_groups)    % 64u == 0u, "csa2_groups 64B align");
+static_assert(offsetof(DecodeMetaSlab, idx_positions)  % 64u == 0u, "idx_positions 64B align");
+static_assert(offsetof(DecodeMetaSlab, idx_groups)     % 64u == 0u, "idx_groups 64B align");
+static_assert(offsetof(DecodeMetaSlab, idx_rows)       % 64u == 0u, "idx_rows 64B align");
 static_assert(offsetof(DecodeMetaSlab, cold_shield)    % 64u == 0u, "cold_shield 64B align");
 static_assert(offsetof(DecodeMetaSlab, batch_win_prev) % 64u == 0u, "batch_win_prev 64B align");
 

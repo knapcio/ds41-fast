@@ -942,9 +942,10 @@ static __global__ void lctx_select_l20_blocks_kernel(
 
 inline void launch_l20_blocks(const LctxDecodeIndexerWorkspace& ws, const int32_t* positions,
                               int32_t* blocks, int32_t* counts, int M, int layer_id,
-                              int ratio, cudaStream_t stream) {
+                              int ratio, cudaStream_t stream, int split_rows = 0) {
     if (layer_id == kCandidateSourceLayer && blocks && counts && M > 0) {
-        const int splits = std::max(1, std::min(16, 48 / M));
+        // split_rows: rows that do work when the others are trivial (DS41_IDX_SPLIT); sizes the grid only.
+        const int splits = std::max(1, std::min(16, 48 / (split_rows > 0 ? std::min(split_rows, M) : M)));
         lctx_select_l20_blocks_kernel<<<dim3(splits, M), cand::threads, 0, stream>>>(
             ws.d_ord_scores, ws.max_c_len, positions, ratio, blocks, counts,
             ws.d_blk_max, ws.d_hist0, ws.d_out_cnt, splits);
@@ -6675,8 +6676,12 @@ inline void launch_decode_indexer_mxf4_radix(
     bool fork_aware = false, bool cert_prune = false,
     // Device address of the row groups of these M rows, read at replay. Replaces the uniform query
     // groups (tp_world == 1 only).
-    const ds41::runtime::LctxQueryGroups* groups = nullptr
+    const ds41::runtime::LctxQueryGroups* groups = nullptr,
+    // DS41_IDX_SPLIT: rows that do work when the others have trivial positions. Sizes the selection
+    // grids as for that many rows; every row is still covered, and the output does not depend on it.
+    int split_rows = 0
 ) {
+    const int sel_rows = split_rows > 0 ? std::min(split_rows, M) : M;
     const int total_pages = (max_c_len + 63) >> 6;
     const int pages_per_rank = (total_pages + tp_world - 1) / tp_world;
     const int rank_pg0 = tp_rank * pages_per_rank;
@@ -6771,8 +6776,8 @@ inline void launch_decode_indexer_mxf4_radix(
     if (tp_world == 1) {
         if (max_c_len > TOP_K || dyn_graph_tp1) {
             const int sel_splits = dyn_graph_tp1
-                ? std::max(1, std::min(48 / std::max(1, M), 8))
-                : std::max(1, std::min(48 / std::max(1, M), std::max(1, (max_c_len + 4095) / 4096)));
+                ? std::max(1, std::min(48 / std::max(1, sel_rows), 8))
+                : std::max(1, std::min(48 / std::max(1, sel_rows), std::max(1, (max_c_len + 4095) / 4096)));
             lctx_radix_topk_filter_kernel<TOP_K><<<dim3(sel_splits, M), 256, 0, stream>>>(
                 ws.d_ord_scores, ws.d_hist0, positions,
                 out_topk, nullptr, ws.d_out_cnt, ws.d_piv_ord, ws.d_piv_idx, ws.d_piv_cnt, ws.d_hist1,
@@ -6782,7 +6787,7 @@ inline void launch_decode_indexer_mxf4_radix(
                 ws.d_piv_ord, ws.d_piv_idx, ws.d_out_cnt, ws.d_piv_cnt,
                 positions, out_topk, nullptr, out_topk_n, cand_blocks, cand_count,
                 M, max_c_len, layer_id, ratio, score_stride, 0, 1);
-            launch_l20_blocks(ws, positions, cand_blocks, cand_count, M, layer_id, ratio, stream);
+            launch_l20_blocks(ws, positions, cand_blocks, cand_count, M, layer_id, ratio, stream, sel_rows);
         }
     } else {
         if (rank_len > kIndexTopK) {
@@ -6964,13 +6969,14 @@ inline void launch_cand_indexer_mxf4(
     int32_t* out_topk,
     int32_t* out_topk_n,
     int M, int src_idx, int ratio, int max_pages_per_slot,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int split_rows = 0  // DS41_IDX_SPLIT: as in launch_decode_indexer_mxf4_radix
 ) {
     // Each plane needs min(M, radix_rows) * stride_{a,b} words.
     // Reuse it in stream order, including for mixed-length prefill.
     for (int first = 0; first < M; first += cand::radix_rows) {
         const int rows = std::min(cand::radix_rows, M - first);
-        const int splits = std::max(1, std::min(8, 48 / rows));
+        const int splits = std::max(1, std::min(8, 48 / (split_rows > 0 ? std::min(split_rows, rows) : rows)));
         const auto* blocks = cand_blocks + static_cast<size_t>(first) * kCandidateTopKBlocks;
         lctx_csa2_indexer_cand_mxf4_kernel<true><<<dim3(splits, rows), 256, 0, stream>>>(
             iq_packed + first, iw + static_cast<size_t>(first) * kIndexHeads,
