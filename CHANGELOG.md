@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New: `scripts/ds41_fwd.py`, an optional forwarder for the rank-0 loopback port that gives the engine a wait queue. A POST refused because every slot is busy (the 503 is sent before any work is done) is held and retried with backoff until a slot frees, so clients without retry logic wait like on a server with a built-in queue; the re-send can never repeat work. It also answers `/metrics` with the `ds4_*` names sparkDash parses, including the queue depth, listens on the LAN only while the engine is healthy, and gives the port back when it is not. Standard library only; [docs/forwarder.md](docs/forwarder.md) has the details.
+
 - Fixed: on some systems (reported with kernel 7.0 and driver 580) `DS41_PAGE_KINDS` gave up with "not sorted … too few pages are certain", and the start went on without sorted memory. The answers were right, only the speedup was missing. A page that was read a moment ago is faster there, and the sorting checked itself with such pages.
 
 ## v0.20.2 — 2026-12-27
