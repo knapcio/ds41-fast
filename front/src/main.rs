@@ -5025,6 +5025,16 @@ fn chat_stream_end(head: &str, finish_reason: &str, usage: Option<String>) -> St
     format!("data: {{{head},\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish_reason}\"}}]}}\n\n{usage}data: [DONE]\n\n")
 }
 
+/// Anthropic output usage fields. Anthropic has no field for reasoning, so the count of
+/// `/v1/chat/completions` and `/v1/responses` is added as `output_tokens_details.reasoning_tokens`,
+/// as in the responses API; `output_tokens` includes them. Clients ignore fields they do not know.
+fn anthropic_output_usage_fields(completion_tokens: usize, reasoning_tokens: usize) -> String {
+    format!(
+        "\"output_tokens\":{completion_tokens},\"output_tokens_details\":{{\"reasoning_tokens\":{}}}",
+        reasoning_tokens.min(completion_tokens)
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_openai_chat_response_with_stop(
     req_id: u64,
@@ -5144,6 +5154,7 @@ fn format_anthropic_message_response(
         prompt_tokens,
         0,
         completion_tokens,
+        0,
         finish_reason_code,
         parsed,
         None,
@@ -5158,6 +5169,7 @@ fn format_anthropic_message_response_with_stop(
     prompt_tokens: usize,
     cached_tokens: usize,
     completion_tokens: usize,
+    reasoning_tokens: usize,
     finish_reason_code: u8,
     parsed: &dsml_parser::ParsedCompletion,
     matched_stop: Option<&str>,
@@ -5175,6 +5187,7 @@ fn format_anthropic_message_response_with_stop(
     };
     let msg_id = format!("msg_ds41_{req_id}");
     let input_usage = anthropic_input_usage_fields(prompt_tokens, cached_tokens);
+    let output_usage = anthropic_output_usage_fields(completion_tokens, reasoning_tokens);
 
     // Preserve ordered non-reasoning content blocks ([text, tool_use, text]) for Anthropic
     // streaming/non-streaming parity. Fall back when a test constructs ParsedCompletion manually.
@@ -5258,7 +5271,7 @@ fn format_anthropic_message_response_with_stop(
             );
         }
         sse.push_str(&format!(
-            "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}}},\"usage\":{{{input_usage},\"output_tokens\":{completion_tokens}}}}}\n\n"
+            "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}}},\"usage\":{{{input_usage},{output_usage}}}}}\n\n"
         ));
         sse.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
         format!(
@@ -5301,7 +5314,7 @@ fn format_anthropic_message_response_with_stop(
         let resp_body = format!(
             "{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{model_esc}\",\
               \"content\":[{}],\"stop_reason\":\"{stop_reason}\"{stop_seq_field},\
-              \"usage\":{{{input_usage},\"output_tokens\":{completion_tokens}}}}}",
+              \"usage\":{{{input_usage},{output_usage}}}}}",
             content_blocks.join(",")
         );
         format!(
@@ -5986,6 +5999,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         prompt_len,
         cached_prompt_tokens(gen.prefix, prompt_len),
         gen.completion_tokens,
+        gen.reasoning_tokens,
         gen.finish_reason_code,
         &parsed,
         matched_stop.as_deref(),
@@ -6781,6 +6795,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     let mut sse_state = dsml_parser::StreamingDsmlSseState::new(thinking_on, tools_enabled);
     let mut events: Vec<dsml_parser::StreamEvent> = Vec::with_capacity(8);
     let mut completion_tokens: usize = 0;
+    let mut reasoning = ReasoningTokens::new(Some(tokenizer), thinking_on);
     let mut progress_steps: usize = 0;
     let mut open_block = AnthropicOpenBlock::None;
     let mut next_block_idx: usize = 0;
@@ -6828,6 +6843,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
             first_step = Some(Instant::now());
         }
         progress_steps += 1;
+        reasoning.push(&toks);
         let (done_opt, stop_hit) = decode_step_with_stop_filter(
             &toks,
             tokenizer,
@@ -7044,8 +7060,9 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     } else {
         ("max_tokens", String::new())
     };
+    let output_usage = anthropic_output_usage_fields(completion_tokens, reasoning.count);
     let tail = format!(
-        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}}},\"usage\":{{{input_usage},\"output_tokens\":{completion_tokens}}}}}\n\n\
+        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop_reason}\"{stop_seq_field}}},\"usage\":{{{input_usage},{output_usage}}}}}\n\n\
          event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
     );
     let _ = write_sse_frame(tcp, &tail);
@@ -15136,17 +15153,30 @@ sys.stdout.buffer.write(out.tobytes())
 
     /// Usage of a chat request, streamed and not, whose completion arrives `step` tokens at a time
     /// and ends with finish reason `finish`.
-    fn chat_usage(ids: &[i32], step: usize, finish: u8, extra: &str) -> [JsonVal; 2] {
+    fn chat_usage(ids: &[i32], step: usize, finish: u8, extra: &str) -> [JsonVal; 2] { api_usage("chat/completions", ids, step, finish, extra) }
+
+    /// The same for `/v1/messages`.
+    fn messages_usage(ids: &[i32], step: usize, finish: u8, extra: &str) -> [JsonVal; 2] { api_usage("messages", ids, step, finish, extra) }
+
+    fn api_usage(path: &str, ids: &[i32], step: usize, finish: u8, extra: &str) -> [JsonVal; 2] {
         [true, false].map(|stream| {
             let mut chunks: Vec<(Vec<i32>, Option<u8>)> = ids.chunks(step).map(|c| (c.to_vec(), None)).collect();
             chunks.last_mut().unwrap().1 = Some(finish);
             let backend = ScriptedBackend::from_token_chunks(chunks);
+            // Chat streams count tokens only on request; Anthropic's always do.
+            let opts = if path == "messages" { "" } else { r#","stream_options":{"include_usage":true}"# };
             let req = format!(
-                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
-                 {{\"stream\":{stream},\"max_tokens\":512,\"temperature\":0,\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]{extra},\"stream_options\":{{\"include_usage\":true}}}}"
+                "POST /v1/{path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+                 {{\"model\":\"x\",\"stream\":{stream},\"max_tokens\":512,\"temperature\":0,\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]{extra}{opts}}}"
             );
             let mut out = Vec::new();
-            assert!(try_serve_openai_chat_live(&backend, default_fallback_tokenizer(), &req, &mut out, &|| false));
+            let tok = default_fallback_tokenizer();
+            let served = if path == "messages" {
+                try_serve_anthropic_messages_live(&backend, tok, &req, &mut out, &|| false)
+            } else {
+                try_serve_openai_chat_live(&backend, tok, &req, &mut out, &|| false)
+            };
+            assert!(served);
             let raw = String::from_utf8(out).unwrap();
             assert_eq!(raw.contains("text/event-stream"), stream, "{raw}");
             let json = if stream {
@@ -15174,25 +15204,34 @@ sys.stdout.buffer.write(out.tobytes())
         let plan = enc("Plan: zażółć 🚀</think>").len();
         let open = ended("Plan").len();
         let stopped = enc("Plan END</think>ok END").len();
-        // (case, tokens, finish reason, request fields, reasoning tokens, completion tokens)
+        // The same requests in Anthropic's terms, where thinking is off unless asked for.
+        let think = r#","thinking":{"type":"enabled","budget_tokens":256}"#;
+        let anth_tools = format!(r#"{think},"tools":[{{"name":"ls","input_schema":{{"type":"object"}}}}]"#);
+        let anth_stop = format!(r#"{think},"stop_sequences":["END"]"#);
+        // (case, tokens, finish reason, request fields, Anthropic request fields, reasoning tokens, completion tokens)
         let cases = [
-            ("closed", ended("Plan: zażółć 🚀</think>Done"), 1, "", plan, plan + "Done".len() + 1),
-            ("empty reasoning", ended("</think>Done"), 1, "", 1, "Done".len() + 2),
-            ("no answer", ended("Plan</think>"), 1, "", open, open + 1),
-            ("limit inside", enc("Plan"), 2, "", "Plan".len(), "Plan".len()),
-            ("limit at the end marker", enc("Plan</think>"), 2, "", open, open),
-            ("EOS inside", ended("Plan"), 1, "", open, open),
-            ("typed marker", [typed.clone(), ended("ok</think>Done")].concat(), 1, "", typed.len() + 3, typed.len() + 8),
-            ("thinking off", ended("Done"), 1, r#","reasoning_effort":"none""#, 0, "Done".len() + 1),
-            ("stop sequence", ended("Plan END</think>ok END tail"), 1, r#","stop":["END"]"#, enc("Plan END</think>").len(), stopped),
-            ("tool call", ended(call), 1, tools, enc("Look</think>").len(), ended(call).len()),
+            ("closed", ended("Plan: zażółć 🚀</think>Done"), 1, "", think, plan, plan + "Done".len() + 1),
+            ("empty reasoning", ended("</think>Done"), 1, "", think, 1, "Done".len() + 2),
+            ("no answer", ended("Plan</think>"), 1, "", think, open, open + 1),
+            ("limit inside", enc("Plan"), 2, "", think, "Plan".len(), "Plan".len()),
+            ("limit at the end marker", enc("Plan</think>"), 2, "", think, open, open),
+            ("EOS inside", ended("Plan"), 1, "", think, open, open),
+            ("typed marker", [typed.clone(), ended("ok</think>Done")].concat(), 1, "", think, typed.len() + 3, typed.len() + 8),
+            ("thinking off", ended("Done"), 1, r#","reasoning_effort":"none""#, "", 0, "Done".len() + 1),
+            ("stop sequence", ended("Plan END</think>ok END tail"), 1, r#","stop":["END"]"#, &anth_stop, enc("Plan END</think>").len(), stopped),
+            ("tool call", ended(call), 1, tools, &anth_tools, enc("Look</think>").len(), ended(call).len()),
         ];
-        for (name, ids, finish, extra, reasoning, completion) in &cases {
+        for (name, ids, finish, extra, anth_extra, reasoning, completion) in &cases {
             for step in [1, 3, ids.len()] {
                 for usage in chat_usage(ids, step, *finish, extra) {
                     let got = usage_num(&usage, &["completion_tokens_details", "reasoning_tokens"]);
                     assert_eq!(got, *reasoning, "{name}, {step} per step: {}", usage.to_json_string());
                     assert_eq!(usage_num(&usage, &["completion_tokens"]), *completion, "{name}, {step} per step");
+                }
+                for usage in messages_usage(ids, step, *finish, anth_extra) {
+                    let got = usage_num(&usage, &["output_tokens_details", "reasoning_tokens"]);
+                    assert_eq!(got, *reasoning, "messages: {name}, {step} per step: {}", usage.to_json_string());
+                    assert_eq!(usage_num(&usage, &["output_tokens"]), *completion, "messages: {name}, {step} per step");
                 }
             }
         }
