@@ -170,7 +170,7 @@ make -B -j1 lib-cuda \
 
 **Deploy:** either install `build-135/libds41_fast.so` over `~/ds41-run/libds41_fast.so` on all nodes, or point `DS41_LIB` in `cluster.conf` at it.
 
-The `lib-cuda` rule links `libcudart` statically (`--cudart=static`) and emits native `sm_121a` cubins with no embedded PTX so the resulting library runs directly on R595 drivers. At runtime, set `DS41_CUDA_LIB_DIR` in `cluster.conf` to the directory whose `libcublasLt.so.13` you want `dlopen` to resolve: `"$CUDA135/targets/sbsa-linux/lib"` (copied to the same path on all nodes) for `13.11.0.59`, or `/usr/local/cuda-13.0/lib64` for `13.1.1.3`. Ensure no `libcublasLt.so.13` sits beside `libds41_fast.so`. To roll back to the CUDA 13.0 baseline, rebuild into `BUILD=build-130` with the default `CUDA_HOME=/usr/local/cuda` and redeploy `libds41_fast.so`.
+The `lib-cuda` rule links `libcudart` statically (`--cudart=static`) and emits native `sm_121a` cubins with no embedded PTX so the resulting library runs directly on R595 drivers. At runtime, set `DS41_CUDA_LIB_DIR` in `cluster.conf` to the directory whose `libcublasLt.so.13` (and, when vision is enabled, matching `libcublas.so.13`) you want `dlopen` to resolve: `"$CUDA135/targets/sbsa-linux/lib"` (copied to the same path on all nodes) for `13.11.0.59`, or `/usr/local/cuda-13.0/lib64` for `13.1.1.3`. Ensure neither `libcublasLt.so.13` nor `libcublas.so.13` sits beside `libds41_fast.so`. To roll back to the CUDA 13.0 baseline, rebuild into `BUILD=build-130` with the default `CUDA_HOME=/usr/local/cuda` and redeploy `libds41_fast.so`.
 
 <a id="2-pin-the-checkpoint-and-pack-all-four-ranks"></a>
 

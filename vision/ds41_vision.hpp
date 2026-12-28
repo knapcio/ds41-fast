@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 #if defined(__CUDACC__) || defined(DS41_USE_CUDART)
 #include <cuda_bf16.h>
@@ -103,6 +104,29 @@ ds41::vision_tp::VisionWeightLayout detect_pack_vision_layout_metadata(
     const ds41::pack::PackVmmLoader& loader,
     std::string* err_out = nullptr
 );
+
+// Candidate paths for lazy dlopen of libcublas (used by VisionEncoder1214).
+// When cuda_lib_dir (DS41_CUDA_LIB_DIR) is non-empty, strictly pin to that directory
+// so vision never silently mixes a system libcublas.so with a pinned libcublasLt.so.
+inline std::vector<std::string> cublas_library_candidates(const char* cuda_lib_dir) {
+    if (cuda_lib_dir && cuda_lib_dir[0] != '\0') {
+        std::string dir(cuda_lib_dir);
+        while (!dir.empty() && dir.back() == '/') dir.pop_back();
+        return {
+            dir + "/libcublas.so.13",
+            dir + "/libcublas.so.12",
+            dir + "/libcublas.so",
+        };
+    }
+    return {
+        "libcublas.so.13",
+        "libcublas.so.12",
+        "libcublas.so",
+        "/usr/local/cuda/lib64/libcublas.so.13",
+        "/usr/local/cuda/lib64/libcublas.so.12",
+        "/usr/local/cuda/lib64/libcublas.so",
+    };
+}
 
 // Compare a vision pack's checkpoint_sha256 against an LM pack's checkpoint_sha256.
 // Synthetic test packs are rejected unless `allow_synthetic` is explicitly true.

@@ -26,6 +26,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -954,20 +955,22 @@ struct LazyCublasApi {
 
     bool load(std::string* err_out) {
         if (lib) return true;
-        static constexpr const char* kCandidates[] = {
-            "libcublas.so.13",
-            "libcublas.so.12",
-            "libcublas.so",
-            "/usr/local/cuda/lib64/libcublas.so.13",
-            "/usr/local/cuda/lib64/libcublas.so.12",
-            "/usr/local/cuda/lib64/libcublas.so",
-        };
-        for (const char* path : kCandidates) {
-            lib = ::dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+        const char* lib_dir = std::getenv("DS41_CUDA_LIB_DIR");
+        const bool pinned = (lib_dir != nullptr && lib_dir[0] != '\0');
+        const auto cands = cublas_library_candidates(lib_dir);
+        for (const auto& path : cands) {
+            lib = ::dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
             if (lib) break;
         }
         if (!lib) {
             const char* dl = ::dlerror();
+            if (pinned) {
+                return fail_msg(
+                    err_out,
+                    std::string("lazy dlopen(libcublas.so) failed under DS41_CUDA_LIB_DIR='") + lib_dir +
+                        "' (strict pin: place matching libcublas.so.13 alongside libcublasLt.so.13): " +
+                        (dl ? dl : "not found"));
+            }
             return fail_msg(err_out, std::string("lazy dlopen(libcublas.so) failed: ") + (dl ? dl : "not found"));
         }
         create     = reinterpret_cast<FnCreate>(::dlsym(lib, "cublasCreate_v2"));

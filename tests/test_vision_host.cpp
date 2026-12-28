@@ -471,6 +471,39 @@ static void test_narrow_grids_caps_checkpoint_and_agreement() {
     std::printf("[PASS] test_narrow_grids_caps_checkpoint_and_agreement\n");
 }
 
+static void test_cublas_library_candidates_strict_pin() {
+    // Unset or empty DS41_CUDA_LIB_DIR preserves the default search order.
+    const std::vector<std::string> expected_default = {
+        "libcublas.so.13",
+        "libcublas.so.12",
+        "libcublas.so",
+        "/usr/local/cuda/lib64/libcublas.so.13",
+        "/usr/local/cuda/lib64/libcublas.so.12",
+        "/usr/local/cuda/lib64/libcublas.so",
+    };
+    assert(cublas_library_candidates(nullptr) == expected_default);
+    assert(cublas_library_candidates("") == expected_default);
+
+    // Non-empty DS41_CUDA_LIB_DIR strictly pins to that directory with no system fallback.
+    const std::vector<std::string> expected_pinned = {
+        "/opt/cuda-13.5/lib64/libcublas.so.13",
+        "/opt/cuda-13.5/lib64/libcublas.so.12",
+        "/opt/cuda-13.5/lib64/libcublas.so",
+    };
+    assert(cublas_library_candidates("/opt/cuda-13.5/lib64") == expected_pinned);
+    assert(cublas_library_candidates("/opt/cuda-13.5/lib64/") == expected_pinned);
+    assert(cublas_library_candidates("/opt/cuda-13.5/lib64///") == expected_pinned);
+
+    const std::vector<std::string> expected_root = {
+        "/libcublas.so.13",
+        "/libcublas.so.12",
+        "/libcublas.so",
+    };
+    assert(cublas_library_candidates("/") == expected_root);
+
+    std::printf("[PASS] test_cublas_library_candidates_strict_pin\n");
+}
+
 int main() {
     test_grid_planner_1214();
     test_span_validator_and_chunk_injection();
@@ -478,6 +511,7 @@ int main() {
     test_engram_image_boundary_masking();
     test_bias_vl_row_mapping_4000_ced_and_cyclic4();
     test_narrow_grids_caps_checkpoint_and_agreement();
+    test_cublas_library_candidates_strict_pin();
     std::printf("ALL v0.7 Native Vision host tests PASSED!\n");
     return 0;
 }
