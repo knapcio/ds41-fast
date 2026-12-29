@@ -342,6 +342,58 @@ fn tool_round_trip_by_id_equals_sending_everything_and_the_chat_prompt() {
     assert_eq!(b.prompt(1), b.prompt(3));
 }
 
+const NAMESPACES: &str = r#""tools":[{"type":"function","name":"list","parameters":{"type":"object","properties":{}}},{"type":"namespace","name":"goals","description":"Goals of the user.","tools":[{"type":"function","name":"list","description":"List them","parameters":{"type":"object","properties":{}},"strict":false},{"type":"custom","name":"note"}]}]"#;
+
+/// Codex declares most of its tools in namespaces, and finds the tool of a call by `namespace` and `name`.
+#[test]
+fn tools_in_namespaces_round_trip_and_equal_the_chat_prompt() {
+    let calls = "Look.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"goals::list\">\n</｜DSML｜ invoke>\n\
+        <｜DSML｜ invoke name=\"goals::note\">\n<｜DSML｜ parameter name=\"input\" string=\"true\">hi</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n\
+        <｜DSML｜ invoke name=\"list\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    let b = Backend::new(&[(calls, 1), (calls, 1), ("ok</think>Done.", 1), ("ok</think>Done.", 1), ("x", 1), ("x", 1)]);
+    let st = new_store();
+    let first = post(&b, &st, &format!(r#"{{"input":"go",{NAMESPACES}}}"#));
+    let items: Vec<&JsonVal> = output(&first).iter().filter(|i| is_call(text(i, "type"))).collect();
+    let seen: Vec<_> = items.iter().map(|i| (text(i, "type"), str_field(i, "namespace"), text(i, "name"))).collect();
+    let expected = [("function_call", Some("goals"), "list"), ("custom_tool_call", Some("goals"), "note"), ("function_call", None, "list")];
+    assert_eq!(seen, expected);
+    // The declaration is echoed as it came.
+    assert_eq!(first.get("tools").unwrap().as_arr().unwrap()[1].get("tools").unwrap().as_arr().unwrap().len(), 2);
+
+    // A stream names the namespace from the first event of a call on.
+    let events = events(&b, &st, &format!(r#"{{"stream":true,"input":"go",{NAMESPACES}}}"#));
+    for event in ["response.output_item.added", "response.output_item.done"] {
+        let streamed: Vec<_> = events.iter().filter(|(n, _)| n == event).map(|(_, d)| d.get("item").unwrap())
+            .filter(|i| is_call(text(i, "type")))
+            .map(|i| (text(i, "type"), str_field(i, "namespace"), text(i, "name"))).collect();
+        assert_eq!(streamed, expected, "{event}");
+    }
+
+    let outputs: Vec<String> = items.iter().map(|i| format!(
+        r#"{{"type":"{}_output","call_id":"{}","output":"none"}}"#, text(i, "type"), text(i, "call_id"))).collect();
+    let outputs = outputs.join(",");
+    post(&b, &st, &format!(r#"{{"previous_response_id":"{}","input":[{outputs}],{NAMESPACES}}}"#, text(&first, "id")));
+    let sent = raw_items(output(&first));
+    post(&b, &st, &format!(r#"{{"input":[{{"role":"user","content":"go"}},{sent},{outputs}],{NAMESPACES}}}"#));
+    assert_eq!(b.prompt(2), b.prompt(3), "by ID and as a whole");
+
+    let chat = r#"{"messages":[{"role":"user","content":"go"},
+        {"role":"assistant","reasoning_content":"Look.","content":"","tool_calls":[
+          {"id":"1","type":"function","function":{"name":"list","namespace":"goals","arguments":"{}"}},
+          {"id":"2","type":"function","function":{"name":"note","namespace":"goals","arguments":{"input":"hi"}}},
+          {"id":"3","type":"function","function":{"name":"list","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"1","content":"none"},{"role":"tool","tool_call_id":"2","content":"none"},{"role":"tool","tool_call_id":"3","content":"none"}],
+        "tools":[{"type":"function","function":{"name":"list","parameters":{"type":"object","properties":{}}}},
+        {"type":"function","function":{"name":"list","description":"List them","parameters":{"type":"object","properties":{}},"namespace":{"name":"goals","description":"Goals of the user."}}},
+        {"type":"function","function":{"name":"note","parameters":{"type":"object","properties":{"input":{"type":"string","description":"Raw tool input"}},"required":["input"]},"namespace":{"name":"goals","description":"Goals of the user."}}}]}"#;
+    let reply = crate::handle_chat_completions(&b, tokenizer(), chat, &|| false);
+    assert!(reply.contains("200 OK"), "{reply}");
+    assert_eq!(b.prompt(2), b.prompt(4), "the chat API");
+
+    // A named choice goes by both fields too.
+    post(&b, &st, &format!(r#"{{"input":"go","tool_choice":{{"type":"custom","namespace":"goals","name":"note"}},{NAMESPACES}}}"#));
+}
+
 #[test]
 fn branches_from_one_parent_are_independent_and_outlive_it() {
     let b = Backend::new(&[("r</think>root", 1), ("a</think>left", 1), ("b</think>right", 1), ("c</think>more", 1), ("", 1)]);
@@ -437,6 +489,14 @@ fn unsupported_parameters_are_rejected_by_name() {
         (r#""tools":[{"type":"web_search"}]"#, "tools[0].type"),
         (r#""tools":[{"type":"function","name":"f","defer_loading":true}]"#, "tools[0].defer_loading"),
         (r#""tools":[{"type":"function","name":"f"},{"type":"custom","name":"f"}]"#, "tools[1].name"),
+        (r#""tools":[{"type":"namespace","tools":[]}]"#, "tools[0].name"),
+        (r#""tools":[{"type":"namespace","name":"n"}]"#, "tools[0].tools"),
+        (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"web_search"}]}]"#, "tools[0].tools[0].type"),
+        (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"namespace","name":"m","tools":[]}]}]"#, "tools[0].tools[0].type"),
+        (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"function","name":"f"},{"type":"custom","name":"f"}]}]"#, "tools[0].tools[1].name"),
+        (r#""tools":[{"type":"function","name":"n::f"},{"type":"namespace","name":"n","tools":[{"type":"function","name":"f"}]}]"#, "tools[1].tools[0].name"),
+        (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"function","name":"f"}]}],"tool_choice":{"type":"function","name":"f"}"#, "tool_choice"),
+        (r#""input":[{"type":"function_call","call_id":"c","namespace":7,"name":"f","arguments":"{}"}]"#, "input[0].namespace"),
         (r#""tool_choice":"required""#, "tools"),
         (r#""tool_choice":{"type":"function","name":"f"}"#, "tool_choice"),
         (r#""tool_choice":{"type":"allowed_tools","mode":"auto","tools":[]}"#, "tool_choice"),

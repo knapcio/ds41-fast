@@ -120,6 +120,8 @@ struct Request {
     store: bool,
     parallel_tool_calls: bool,
     custom_tools: HashSet<String>,
+    /// The tools that were declared in a namespace, as `namespace::name`.
+    namespaced_tools: HashSet<String>,
     metadata: JsonVal,
     effort: Option<String>,
     tools: JsonVal,
@@ -170,6 +172,7 @@ fn parse_request(root: JsonVal, store_enabled: bool) -> Result<Request, String> 
         store: store_enabled,
         parallel_tool_calls: true,
         custom_tools: HashSet::new(),
+        namespaced_tools: HashSet::new(),
         metadata: JsonVal::Obj(Vec::new()),
         effort: None,
         tools: JsonVal::Arr(Vec::new()),
@@ -331,73 +334,117 @@ fn parse_request(root: JsonVal, store_enabled: bool) -> Result<Request, String> 
     Ok(r)
 }
 
+/// One `function` or `custom` tool in chat form. `namespace` has the name and the description of the one it is in.
+fn parse_tool(
+    r: &mut Request,
+    names: &mut HashSet<String>,
+    tool: &mut JsonVal,
+    path: &str,
+    namespace: Option<&JsonVal>,
+) -> Result<JsonVal, String> {
+    let kind = str_field(tool, "type").unwrap_or("").to_string();
+    let custom = match kind.as_str() {
+        "function" => false,
+        "custom" => true,
+        _ => {
+            let message = format!("Tool type '{kind}' is not supported; only 'function' and 'custom' tools, run by the client, and namespaces of them are");
+            return Err(unsupported(&format!("{path}.type"), &message));
+        }
+    };
+    let name = str_field(tool, "name").filter(|n| !n.is_empty()).map(str::to_string);
+    let Some(name) = name else {
+        return Err(invalid(&format!("{path}.name"), "Expected a non-empty string"));
+    };
+    let full = full_name(path, &name, namespace.and_then(|n| n.get("name")))?;
+    if !names.insert(full.clone()) {
+        return Err(invalid(&format!("{path}.name"), &format!("Duplicate tool name '{full}'")));
+    }
+    if namespace.is_some() {
+        r.namespaced_tools.insert(full.clone());
+    }
+    let mut description = field(tool, "description").cloned();
+    let parameters = if custom {
+        only_fields(path, tool, &["type", "name", "description", "format"])?;
+        if let Some(format) = field(tool, "format").filter(|f| str_field(f, "type") != Some("text")) {
+            // Grammars are shown to the model, not enforced.
+            let (Some("grammar"), Some(syntax), Some(definition)) =
+                (str_field(format, "type"), str_field(format, "syntax"), str_field(format, "definition"))
+            else {
+                return Err(invalid(&format!("{path}.format"), "Expected type 'text', or 'grammar' with syntax and definition"));
+            };
+            let mut text = description.as_ref().and_then(JsonVal::as_str).unwrap_or("").to_string();
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            let _ = write!(text, "The input must match this {syntax} grammar:\n{definition}");
+            description = Some(s(text));
+            r.advisory.push(format!("{path}.format"));
+        }
+        r.custom_tools.insert(full);
+        let input = obj([("type", s("string")), ("description", s("Raw tool input"))]);
+        Some(obj([
+            ("type", s("object")),
+            ("properties", obj([("input", input)])),
+            ("required", JsonVal::Arr(vec![s("input")])),
+        ]))
+    } else {
+        only_fields(path, tool, &["type", "name", "description", "parameters", "strict"])?;
+        if let JsonVal::Obj(entries) = &mut *tool {
+            let strict = entries.iter().any(|(k, v)| k == "strict" && matches!(v, JsonVal::Bool(true)));
+            if strict {
+                r.ignored.push(format!("{path}.strict"));
+            }
+            entries.retain(|(k, _)| k != "strict");
+            entries.push(("strict".to_string(), JsonVal::Bool(false)));
+        }
+        field(tool, "parameters").cloned()
+    };
+    let mut function = vec![("name".to_string(), s(name))];
+    function.extend(description.map(|d| ("description".to_string(), d)));
+    function.extend(parameters.map(|p| ("parameters".to_string(), p)));
+    function.extend(namespace.map(|n| ("namespace".to_string(), n.clone())));
+    Ok(obj([("type", s("function")), ("function", JsonVal::Obj(function))]))
+}
+
+/// The name the model knows a tool by: `namespace::name`, as in the chat API, or the plain name without a namespace.
+fn full_name(path: &str, name: &str, namespace: Option<&JsonVal>) -> Result<String, String> {
+    let Some(namespace) = namespace else { return Ok(name.to_string()) };
+    if namespace.as_str().is_none_or(str::is_empty) {
+        return Err(invalid(&format!("{path}.namespace"), "Expected a non-empty string"));
+    }
+    crate::qualified_tool_name(name, Some(namespace)).map_err(|e| invalid(&format!("{path}.name"), &e))
+}
+
 /// Convert Responses tools and tool_choice to chat form and build the tools echoed to the client.
 fn parse_tools(r: &mut Request, chat: &mut Vec<(String, JsonVal)>) -> Result<(), String> {
-    let JsonVal::Arr(tools) = &mut r.tools else {
+    let mut tools = std::mem::replace(&mut r.tools, JsonVal::Null);
+    let JsonVal::Arr(entries) = &mut tools else {
         return Err(invalid("tools", "Expected an array"));
     };
     let mut names = HashSet::new();
-    let mut chat_tools = Vec::with_capacity(tools.len());
-    for (i, tool) in tools.iter_mut().enumerate() {
+    let mut chat_tools = Vec::with_capacity(entries.len());
+    for (i, tool) in entries.iter_mut().enumerate() {
         let path = format!("tools[{i}]");
-        let kind = str_field(tool, "type").unwrap_or("").to_string();
-        let custom = match kind.as_str() {
-            "function" => false,
-            "custom" => true,
-            _ => {
-                let message = format!("Tool type '{kind}' is not supported; only 'function' and 'custom' tools, run by the client, are");
-                return Err(unsupported(&format!("{path}.type"), &message));
-            }
-        };
-        let name = str_field(tool, "name").filter(|n| !n.is_empty()).map(str::to_string);
-        let Some(name) = name else {
+        if str_field(tool, "type") != Some("namespace") {
+            chat_tools.push(parse_tool(r, &mut names, tool, &path, None)?);
+            continue;
+        }
+        only_fields(&path, tool, &["type", "name", "description", "tools"])?;
+        let Some(name) = str_field(tool, "name").filter(|n| !n.is_empty()) else {
             return Err(invalid(&format!("{path}.name"), "Expected a non-empty string"));
         };
-        if !names.insert(name.clone()) {
-            return Err(invalid(&format!("{path}.name"), &format!("Duplicate tool name '{name}'")));
-        }
-        let mut description = field(tool, "description").cloned();
-        let parameters = if custom {
-            only_fields(&path, tool, &["type", "name", "description", "format"])?;
-            if let Some(format) = field(tool, "format").filter(|f| str_field(f, "type") != Some("text")) {
-                // Grammars are shown to the model, not enforced.
-                let (Some("grammar"), Some(syntax), Some(definition)) =
-                    (str_field(format, "type"), str_field(format, "syntax"), str_field(format, "definition"))
-                else {
-                    return Err(invalid(&format!("{path}.format"), "Expected type 'text', or 'grammar' with syntax and definition"));
-                };
-                let mut text = description.as_ref().and_then(JsonVal::as_str).unwrap_or("").to_string();
-                if !text.is_empty() {
-                    text.push_str("\n\n");
-                }
-                let _ = write!(text, "The input must match this {syntax} grammar:\n{definition}");
-                description = Some(s(text));
-                r.advisory.push(format!("{path}.format"));
-            }
-            r.custom_tools.insert(name.clone());
-            let input = obj([("type", s("string")), ("description", s("Raw tool input"))]);
-            Some(obj([
-                ("type", s("object")),
-                ("properties", obj([("input", input)])),
-                ("required", JsonVal::Arr(vec![s("input")])),
-            ]))
-        } else {
-            only_fields(&path, tool, &["type", "name", "description", "parameters", "strict"])?;
-            if let JsonVal::Obj(entries) = &mut *tool {
-                let strict = entries.iter().any(|(k, v)| k == "strict" && matches!(v, JsonVal::Bool(true)));
-                if strict {
-                    r.ignored.push(format!("{path}.strict"));
-                }
-                entries.retain(|(k, _)| k != "strict");
-                entries.push(("strict".to_string(), JsonVal::Bool(false)));
-            }
-            field(tool, "parameters").cloned()
+        let mut namespace = vec![("name".to_string(), s(name))];
+        namespace.extend(field(tool, "description").map(|d| ("description".to_string(), d.clone())));
+        let namespace = JsonVal::Obj(namespace);
+        let JsonVal::Obj(fields) = tool else { unreachable!("it has a type") };
+        let Some((_, JsonVal::Arr(inner))) = fields.iter_mut().find(|(k, _)| k == "tools") else {
+            return Err(invalid(&format!("{path}.tools"), "Expected an array"));
         };
-        let mut function = vec![("name".to_string(), s(name))];
-        function.extend(description.map(|d| ("description".to_string(), d)));
-        function.extend(parameters.map(|p| ("parameters".to_string(), p)));
-        chat_tools.push(obj([("type", s("function")), ("function", JsonVal::Obj(function))]));
+        for (j, tool) in inner.iter_mut().enumerate() {
+            chat_tools.push(parse_tool(r, &mut names, tool, &format!("{path}.tools[{j}]"), Some(&namespace))?);
+        }
     }
+    r.tools = tools;
 
     let choice = match &r.tool_choice {
         JsonVal::Str(c) if matches!(c.as_str(), "auto" | "none" | "required") => {
@@ -423,8 +470,8 @@ fn parse_tools(r: &mut Request, chat: &mut Vec<(String, JsonVal)>) -> Result<(),
                     "named tool_choice conflicts with constrained text.format (json_schema / json_object)",
                 ));
             }
-            let name = str_field(choice, "name").unwrap_or("");
-            if !names.contains(name) || r.custom_tools.contains(name) != (kind == "custom") {
+            let name = full_name("tool_choice", str_field(choice, "name").unwrap_or(""), field(choice, "namespace"))?;
+            if !names.contains(&name) || r.custom_tools.contains(&name) != (kind == "custom") {
                 return Err(invalid("tool_choice", &format!("Tool choice '{name}' does not match a declared {kind} tool")));
             }
             r.advisory.push("tool_choice".to_string());
@@ -579,9 +626,7 @@ impl<'a> Conversation<'a> {
                 let Some(name) = str_field(item, "name").filter(|n| !n.is_empty()) else {
                     return Err(invalid(&format!("{path}.name"), "Expected a non-empty string"));
                 };
-                if field(item, "namespace").is_some() {
-                    return Err(unsupported(&format!("{path}.namespace"), "Tool namespaces are not supported"));
-                }
+                let name = full_name(path, name, field(item, "namespace"))?;
                 let params = if kind == "custom_tool_call" {
                     let input = str_field(item, "input").ok_or_else(|| invalid(&format!("{path}.input"), "Expected a string"))?;
                     vec![ToolParam { name: "input".to_string(), is_string: true, value: input.to_string() }]
@@ -592,7 +637,7 @@ impl<'a> Conversation<'a> {
                 };
                 let id = str_field(item, "call_id").unwrap_or("").to_string();
                 let turn = self.turn();
-                let call = ToolCall { name: name.to_string(), params };
+                let call = ToolCall { name, params };
                 let bytes = call.bytes() + 2 * size_of::<String>() + id.capacity();
                 turn.tool_calls.push(call);
                 turn.tool_call_ids.push(id);
@@ -757,9 +802,9 @@ impl Envelope {
         })
     }
 
-    /// What stays in memory until the answer is complete, with the names of the custom tools.
-    fn kept_bytes(&self, custom_tools: &HashSet<String>) -> usize {
-        let names = self.ignored.iter().chain(&self.advisory).chain(custom_tools);
+    /// What stays in memory until the answer is complete, with the names of the custom tools and those in namespaces.
+    fn kept_bytes(&self, custom_tools: &HashSet<String>, namespaced_tools: &HashSet<String>) -> usize {
+        let names = self.ignored.iter().chain(&self.advisory).chain(custom_tools).chain(namespaced_tools);
         self.fixed.capacity() + names.map(|n| std::mem::size_of::<String>() + n.capacity()).sum::<usize>()
     }
 
@@ -846,6 +891,8 @@ enum Open {
 
 struct OpenCall {
     call_id: String,
+    /// Its field in the item, if the tool was declared in one.
+    namespace: Option<String>,
     name: String,
     custom: bool,
     /// Argument JSON so far.
@@ -896,6 +943,7 @@ struct Output {
     id_seed: String,
     next_id: u32,
     custom_tools: HashSet<String>,
+    namespaced_tools: HashSet<String>,
     /// Stop after the first complete call (`parallel_tool_calls: false`).
     single_call: bool,
     items: Vec<JsonVal>,
@@ -913,6 +961,7 @@ impl Output {
             id_seed: random_hex()?,
             next_id: 0,
             custom_tools: r.custom_tools.clone(),
+            namespaced_tools: r.namespaced_tools.clone(),
             single_call: !r.parallel_tool_calls,
             items: Vec::new(),
             open: None,
@@ -960,6 +1009,9 @@ impl Output {
         let id = self.new_id(prefix);
         let mut fields = vec![("id".to_string(), s(&*id)), ("status".to_string(), s("in_progress"))];
         fields.extend(id_fields.into_iter().map(|(k, v)| (k.to_string(), v)));
+        if let Open::Call(OpenCall { namespace: Some(namespace), .. }) = &item {
+            fields.push(("namespace".to_string(), s(&**namespace)));
+        }
         self.item_event("response.output_item.added", &JsonVal::Obj(fields));
         let part = match &item {
             Open::Reasoning(_) => Some("{\"type\":\"reasoning_text\",\"text\":\"\"}"),
@@ -1051,7 +1103,12 @@ impl Output {
                 self.close_text("completed");
                 let custom = self.custom_tools.contains(&name);
                 let call_id = self.new_id("call");
-                let call = OpenCall { call_id, name, custom, args: String::new(), sent: String::new(), cursor: 0 };
+                let parts = name.split_once("::").filter(|_| self.namespaced_tools.contains(&name));
+                let (namespace, name) = match parts {
+                    Some((namespace, bare)) => (Some(namespace.to_string()), bare.to_string()),
+                    None => (None, name),
+                };
+                let call = OpenCall { call_id, namespace, name, custom, args: String::new(), sent: String::new(), cursor: 0 };
                 self.start(Open::Call(call));
             }
             StreamEvent::ToolArgsDelta { json_delta, .. } => {
@@ -1083,14 +1140,18 @@ impl Output {
             return;
         };
         let common = |kind: &str, key: &'static str, value: String| {
-            obj([
+            let mut item = obj([
                 ("id", s(&*id)),
                 ("type", s(kind)),
                 ("status", s("completed")),
                 ("call_id", s(&*call.call_id)),
                 ("name", s(&*call.name)),
                 (key, s(value)),
-            ])
+            ]);
+            if let (JsonVal::Obj(fields), Some(namespace)) = (&mut item, &call.namespace) {
+                fields.push(("namespace".to_string(), s(&**namespace)));
+            }
+            item
         };
         let item = if call.custom {
             // The model may use another argument shape; pass it on as JSON text.
@@ -1389,9 +1450,9 @@ fn create<B: EngineBackend>(
     }
     // Half as much more: small strings take more than their size.
     let input = items.capacity() * size_of::<JsonVal>() + items.iter().map(heap_bytes).sum::<usize>();
-    crate::waitlist::also_holds(input + input / 2 + envelope.kept_bytes(&out.custom_tools));
+    crate::waitlist::also_holds(input + input / 2 + envelope.kept_bytes(&out.custom_tools, &out.namespaced_tools));
     // Held until the end: the last event has the envelope, too.
-    let _kept_envelope = kept_fields.resize_kept(above_free_part(envelope.kept_bytes(&out.custom_tools)))
+    let _kept_envelope = kept_fields.resize_kept(above_free_part(envelope.kept_bytes(&out.custom_tools, &out.namespaced_tools)))
         .map_err(|e| error("503 Service Unavailable", "server_error", None, None, &e))?;
     let mut stream = match backend.submit_request_full_cancellable(
         &params,
