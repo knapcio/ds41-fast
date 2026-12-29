@@ -570,7 +570,7 @@ As in the OpenAI API, `instructions`, `tools` and `reasoning` apply to one reque
 - **Reasoning** is the full trace, as `reasoning_text` content. The server does not write summaries. Reasoning in the history is kept in the prompt on every later turn; a client that drops `content` from the `reasoning` items it sends back loses it, while `previous_response_id` keeps it.
 - **Effort:** `none` turns thinking off; `minimal` and `low` map to 50, `medium`, `high` and `xhigh` to 75, `max` to 100. An integer from 0 to 100 also works. The default is 75.
 - **Tool calls** stream as they are generated. A call cut off by the token limit or by an engine failure gets no `done` event, is left out of `output` and is not stored. A malformed call ends the response with `response.failed`. Run a tool only after its `response.output_item.done`.
-- **Tool namespaces**, which Codex uses for most of its tools: a tool of type `namespace` holds `function` and `custom` tools. The model sees them as `namespace::name`, as on `/v1/chat/completions`, and a call has the two in its fields `namespace` and `name`. Send both back with the call.
+- **Tool namespaces**, in which some coding agents declare most of their tools: a tool of type `namespace` holds `function` and `custom` tools. The model sees them as `namespace::name`, as on `/v1/chat/completions`, and a call has the two in its fields `namespace` and `name`. Send both back with the call.
 - **`parallel_tool_calls: false`** is enforced: generation stops after the first complete call.
 - **Usage** reports `input_tokens_details.cached_tokens` and `output_tokens_details.reasoning_tokens` (tokens up to and including `</think>`).
 - **`seed`** is accepted as an extension.

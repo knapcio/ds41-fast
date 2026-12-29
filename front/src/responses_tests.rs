@@ -344,7 +344,7 @@ fn tool_round_trip_by_id_equals_sending_everything_and_the_chat_prompt() {
 
 const NAMESPACES: &str = r#""tools":[{"type":"function","name":"list","parameters":{"type":"object","properties":{}}},{"type":"namespace","name":"goals","description":"Goals of the user.","tools":[{"type":"function","name":"list","description":"List them","parameters":{"type":"object","properties":{}},"strict":false},{"type":"custom","name":"note"}]}]"#;
 
-/// Codex declares most of its tools in namespaces, and finds the tool of a call by `namespace` and `name`.
+/// Some coding agents declare most of their tools in namespaces, and find the tool of a call by `namespace` and `name`.
 #[test]
 fn tools_in_namespaces_round_trip_and_equal_the_chat_prompt() {
     let calls = "Look.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"goals::list\">\n</｜DSML｜ invoke>\n\
