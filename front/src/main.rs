@@ -1540,6 +1540,13 @@ fn anthropic_invalid_error(message: &str) -> String {
     http_json_error("400 Bad Request", &body)
 }
 
+/// In the words of Anthropic's API: clients such as Claude Code find this error by its text, and then shorten the
+/// conversation. One token of the context stays for the answer.
+fn anthropic_prompt_too_long(prompt_len: usize, max_model_len: usize) -> String {
+    let limit = max_model_len.saturating_sub(1);
+    anthropic_invalid_error(&format!("prompt is too long: {prompt_len} tokens > {limit} maximum"))
+}
+
 /// The answer when the images of a request cannot be taken: 529 if other requests hold the memory, otherwise 400.
 fn image_error_anthropic(err: &str) -> String {
     if !vision::is_overload(err) {
@@ -5945,7 +5952,7 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
     let prompt_len = prompt_ids.len();
     let remaining = backend.max_model_len().saturating_sub(prompt_len);
     if remaining == 0 {
-        return anthropic_invalid_error("prompt exceeds max_model_len");
+        return anthropic_prompt_too_long(prompt_len, backend.max_model_len());
     }
     if (params.max_tokens as usize) > remaining {
         params.max_tokens = remaining.min(MAX_TOKENS_CAP as usize) as i32;
@@ -6741,7 +6748,7 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
     let prompt_len = prompt_ids.len();
     let remaining = backend.max_model_len().saturating_sub(prompt_len);
     if remaining == 0 {
-        let resp = anthropic_invalid_error("prompt exceeds max_model_len");
+        let resp = anthropic_prompt_too_long(prompt_len, backend.max_model_len());
         let _ = tcp.write_all(resp.as_bytes());
         return;
     }
@@ -9387,6 +9394,31 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             let expected = encode(&body.replace("developer", "system"), thinking);
             assert_eq!(actual.segments(), expected.segments());
             assert!(!actual.text.contains("billing-header"));
+        }
+    }
+
+    #[test]
+    fn anthropic_long_prompts_get_the_message_that_clients_know() {
+        let cfg = ffi::EngineLoadConfig { max_model_len: 32, ..Default::default() };
+        let engine = ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap();
+        let tok = default_fallback_tokenizer();
+        for stream in [false, true] {
+            let words = "hello ".repeat(100);
+            let body = format!(r#"{{"max_tokens":4,"stream":{stream},"messages":[{{"role":"user","content":"{words}"}}]}}"#);
+            let mut live = Vec::new();
+            assert!(try_serve_anthropic_messages_live(&engine, tok, &http_post("/v1/messages", &body), &mut live, &|| false) || !stream);
+            for reply in [handle_anthropic_messages(&engine, tok, &body, &|| false), String::from_utf8(live).unwrap()] {
+                if reply.is_empty() {
+                    continue; // the live path leaves requests without a stream to the other one
+                }
+                assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+                let error = parse_json(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+                let error = error.get("error").unwrap();
+                assert_eq!(error.get("type").unwrap().as_str(), Some("invalid_request_error"));
+                let message = error.get("message").unwrap().as_str().unwrap();
+                let tokens = message.strip_prefix("prompt is too long: ").and_then(|m| m.strip_suffix(" tokens > 31 maximum"));
+                assert!(tokens.is_some_and(|n| n.parse::<usize>().unwrap() > 31), "{message}");
+            }
         }
     }
 
