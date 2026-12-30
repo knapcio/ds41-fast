@@ -80,7 +80,7 @@ uint64_t Ds41Tp4Runtime::prefill_w2_startup_digest(uint64_t h) const noexcept {
     if (dspark_cfg_.decode_fused) transport_flags |= 1ULL << 28;
     if (env_defer_dspark_seed()) transport_flags |= 1ULL << 29;
     if (dspark_cfg_.mtp2_demand_prune) transport_flags |= 1ULL << 30;
-    if (ds41::dspark_diet_p20a::env_dspark_mk_shortlist_1ag()) transport_flags |= 1ULL << 31;
+    // bit 31 reserved
     if (dspark_cfg_.direct_mr) transport_flags |= 1ULL << 32;
     if (dspark_cfg_.dense_fp4) transport_flags |= 1ULL << 33;
     if (env_dspark_int8_head()) transport_flags |= 1ULL << 34;
@@ -2273,11 +2273,9 @@ bool Ds41Tp4Runtime::init(
                     eff_mk_h, hw_boot.rows, weights_->head_vocab_offset(), &p20a_err);
                 dspark_mk_int8_ready_ = mk_ready;
                 const bool g1ag_want = tp_policy_.gumbel_1ag && ds41::gumbel_1ag::enabled();
-                const bool sl1ag_want = tp_policy_.shortlist_1ag && ds41::dspark_diet_p20a::env_dspark_mk_shortlist_1ag();
-                const bool sl_ready = mk_ready && (g1ag_want || sl1ag_want) &&
+                const bool sl_ready = mk_ready && g1ag_want &&
                     ensure_dspark_shortlist_scratch(kMaxSpecK, &p20a_err);
                 gumbel_1ag_ready_ = sl_ready && g1ag_want;
-                dspark_mk_shortlist_1ag_ready_ = sl_ready && sl1ag_want;
             }
         }
         if (!init_draft_vocab(err_out)) {
@@ -5199,7 +5197,6 @@ void Ds41Tp4Runtime::destroy() {
         dspark_sl_cap_k_ = 0;
         gumbel_1ag_ready_ = false;
         dspark_mk_int8_ready_ = false;
-        dspark_mk_shortlist_1ag_ready_ = false;
         if (!preserve_gpu_bufs) release_dspark_dense_fp4();
         freep(dspark_svd_scratch_.d_z_f32);
         freep(dspark_svd_scratch_.d_z_q);

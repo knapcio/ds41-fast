@@ -308,7 +308,6 @@ struct RuntimeCollectiveAgreeConfig {
     bool dspark_mtp2_demand_prune_on = true;
     int32_t dspark_mk_int8_tristate = -1; // -1=unset, 0=off, 1=explicit on
     bool dspark_mk_int8_ready = false;
-    bool dspark_mk_shortlist_1ag_ready = false;
     bool dspark_direct_mr_on = true;
     bool dspark_dense_fp4_want = false;
     bool dspark_dense_fp4_ready = false;
@@ -338,7 +337,7 @@ inline uint64_t fold_runtime_collective_agreement(
         (cfg.dspark_graph_on ? (1u << 3) : 0u) |
         (cfg.dspark_ring_graph_on ? (1u << 4) : 0u) |
         (cfg.dspark_mtp2_demand_prune_on ? (1u << 5) : 0u) |
-        (cfg.dspark_mk_shortlist_1ag_ready ? (1u << 6) : 0u) |
+        /* bit 6 reserved */
         (cfg.dspark_dense_fp4_want ? (1u << 7) : 0u) |
         (cfg.dspark_dense_fp4_ready ? (1u << 8) : 0u) |
         (cfg.dspark_direct_mr_on ? (1u << 9) : 0u) |

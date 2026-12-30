@@ -3,7 +3,7 @@
 // ============================================================================
 // include/ds41_dspark_diet.hpp — DSpark Diet Policy, Env Gates,
 //   MSE-Optimal FP8->MXFP4 Weight Quantizer, Per-Row Symmetric INT8 Markov-256
-//   Quantizer, Direct-MR Body Gating, and 1-AllGather Shortlist Host Reference
+//   Quantizer, and Direct-MR Body Gating
 //
 // Strictly 100% lossless (`TVD = 0.0`, `BINV = 1`):
 //   - Target verification (BlockVerify / Shared-Gumbel) guarantees exact target
@@ -17,16 +17,13 @@
 //                     `draft_logits_out`; still disabled when `p19c_online_moments`
 //                     requires raw BF16 `M_v`)
 //            =0    -> OFF everywhere
-//       2. `DS41_DSPARK_MK_SHORTLIST_1AG`:
-//            default OFF (`0`), opt-in (`1`) for Gumbel-free (`gcouple <= 0`)
-//            TP4 ring mode (`B = 1`), deleting 4 of 5 serial RoCE barriers via
-//            1x Top-128/rank AllGather + 0-barrier GPU rollout.
-//       3. `DS41_DSPARK_DENSE_FP4`:
-//            default ON (`1`). Quantizes DSpark's own 3-layer body dense weights
-//            (`wq_a/wkv/wq_b/wo_a/wo_b/shared_w1/w3/w2`) + prologue `main_proj`
-//            on load from FP8 -> Blackwell MXFP4 (`E2M1` + per-32 `UE8M0`),
-//            halving 146 MB -> ~75 MB/rank while keeping target weights untouched.
-//       4. `DS41_DSPARK_DIRECT_MR`:
+//       2. `DS41_DSPARK_DENSE_FP4`:
+//            default OFF (`0`), opt-in (`1`). Quantizes DSpark's own 3-layer
+//            body dense weights (`wq_a/wkv/wq_b/wo_a/wo_b/shared_w1/w3/w2`) +
+//            prologue `main_proj` on load from FP8 -> Blackwell MXFP4
+//            (`E2M1` + per-32 `UE8M0`), halving 146 MB -> ~75 MB/rank while
+//            keeping target weights untouched.
+//       3. `DS41_DSPARK_DIRECT_MR`:
 //            default ON (`1`) when ring Direct-MR is active. Wires Direct-MR QKV
 //            AllGather + Direct-MR 1-Wave `wo_b` and MoE W2 into
 //            `run_dspark_body_eager` (0-ULP bit-exact to legacy staging!).
@@ -86,40 +83,10 @@ inline bool should_use_dspark_mk_int8(
     return !save_draft_logits;
 }
 
-// Opt 1: 1-AllGather Shortlist Rollout (opt-in default 0)
-inline constexpr int kShortlistTopS       = 128; // Top-128 per rank -> 512 global candidates/step
+// Shortlist packet geometry shared with DS41_DSPARK_GUMBEL_1AG and scratch sizing
+inline constexpr int kShortlistTopS       = 128; // Max candidates per rank slot in scratch buffer
 inline constexpr int kShortlistMaxDim     = 256; // D_mk == 256
 inline constexpr int kShortlistMaxDepth   = 8;   // K <= 8
-
-inline bool env_dspark_mk_shortlist_1ag() noexcept {
-    return env_bool_default("DS41_DSPARK_MK_SHORTLIST_1AG", false);
-}
-
-inline bool can_use_dspark_mk_shortlist_1ag(
-    bool env_enabled,
-    bool save_draft_logits,
-    bool use_gumbel_top8,
-    bool use_causal_refiner,
-    bool p19c_any_eff,
-    bool hfd_active,
-    bool use_fused_markov_argmax_eff,
-    bool tp4_ring_mode,
-    double gcouple,
-    int B,
-    int K,
-    int D_mk,
-    int V_local
-) noexcept {
-    if (!env_enabled) return false;
-    if (save_draft_logits || use_gumbel_top8 || use_causal_refiner || p19c_any_eff || hfd_active) {
-        return false;
-    }
-    if (!use_fused_markov_argmax_eff || !tp4_ring_mode) return false;
-    if (gcouple > 0.0) return false;
-    if (B != 1 || K < 2 || K > kShortlistMaxDepth) return false;
-    if (D_mk != kShortlistMaxDim || V_local < kShortlistTopS) return false;
-    return true;
-}
 
 // Opt 2: On-Load MXFP4 Quantization of DSpark 3-Layer Body Dense Weights + Prologue `main_proj`
 // Default OFF (`0`): live 4-Spark A/B verified MXFP4 on 3L dense projections loses -0.70 acc/step
@@ -416,55 +383,6 @@ inline void dequantize_mxfp4_matrix_host(
                 dst[2 * i + 1] = ds41::decode_fp4_e2m1_nibble((p[i] >> 4) & 0xFu) * s;
             }
         }
-    }
-}
-
-// Host reference 1-AllGather shortlist rollout (greedy GCOUPLE=0):
-// Given gathered `[world_size, K, S]` `ShortlistCandI8` candidates and `mk_embed [V_emb, 256]`,
-// performs the exact K-step deterministic rollout with canonical tie-breaking.
-inline void shortlist_1ag_rollout_host_ref(
-    const ShortlistCandI8* gathered, // [world_size, K, S]
-    const float* mk_embed_f32,       // [V_emb, 256]
-    int V_emb,
-    int32_t init_prev_tok,
-    int world_size,
-    int K,
-    int S,
-    float base_scale,
-    float mk_scale,
-    int32_t* out_toks,
-    double* out_scores
-) {
-    int32_t prev_tok = init_prev_tok;
-    for (int j = 0; j < K; ++j) {
-        const bool emb_ok = (prev_tok >= 0 && prev_tok < V_emb);
-        const float* emb = emb_ok ? (mk_embed_f32 + static_cast<size_t>(prev_tok) * kShortlistMaxDim) : nullptr;
-        double best_s = -1e300;
-        int32_t best_id = 0;
-        bool have_any = false;
-        for (int r = 0; r < world_size; ++r) {
-            const ShortlistCandI8* row = gathered + (static_cast<size_t>(r) * K + j) * S;
-            for (int c = 0; c < S; ++c) {
-                const ShortlistCandI8& cand = row[c];
-                if (cand.tok_id < 0) continue;
-                float dot = 0.0f;
-                if (emb) {
-                    for (int d = 0; d < kShortlistMaxDim; ++d) {
-                        dot += emb[d] * static_cast<float>(cand.mk_w[d]);
-                    }
-                    dot *= cand.mk_scale;
-                }
-                const double sc = static_cast<double>(base_scale * cand.base_logit + mk_scale * dot);
-                if (!have_any || sc > best_s || (sc == best_s && cand.tok_id < best_id)) {
-                    have_any = true;
-                    best_s = sc;
-                    best_id = cand.tok_id;
-                }
-            }
-        }
-        out_toks[j] = best_id;
-        if (out_scores) out_scores[j] = best_s;
-        prev_tok = best_id;
     }
 }
 

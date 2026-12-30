@@ -3266,7 +3266,6 @@ public:
     bool dspark_mtp2_demand_prune_enabled() const noexcept { return dspark_mtp2_demand_prune_; }
     bool graph_ring_argmax_enabled() const noexcept { return graph_ring_argmax_; }
     bool dspark_mk_int8_ready() const noexcept { return dspark_mk_int8_ready_; }
-    bool dspark_mk_shortlist_1ag_ready() const noexcept { return dspark_mk_shortlist_1ag_ready_; }
     bool effective_dspark_fast_p17f() const noexcept;
     bool effective_dspark_ring_graph() const noexcept;
     bool effective_dspark_graph() const noexcept;
@@ -5521,12 +5520,11 @@ private:
     int              dspark_mk_i8_v_local_  = 0;
     int              dspark_mk_i8_d_mk_     = 0;
     int              dspark_mk_i8_head_off_ = 0;
-    // Opt 1: 1-AllGather Top-128 shortlist buffers (`B = 1, GCOUPLE = 0`)
+    // Shortlist scratch buffers for DS41_DSPARK_GUMBEL_1AG
     void*            d_dspark_sl_local_     = nullptr; // [cap_k * 128] ShortlistCandI8
     void*            d_dspark_sl_gather_    = nullptr; // [kWorldSize * cap_k * 128] ShortlistCandI8
     bool             gumbel_1ag_ready_      = false;
     bool             dspark_mk_int8_ready_  = false;
-    bool             dspark_mk_shortlist_1ag_ready_ = false;
     int              dspark_sl_cap_k_       = 0;
     // Opt 2: On-load Blackwell MXFP4 dense weights for DSpark 3L body + main_proj (~107 MB/rank)
     struct DsparkLayerFp4Cache {

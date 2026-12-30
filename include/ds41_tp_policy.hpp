@@ -62,7 +62,6 @@ struct TpCapabilities {
     X(gumbel_1ag,         even,                                         "one-round draft exchange at T=1")           \
     /* four ranks only: the boot log of three/two ranks lists these */                                               \
     X(wormhole,           four,                                         "wormhole waves")                            \
-    X(shortlist_1ag,      four,                                         "one-round draft head exchange")             \
     X(compact_engram,     four,                                         "compact Engram gather in decode")           \
     X(cyclic4_tail,       four,                                         "Cyclic-4 prefill tail")                     \
     X(prefill_indexer,    four,                                         "sharded CSA2 indexer in prefill")           \
@@ -244,10 +243,10 @@ constexpr int num_features_off(const TpFeaturePolicy& p) noexcept {
 // Four ranks are the reference: nothing may be off there.
 static_assert(num_features_off(tp_feature_policy(4)) == 0);
 // Two ranks (width 1152) enable split_prefill, w1w3_pipe, lpt_moe, dspark_fast_moe, even_sp_a2a,
-// c1_t1 and gumbel_1ag; only the 8 four-rank-only features remain off.
+// c1_t1 and gumbel_1ag; only the 7 four-rank-only features remain off.
 static_assert(tp_feature_policy(2).split_prefill && tp_feature_policy(2).w1w3_pipe &&
               tp_feature_policy(2).lpt_moe && tp_feature_policy(2).dspark_fast_moe &&
-              tp_feature_policy(2).c1_t1 && tp_feature_policy(2).gumbel_1ag && num_features_off(tp_feature_policy(2)) == 8);
+              tp_feature_policy(2).c1_t1 && tp_feature_policy(2).gumbel_1ag && num_features_off(tp_feature_policy(2)) == 7);
 
 // Comma-separated names of everything that is off, for the boot log.
 inline std::string features_off(const TpFeaturePolicy& p) {

@@ -1,16 +1,14 @@
 // ============================================================================
 // tests/test_dspark_diet_host.cpp — DSpark Diet Host Test Suite
 //   Verifies:
-//     1. Independent env gates (`DS41_DSPARK_MK_INT8`, `DS41_DSPARK_MK_SHORTLIST_1AG`,
+//     1. Independent env gates (`DS41_DSPARK_MK_INT8`,
 //        `DS41_DSPARK_DENSE_FP4`, `DS41_DSPARK_DIRECT_MR`) + `p19c_online_eff` guard
 //     2. Per-row symmetric INT8 Markov-256 quantizer accuracy (`cosine > 0.9999`,
 //        top-1 agreement `> 99%`, zero-row safety, strict BINV=1 determinism)
-//     3. 1-AllGather Top-128 shortlist 4-rank rollout parity (`0-diff` vs exact
-//        full-vocab greedy rollout + canonical tie-breaking + BINV=1 determinism)
-//     4. On-load FP8 -> Blackwell MXFP4 dense quantizer accuracy (`cosine > 0.995`
+//     3. On-load FP8 -> Blackwell MXFP4 dense quantizer accuracy (`cosine > 0.995`
 //        & top-1 agreement `> 98%` on BOTH Gaussian AND heavy-tailed weights, plus
 //        MSE-optimal UE8M0 improvement over naive ceil UE8M0 on outliers!)
-//     5. Direct-MR QKV & 1-Wave gating + `DsparkFullGraphKey` `p20a_flags` hashing
+//     4. Direct-MR QKV & 1-Wave gating + `DsparkFullGraphKey` `p20a_flags` hashing
 // ============================================================================
 
 #include "ds41_dspark_diet.hpp"
@@ -132,17 +130,14 @@ double cosine_sim(const std::vector<float>& a, const std::vector<float>& b) {
 void test_env_gates_and_policy() {
     using namespace ds41::dspark_diet_p20a;
     ScopedEnv e_mk("DS41_DSPARK_MK_INT8");
-    ScopedEnv e_sl("DS41_DSPARK_MK_SHORTLIST_1AG");
     ScopedEnv e_fp4("DS41_DSPARK_DENSE_FP4");
     ScopedEnv e_dmr("DS41_DSPARK_DIRECT_MR");
 
     // 1. Default (all unset):
     //    - MK_INT8: ON for Gumbel (!save_draft_logits), OFF for BlockVerify (save_draft_logits)
-    //    - MK_SHORTLIST_1AG: OFF (opt-in)
-    //    - DENSE_FP4: ON
+    //    - DENSE_FP4: OFF (opt-in)
     //    - DIRECT_MR: ON
     e_mk.set(nullptr);
-    e_sl.set(nullptr);
     e_fp4.set(nullptr);
     e_dmr.set(nullptr);
 
@@ -163,19 +158,6 @@ void test_env_gates_and_policy() {
     e_mk.set("0");
     CHECK(!should_use_dspark_mk_int8(false, false), "MK_INT8=0 OFF for Gumbel");
     CHECK(!should_use_dspark_mk_int8(true, false),  "MK_INT8=0 OFF for BlockVerify");
-
-    // Shortlist 1-AG
-    CHECK(!env_dspark_mk_shortlist_1ag(), "MK_SHORTLIST_1AG default OFF");
-    e_sl.set("1");
-    CHECK(env_dspark_mk_shortlist_1ag(), "MK_SHORTLIST_1AG=1 ON");
-    CHECK(can_use_dspark_mk_shortlist_1ag(true, false, false, false, false, false, true, true, 0.0, 1, 5, 256, 32320),
-          "Shortlist 1-AG eligible for GCOUPLE=0, B=1, K=5, TP4 ring");
-    CHECK(!can_use_dspark_mk_shortlist_1ag(true, true, false, false, false, false, true, true, 0.0, 1, 5, 256, 32320),
-          "Shortlist 1-AG disabled for BlockVerify");
-    CHECK(!can_use_dspark_mk_shortlist_1ag(true, false, false, false, false, false, true, true, 1.0, 1, 5, 256, 32320),
-          "Shortlist 1-AG disabled when gcouple > 0");
-    CHECK(!can_use_dspark_mk_shortlist_1ag(true, false, false, false, false, false, true, true, 0.0, 4, 5, 256, 32320),
-          "Shortlist 1-AG disabled for B > 1");
 
     // Dense FP4 + Direct-MR defaults & toggles
     CHECK(!env_dspark_dense_fp4(), "DENSE_FP4 default OFF (opt-in)");
@@ -295,107 +277,6 @@ void test_int8_markov_quantizer_and_parity() {
                 cos, acc * 100.0, top1_match, Q);
     CHECK(cos > 0.9995, "INT8 Markov cosine > 0.9995");
     CHECK(acc >= 0.98,  "INT8 Markov top-1 agreement >= 98%");
-}
-
-void test_shortlist_1ag_rollout_exact_parity() {
-    using namespace ds41::dspark_diet_p20a;
-    constexpr int W = 4;
-    constexpr int V_local = 512;
-    constexpr int V_full = W * V_local;
-    constexpr int K = 5;
-    constexpr int S = kShortlistTopS;
-    constexpr int D = kShortlistMaxDim;
-
-    std::mt19937 rng(7777u);
-    std::normal_distribution<float> nd(0.0f, 0.2f);
-
-    std::vector<float> mk_embed(static_cast<size_t>(V_full) * D);
-    std::vector<float> mk_head_f(static_cast<size_t>(V_full) * D);
-    for (float& x : mk_embed) x = nd(rng);
-    for (float& x : mk_head_f) x = nd(rng);
-
-    std::vector<int8_t> mk_head_i8(static_cast<size_t>(V_full) * D);
-    std::vector<float>  mk_head_sc(V_full);
-    for (int v = 0; v < V_full; ++v) {
-        mk_head_sc[v] = quantize_row_sym_int8_p20a(
-            &mk_head_f[static_cast<size_t>(v) * D], D, &mk_head_i8[static_cast<size_t>(v) * D]);
-    }
-
-    // Build realistic base_logits where winners are strongly peaked (covered by Top-128/rank)
-    std::vector<float> base(static_cast<size_t>(K) * V_full);
-    for (int j = 0; j < K; ++j) {
-        for (int v = 0; v < V_full; ++v) {
-            base[static_cast<size_t>(j) * V_full + v] = nd(rng) * 1.5f;
-        }
-        // Plant 4 competing peaks across all 4 ranks so Markov head decides the exact winner!
-        for (int r = 0; r < W; ++r) {
-            const int peak = r * V_local + ((j * 43 + r * 19 + 5) % V_local);
-            base[static_cast<size_t>(j) * V_full + peak] = 6.0f + 0.05f * r;
-        }
-    }
-
-    const int32_t init_tok = 123;
-    // Reference full-vocab greedy rollout (exact INT8 Markov head)
-    int32_t ref_toks[K]{};
-    double  ref_scores[K]{};
-    int32_t prev = init_tok;
-    for (int j = 0; j < K; ++j) {
-        double best_s = -1e300;
-        int32_t best_id = 0;
-        for (int v = 0; v < V_full; ++v) {
-            float dot = 0.0f;
-            for (int d = 0; d < D; ++d) {
-                dot += mk_embed[static_cast<size_t>(prev) * D + d] *
-                       static_cast<float>(mk_head_i8[static_cast<size_t>(v) * D + d]);
-            }
-            dot *= mk_head_sc[v];
-            const double sc = static_cast<double>(1.0f * base[static_cast<size_t>(j) * V_full + v] + 1.0f * dot);
-            if (sc > best_s || (sc == best_s && v < best_id)) {
-                best_s = sc;
-                best_id = v;
-            }
-        }
-        ref_toks[j] = best_id;
-        ref_scores[j] = best_s;
-        prev = best_id;
-    }
-
-    // Build per-rank Top-128 shortlist packets
-    std::vector<ShortlistCandI8> gathered(static_cast<size_t>(W) * K * S);
-    for (int r = 0; r < W; ++r) {
-        for (int j = 0; j < K; ++j) {
-            std::vector<std::pair<float, int32_t>> loc;
-            loc.reserve(V_local);
-            for (int v = 0; v < V_local; ++v) {
-                const int32_t gid = r * V_local + v;
-                loc.push_back({base[static_cast<size_t>(j) * V_full + gid], gid});
-            }
-            std::sort(loc.begin(), loc.end(), [](const auto& a, const auto& b) {
-                return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
-            });
-            for (int c = 0; c < S; ++c) {
-                ShortlistCandI8& dst = gathered[(static_cast<size_t>(r) * K + j) * S + c];
-                const int32_t gid = loc[c].second;
-                dst.tok_id     = gid;
-                dst.base_logit = loc[c].first;
-                dst.mk_scale   = mk_head_sc[gid];
-                dst._pad       = 0.0f;
-                std::memcpy(dst.mk_w, &mk_head_i8[static_cast<size_t>(gid) * D], D);
-            }
-        }
-    }
-
-    int32_t sl_toks[K]{}, sl_toks_2[K]{};
-    double  sl_scores[K]{}, sl_scores_2[K]{};
-    shortlist_1ag_rollout_host_ref(gathered.data(), mk_embed.data(), V_full, init_tok, W, K, S, 1.0f, 1.0f, sl_toks, sl_scores);
-    shortlist_1ag_rollout_host_ref(gathered.data(), mk_embed.data(), V_full, init_tok, W, K, S, 1.0f, 1.0f, sl_toks_2, sl_scores_2);
-
-    for (int j = 0; j < K; ++j) {
-        CHECK(sl_toks[j] == ref_toks[j], "Shortlist 1-AG matches full-vocab top-1 identically");
-        CHECK(sl_scores[j] == ref_scores[j], "Shortlist 1-AG score is 0-ULP bit-exact");
-        CHECK(sl_toks[j] == sl_toks_2[j] && sl_scores[j] == sl_scores_2[j], "Shortlist 1-AG is BINV=1 deterministic");
-    }
-    std::printf("  [PASS] test_shortlist_1ag_rollout_exact_parity: K=%d 0-diff exact match\n", K);
 }
 
 void test_mxfp4_dense_quantizer_accuracy() {
@@ -570,7 +451,6 @@ int main() {
     std::printf("=== Pass 20A DSpark Diet Host Test Suite ===\n");
     test_env_gates_and_policy();
     test_int8_markov_quantizer_and_parity();
-    test_shortlist_1ag_rollout_exact_parity();
     test_mxfp4_dense_quantizer_accuracy();
     if (g_fails > 0) {
         std::fprintf(stderr, "FAILED with %d errors!\n", g_fails);

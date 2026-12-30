@@ -16,7 +16,7 @@ inline constexpr unsigned kIdMask = (1u << kIdBits) - 1;
 inline constexpr int kShardVocab = kVocabSize / kWorldSize;
 inline constexpr int kMaxShardsPerRank = 2;
 static_assert(kVocabSize <= (1 << kIdBits) && kShardVocab <= kTiles * kTileSize);
-// The scratch of the Top-128 shortlist holds this rank's shards and their partial sorts.
+// The shortlist scratch buffer holds this rank's shards and their partial sorts.
 static_assert(kMaxShardsPerRank * kLocal <= dspark_diet_p20a::kShortlistTopS);
 static_assert(kMaxShardsPerRank * kTiles * sizeof(uint64_t) <= sizeof(ShortlistCandI8));
 

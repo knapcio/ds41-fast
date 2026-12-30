@@ -688,7 +688,6 @@ void test_a1_startup_agreement_digest() {
         assert(fold_runtime_collective_agreement(base, c0) != fold_runtime_collective_agreement(base, c1));
     }
     check_rc_flip([](RuntimeCollectiveAgreeConfig& c) { c.dspark_mk_int8_ready = true; });
-    check_rc_flip([](RuntimeCollectiveAgreeConfig& c) { c.dspark_mk_shortlist_1ag_ready = true; });
     check_rc_flip([](RuntimeCollectiveAgreeConfig& c) { c.dspark_direct_mr_on = false; });
     check_rc_flip([](RuntimeCollectiveAgreeConfig& c) { c.dspark_dense_fp4_want = true; });
     check_rc_flip([](RuntimeCollectiveAgreeConfig& c) { c.dspark_dense_fp4_ready = true; });

@@ -1912,7 +1912,6 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     rc_agree.dspark_mtp2_demand_prune_on = eng->tp4_runtime.dspark_mtp2_demand_prune_enabled();
                     rc_agree.dspark_mk_int8_tristate = eng->tp4_runtime.effective_dspark_mk_int8_tristate();
                     rc_agree.dspark_mk_int8_ready = eng->tp4_runtime.dspark_mk_int8_ready();
-                    rc_agree.dspark_mk_shortlist_1ag_ready = eng->tp4_runtime.dspark_mk_shortlist_1ag_ready();
                     rc_agree.dspark_direct_mr_on = eng->tp4_runtime.effective_dspark_direct_mr();
                     rc_agree.dspark_dense_fp4_want = eng->tp4_runtime.effective_dspark_dense_fp4_want();
                     rc_agree.dspark_dense_fp4_ready = eng->tp4_runtime.dspark_dense_fp4_ready();

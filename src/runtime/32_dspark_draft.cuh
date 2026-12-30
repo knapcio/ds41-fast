@@ -801,16 +801,6 @@ bool Ds41Tp4Runtime::draft_dspark_block(
             }
         }
     }
-    const bool use_mk_shortlist_1ag =
-        dspark_mk_shortlist_1ag_ready_ && (dspark_sl_cap_k_ >= K) &&
-        (mk_i8_w != nullptr) && (!has_conf) && (!res16_active) && (!capture_trace_draft_logits) &&
-        (!p25b_oco_scale_eff) && (!p25b_sp_eff) &&
-        ds41::dspark_diet_p20a::can_use_dspark_mk_shortlist_1ag(
-            true,
-            save_draft_logits, use_gumbel_top8, use_causal_refiner,
-            (p19c_5x4_eff || p19c_qmix_eff), hfd_active,
-            use_fused_markov_argmax_eff_r16, use_tp4_ring_graph,
-            gcouple, B, K, D_mk, V_local);
     const bool use_gumbel_1ag = ds41::gumbel_1ag::eligible(
         gumbel_1ag_ready_ && mk_i8_w && mk_i8_sc && dspark_sl_cap_k_ >= K,
         use_gumbel_top8, need_draft_logits_buf, use_tp4_ring_graph, use_fused_markov_argmax_eff_r16,
@@ -829,7 +819,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     const bool small_head = small_packed ? packed7_ready && !use_g16_head && !int8_head->split_nibble : use_g16_head && bf16_refine;
     const bool small_vocab = use_full_single_graph_path && small_head && use_gumbel_top8 && p17f_on &&
         use_fused_markov_argmax_eff_r16 && mk_i8_w != nullptr && mk_i8_w == d_dspark_mk_i8_w_ && hybrid_k_race == 0 &&
-        !need_draft_logits_buf && !use_causal_refiner && !use_mk_shortlist_1ag && !use_gumbel_1ag &&
+        !need_draft_logits_buf && !use_causal_refiner && !use_gumbel_1ag &&
         !res16_active && !hfd_active && !p25b_sp_eff &&
         draft_vocab_small(slot_ids, input_tokens, anchor_positions, sample_params, B);
     if (small_vocab) {
@@ -850,7 +840,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     DsparkMtp2DemandGuard mtp2_demand_guard(mtp2_prune_active ? n_base : 0);
     const uint8_t p20a_flags = static_cast<uint8_t>(
         ((mk_i8_w != nullptr) ? 1u : 0u) |
-        ((use_mk_shortlist_1ag || use_gumbel_1ag) ? 2u : 0u) |
+        (use_gumbel_1ag ? 2u : 0u) |
         (p20a_dense_fp4_eff ? 4u : 0u) |
         (p20a_direct_mr_eff ? 8u : 0u) |
         (p25b_oco_scale_eff ? 16u : 0u) |
@@ -888,7 +878,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         cfg_.max_slots >= 2 && p17f_on && dspark_graph_allowed && use_gumbel_top8 &&
         (use_tp4_ring_graph || (single_rank && effective_dspark_ring_graph())) &&
         has_markov && D_mk == 256 && use_fused_markov_argmax_eff_r16 && !use_causal_refiner &&
-        !need_draft_logits_buf && !res16_active && !use_mk_shortlist_1ag && !use_gumbel_1ag &&
+        !need_draft_logits_buf && !res16_active && !use_gumbel_1ag &&
         !hfd_active && !p25b_sp_eff;
     const int y_count = paired_rollout ? std::min<int>(K - 1, gumbel_top8_cfg_.ingraph_ycont) : 0;
 
@@ -1051,29 +1041,6 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                 if (step_err) *step_err = "Shared-Gumbel shortlist AllGather failed";
                 return false;
             }
-        }
-
-        // 1-AllGather Top-128 Shortlist Rollout (GCOUPLE=0, B=1, TP4 Ring).
-        // Replaces K=5 serial RoCE barriers with 1x Top-128 AllGather + 1x 0-barrier GPU rollout!
-        if (use_mk_shortlist_1ag && b0 == 0 && bc == 1 && tp4_ring_mode) {
-            auto* d_sl_loc = static_cast<ds41::dspark_diet_p20a::ShortlistCandI8*>(d_dspark_sl_local_);
-            auto* d_sl_gat = static_cast<ds41::dspark_diet_p20a::ShortlistCandI8*>(d_dspark_sl_gather_);
-            ds41::dspark_diet_p20a::cuda::launch_dspark_shortlist_extract_top128_i8(
-                d_logits_local_, mk_i8_w, mk_i8_sc, d_sl_loc, K, V_local, vocab_off, stream_);
-            const size_t sl_rank_bytes = static_cast<size_t>(K) *
-                                         static_cast<size_t>(ds41::dspark_diet_p20a::kShortlistTopS) *
-                                         sizeof(ds41::dspark_diet_p20a::ShortlistCandI8);
-            if (!comm_.allgather_decode_bytes(d_sl_loc, d_sl_gat, sl_rank_bytes, stream_)) {
-                if (step_err) *step_err = "TP4 allgather_decode_bytes failed during Pass 20A 1-AG shortlist";
-                return false;
-            }
-            ds41::dspark_diet_p20a::cuda::launch_dspark_shortlist_1ag_rollout(
-                d_sl_gat, d_dspark_prev_toks_,
-                static_cast<const __nv_bfloat16*>(eff_mk_embed.data), eff_mk_embed.rows,
-                d_out_all, weights_->world_size(), K, ds41::dspark_diet_p20a::kShortlistTopS,
-                dspark_base_scale, dspark_mk_scale, stream_,
-                stream_mb_publish ? d_dspark_stream_mb_ : nullptr);
-            return check_cuda(cudaGetLastError(), "run_chunk_head_and_rollout_sl1ag", step_err);
         }
 
         // The shortlist path packs its Top-16 as four packets with any number of ranks.
@@ -1528,7 +1495,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         const bool res16_cont_rank_ok = !res16_adapter_.valid() || (res16_adapter_.rank == ds41::res16::kRank);
         if (B == 1 && has_markov && !save_draft_logits && use_gumbel_top8 &&
             use_fused_markov_argmax_eff_r16 && res16_cont_rank_ok &&
-            !use_causal_refiner && !use_mk_shortlist_1ag) {
+            !use_causal_refiner) {
             DsparkForkContCtx ctx{};
             ctx.valid                = true;
             if (y_count) {

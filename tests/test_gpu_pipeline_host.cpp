@@ -1,5 +1,4 @@
 #include "c1_pipeline_cases.hpp"
-#include "ds41_dspark_diet.hpp"
 using namespace p41c_test;
 
 // C1 commits verified taps through the padded P17F scatter. Each RoPE
@@ -23,12 +22,6 @@ static void test_modes() {
     assert(!bypass_hfd(true, 2, false, true));
     assert(!bypass_hfd(true, 1, true, true));
     assert(!bypass_hfd(true, 1, false, false));
-    // HFD off must not divert Shared-Gumbel to the greedy 1-AG rollout.
-    const auto shortlist = [](bool top8, double coupling) {
-        return dspark_diet_p20a::can_use_dspark_mk_shortlist_1ag(
-            true, false, top8, false, false, false, true, true, coupling, 1, 5, 256, 32320);
-    };
-    assert(shortlist(false, 0) && !shortlist(true, 0) && !shortlist(true, 1));
 }
 
 static void test_stream() {

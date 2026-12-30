@@ -216,7 +216,6 @@ ds41::prefill_slice::ExecCapabilities Ds41Tp4Runtime::prefill_slice_exec_caps() 
     caps.graph_ring_argmax         = env_graph_ring_argmax();
     caps.defer_dspark_seed         = defer_dspark_seed_enabled();
     caps.dspark_mtp2_demand_prune  = env_dspark_mtp2_demand_prune();
-    caps.dspark_mk_shortlist_1ag   = ds41::dspark_diet_p20a::env_dspark_mk_shortlist_1ag();
     caps.cqsp64_all_chunks          = ds41::prefill_cqsp64::env_cqsp64_all_chunks();
     caps.dspark_direct_mr           = ds41::dspark_diet_p20a::env_dspark_direct_mr();
     caps.graph_engram_split         = graph_engram_split_enabled();

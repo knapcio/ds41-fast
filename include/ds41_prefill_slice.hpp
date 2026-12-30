@@ -292,7 +292,6 @@ struct ExecCapabilities {
     bool    graph_ring_argmax          = true;
     bool    defer_dspark_seed          = true;
     bool    dspark_mtp2_demand_prune   = true;
-    bool    dspark_mk_shortlist_1ag    = false;
     bool    cqsp64_all_chunks          = false;
     bool    dspark_direct_mr           = true;
     bool    graph_engram_split         = true;
@@ -366,7 +365,7 @@ struct ExecCapabilities {
                (graph_ring_argmax         ? (1ULL << 36) : 0ULL) |
                (defer_dspark_seed         ? (1ULL << 37) : 0ULL) |
                (dspark_mtp2_demand_prune  ? (1ULL << 38) : 0ULL) |
-               (dspark_mk_shortlist_1ag   ? (1ULL << 39) : 0ULL) |
+               /* bit 39 reserved */
                (cqsp64_all_chunks         ? (1ULL << 40) : 0ULL) |
                (dspark_direct_mr          ? (1ULL << 41) : 0ULL) |
                (graph_engram_split        ? (1ULL << 42) : 0ULL) |
