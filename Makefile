@@ -755,6 +755,11 @@ $(BUILD)/test_paired_32k_w1w3_host: tests/test_paired_32k_w1w3_host.cpp include/
 
 test-host: $(BUILD)/test_paired_32k_w1w3_host
 
+$(BUILD)/test_w2_quarters_host: tests/test_w2_quarters_host.cpp tests/w2_group_reference.hpp include/ds41_prefill_w2_group.hpp include/ds41_prefill_pingpong.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_w2_quarters_host
+
 $(BUILD)/test_engram_p32k_double_buf_host: tests/test_engram_p32k_double_buf_host.cpp include/ds41_engram_p32k_double_buf.hpp include/ds41_engram_hot_cache.hpp include/ds41_tp1_layer_major.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_pingpong.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_tp_layout.hpp include/ds41_tp_policy.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread $< -o $@
 
@@ -1618,6 +1623,7 @@ HOST_TESTS += ./$(BUILD)/test_resw2_host
 HOST_TESTS += ./$(BUILD)/test_prefill_18k_host
 HOST_TESTS += ./$(BUILD)/test_prefill_launchers_host
 HOST_TESTS += ./$(BUILD)/test_paired_32k_w1w3_host
+HOST_TESTS += ./$(BUILD)/test_w2_quarters_host
 HOST_TESTS += ./$(BUILD)/test_engram_p32k_double_buf_host
 HOST_TESTS += ./$(BUILD)/test_ced_w2_host
 HOST_TESTS += 'DS41_P41B_DENSE=0 ./$(BUILD)/test_dense_gemv_host'
@@ -1928,6 +1934,9 @@ $(ASAN_BUILD)/test_w1w3_engram_host: tests/test_w1w3_engram_host.cpp include/ds4
 $(ASAN_BUILD)/test_paired_32k_w1w3_host: tests/test_paired_32k_w1w3_host.cpp include/ds41_prefill_w1w3_pipe.cuh include/ds41_pp_profile_stages.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_prefill_pingpong.hpp include/ds41_tp_layout.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
+$(ASAN_BUILD)/test_w2_quarters_host: tests/test_w2_quarters_host.cpp tests/w2_group_reference.hpp include/ds41_prefill_w2_group.hpp include/ds41_prefill_pingpong.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
+
 $(ASAN_BUILD)/test_engram_p32k_double_buf_host: tests/test_engram_p32k_double_buf_host.cpp include/ds41_engram_p32k_double_buf.hpp include/ds41_engram_hot_cache.hpp include/ds41_tp1_layer_major.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_pingpong.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_tp_layout.hpp include/ds41_tp_policy.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread $< -o $@
 
@@ -2157,6 +2166,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_engram_queue_lookahead_host \
 	$(ASAN_BUILD)/test_prefill_srtf_host \
 	$(ASAN_BUILD)/test_paired_32k_w1w3_host \
+	$(ASAN_BUILD)/test_w2_quarters_host \
 	$(ASAN_BUILD)/test_engram_p32k_double_buf_host \
 	$(ASAN_BUILD)/test_mhc_host \
 	$(ASAN_BUILD)/test_c1_tree_cost_v2_host \

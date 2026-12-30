@@ -149,21 +149,29 @@ inline Halves plan_halves(int rows, int hidden, size_t max_q_bytes, int world, i
 
 // Four ranks run a pair of chunks as four parts. The sorted rows fill the same four ranges, so nothing changes for the
 // ring. The next layer starts with the rows of the first part while the last set is still on the cable. So no row of the
-// first part may be in the last set: launch_map() exchanges those with rows of the set before.
-inline constexpr int kMaxTail = 4096; // rows of a rank in the last two sets
+// first part may be in the last set: launch_map() exchanges those with non-first-part rows from the preceding
+// `swap_span(l) = max(from[0].stride, to[2].stride)` places.
+inline constexpr int kMaxTail = 4096; // max rows of a rank scanned per pass in rt_w2_group_free_first_kernel
+DS41_W2G_HD int swap_span(const Layout& l) noexcept {
+    return l.from[0].stride > l.to[2].stride ? l.from[0].stride : l.to[2].stride;
+}
 inline Layout quarters(const std::array<int, 4>& rows, int world) noexcept {
     Layout l{};
     if (!pair_world_ok(world)) return l;
     int first = 0, own = 0;
     for (int i = 0; i < 4; ++i) {
         const int n = rows[static_cast<size_t>(i)];
-        if (n <= 0 || n % world != 0) return Layout{}; // no padding
+        if (n <= 0 || n % world != 0 || n / world > 65536) return Layout{}; // no padding, bounded place index
         l.from[i] = l.to[i] = {first, n / world};
         first += n;
         own += n / world;
     }
-    // The set before the last one must hold all rows of the first part, then there are always enough to exchange.
-    if (l.to[2].stride < l.from[0].stride || l.to[2].stride + l.to[3].stride > kMaxTail) return Layout{};
+    // By pigeonhole: if t <= F1 rows of the first part land in the last Z = to[3].stride places,
+    // at most F1 - t lie in the preceding span = max(F1, to[2].stride) places, leaving >= t spares.
+    // Both scan passes fit in pick[2][kMaxTail] / before[kMaxTail / 32], and place indices fit in uint16_t.
+    const int last = l.to[3].stride;
+    const int span = swap_span(l);
+    if (last > kMaxTail || span > kMaxTail || span > own - last || own > 65536) return Layout{};
     l.world  = world;
     l.rows   = first;
     l.own    = own;
@@ -217,7 +225,7 @@ inline constexpr int kMinSavedVisits = 300;
 
 // The ranks have to order the rows alike, and the ring would not notice if they did not. So this is part of what they
 // agree on. Raise the number when the map or the order of the packets changes.
-inline constexpr uint64_t kMapRevision = 1;
+inline constexpr uint64_t kMapRevision = 2;
 inline constexpr uint64_t agreement_tag() noexcept {
     uint64_t h = 14695981039346656037ull;
     for (const uint64_t v : {kMapRevision, uint64_t(kPairGain), uint64_t(kVisitCost), uint64_t(kFixedCost),

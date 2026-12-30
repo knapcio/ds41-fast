@@ -100,17 +100,18 @@ static __global__ void rt_w2_group_place_kernel(Layout l, Tables t, int self) {
     if (rank == self) t.own[to] = i;
 }
 
-// quarters(): rows of the first part leave the last set, for the last rows of the set before that are not from it. One
-// block of 256 threads per rank.
+// quarters(): rows of the first part leave the last set, exchanged in deterministic reverse order
+// with non-first-part rows from the preceding `swap_span(l) = max(F1, A2)` places. One block of
+// 256 threads per rank.
 static __global__ void rt_w2_group_free_first_kernel(Layout l, Tables t, int self) {
     constexpr int kWarps = kMaxTail / 32;
     __shared__ int before[kWarps], late, spare;
-    __shared__ uint16_t pick[2][kMaxTail]; // places of a rank, last one first: in the last set, in the set before
+    __shared__ uint16_t pick[2][kMaxTail]; // places of a rank, last one first: in the last set, then preceding span
     const int rank = static_cast<int>(blockIdx.x), tid = static_cast<int>(threadIdx.x), lane = tid & 31;
-    const int last = l.to[3].stride, tail = last + l.to[2].stride;
+    const int last = l.to[3].stride, span = swap_span(l);
     const auto row_at = [&](int i) { return t.old_of[l.new_row(rank, i)]; };
-    for (int in = 0; in < 2; ++in) { // the last set, then the one before
-        const int from = in == 0 ? 0 : last, n = in == 0 ? last : tail - last;
+    for (int in = 0; in < 2; ++in) { // the last set, then the preceding `span` places
+        const int from = in == 0 ? 0 : last, n = in == 0 ? last : span;
         if (tid < kWarps) before[tid] = 0;
         __syncthreads();
         for (int k = tid; k < n; k += kStrip) {
@@ -136,7 +137,8 @@ static __global__ void rt_w2_group_free_first_kernel(Layout l, Tables t, int sel
         }
         __syncthreads();
     }
-    const int swaps = late < spare ? late : spare; // quarters() makes sure that `late` is the smaller one
+    if (tid == 0 && spare < late) atomicExch(t.saved, -1000000); // fail closed to identity if invariant ever violated
+    const int swaps = late < spare ? late : spare;    // quarters() guarantees spare >= late by pigeonhole
     for (int k = tid; k < swaps; k += kStrip) {
         const int a = pick[0][k], b = pick[1][k], na = l.new_row(rank, a), nb = l.new_row(rank, b);
         const int oa = t.old_of[na], ob = t.old_of[nb];

@@ -347,7 +347,7 @@ void Ds41Tp4Runtime::init_p32k_groups() {
     if (p32k_group_ready_) p32k_group_tab_ = wg::Tables::in(d_p32k_group_mem_, places);
     else release_p32k_groups(/*preserve_gpu_bufs=*/false);
     std::fprintf(stderr, "[ds41_tp4] rank=%d DS41_PREFILL_W2_GROUP=1: %s%s\n", weights_->rank(),
-                 p32k_group_ready_ ? "W2 of full 32K pairs in four groups of rows" : "off, ",
+                 p32k_group_ready_ ? "W2 of eligible paired chunks in four groups of rows" : "off, ",
                  p32k_group_ready_ ? "" : why ? why : "another rank cannot");
 }
 

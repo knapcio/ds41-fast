@@ -1043,7 +1043,15 @@ void test_w2_quarters() {
     const std::array<int, 4> parts{9216, 7168, 9216, 7168};
     for (const int world : {1, 2, 3}) CHECK(wg::quarters(parts, world).world == 0);
     CHECK(wg::quarters({9216, 7168, 9216, 7167}, 4).world == 0 && wg::quarters({9216, 7168, 0, 7168}, 4).world == 0); // padding, no part
-    CHECK(wg::quarters({9216, 7168, 7168, 9216}, 4).world == 0 && wg::quarters({9216, 7168, 9216, 9216}, 4).world == 0);
+    // Extended quarters(): A2 < F1 (e.g. 32,000 = {9216,7168,8704,6912}) and A2 + B2 > 4096 are valid while
+    // last <= kMaxTail, swap_span <= kMaxTail, swap_span <= own - last, and own <= 65536.
+    CHECK(wg::quarters({9216, 7168, 8704, 6912}, 4).world == 4 &&
+          wg::quarters({9216, 7168, 7168, 9216}, 4).world == 4 &&
+          wg::quarters({9216, 7168, 9216, 9216}, 4).world == 4);
+    CHECK(wg::quarters({9216, 7168, 9216, 4 * (wg::kMaxTail + 1)}, 4).world == 0 &&
+          wg::quarters({4 * (wg::kMaxTail + 1), 7168, 9216, 7168}, 4).world == 0 &&
+          wg::quarters({9216, 7168, 4 * (wg::kMaxTail + 1), 7168}, 4).world == 0 &&
+          wg::quarters({9216, 4 * 60000, 9216, 7168}, 4).world == 0);
     const auto l = wg::quarters(parts, 4);
     CHECK(l.world == 4 && l.rows == 32768 && l.own == 8192 && l.places() == l.rows && l.n_from == 4 && l.n_to == 4);
     int first = 0;
