@@ -540,6 +540,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         if (err_out) *err_out = "Ds41Tp4Runtime not initialized";
         return false;
     }
+    if (comm_.wake_proxy) comm_.wake_proxy();
     if (c1_moe_pdl_redasync_fatal_) {
         if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
         return false;
@@ -1560,6 +1561,8 @@ bool Ds41Tp4Runtime::forward_tokens(
                                                 (env_longctx_cert_prune() ? 2u : 0u) : 0u;
             // Grouped tiles read the row layout from the slab: one graph per M for every split between slots.
             if (csa2_grouped) gkey_base.longctx_flags |= 4u;
+            // Ratio-2 kv_search::launch_back eligibility bit (0 while (max_pos_batch + 1) / 2 <= 16384, i.e. pos <= 32768).
+            if (lctx_on && !ds41::longctx::kv_search_back_fits(max_pos_batch, 2)) gkey_base.longctx_flags |= 8u;
             const DecodeSlotLayout slot_layout =
                 decode_slot_layout(M, all_same_slot, lctx_on, csa2_grouped, gkey_base.short_idx_skip);
             gkey_base.all_same_slot      = slot_layout.one_slot;
@@ -4403,6 +4406,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         if (err_out) *err_out = "Ds41Tp4Runtime not initialized";
         return false;
     }
+    if (comm_.wake_proxy) comm_.wake_proxy();
     if (c1_moe_pdl_redasync_fatal_) {
         if (err_out) *err_out = "C1 MoE PDL red.async runtime poisoned after unrecoverable dispatch failure";
         return false;

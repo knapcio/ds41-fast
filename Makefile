@@ -225,6 +225,11 @@ test-tp3: $(BUILD)/test_engram_p32k_double_buf_host $(BUILD)/test_tp3_moe_2wave_
 $(BUILD)/test_gpu_direct_ring_host: tests/test_gpu_direct_ring_host.cpp $(BUILD)/host/src/gpu_direct_ring.o include/ds41_arm64_wfet.hpp include/ds41_gb10_affinity.hpp include/ds41_gpu_direct_ring.hpp include/ds41_rdma.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_gpu_direct_ring_host.cpp $(BUILD)/host/src/gpu_direct_ring.o -o $@
 
+$(BUILD)/test_c1_wake_kvsearch_host: tests/test_c1_wake_kvsearch_host.cpp $(BUILD)/host/src/gpu_direct_ring.o include/ds41_gpu_direct_ring.hpp include/ds41_longctx_decode.hpp include/ds41_decode_graph.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread tests/test_c1_wake_kvsearch_host.cpp $(BUILD)/host/src/gpu_direct_ring.o -o $@
+
+test-host: $(BUILD)/test_c1_wake_kvsearch_host
+
 $(BUILD)/test_direct_graph_host: tests/test_direct_graph_host.cpp $(BUILD)/host/src/gpu_direct_ring.o include/ds41_arm64_wfet.hpp include/ds41_gb10_affinity.hpp include/ds41_gpu_direct_ring.hpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_spec.hpp include/ds41_fast.h include/ds41_rdma.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_direct_graph_host.cpp $(BUILD)/host/src/gpu_direct_ring.o -o $@
 
@@ -1677,6 +1682,7 @@ HOST_TESTS += 'python3 -B scripts/test_run_tests_parallel.py'
 # test binary run serially after the parallel pool to avoid CPU contention.
 SERIAL_HOST_TESTS = $(filter $(addprefix $(BUILD)/,$(SERIAL_TP_NAMES)),$(TP1_HOST_BINS) $(TP2_HOST_BINS))
 SERIAL_HOST_TESTS += ./$(BUILD)/test_gpu_direct_ring_host
+SERIAL_HOST_TESTS += ./$(BUILD)/test_c1_wake_kvsearch_host
 SERIAL_HOST_TESTS += ./$(BUILD)/test_parallel_rsag_host
 SERIAL_HOST_TESTS += ./$(BUILD)/test_ring3_host
 SERIAL_HOST_TESTS += ./$(BUILD)/test_ring4_opt_host
@@ -1789,6 +1795,9 @@ $(ASAN_BUILD)/test_multislot_sync_a1_a3_host: tests/test_multislot_sync_a1_a3_ho
 
 $(ASAN_BUILD)/test_gpu_direct_ring_host: tests/test_gpu_direct_ring_host.cpp $(ASAN_BUILD)/host/src/gpu_direct_ring.o include/ds41_arm64_wfet.hpp include/ds41_gpu_direct_ring.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_gpu_direct_ring_host.cpp $(ASAN_BUILD)/host/src/gpu_direct_ring.o -o $@
+
+$(ASAN_BUILD)/test_c1_wake_kvsearch_host: tests/test_c1_wake_kvsearch_host.cpp $(ASAN_BUILD)/host/src/gpu_direct_ring.o include/ds41_gpu_direct_ring.hpp include/ds41_longctx_decode.hpp include/ds41_decode_graph.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) -pthread tests/test_c1_wake_kvsearch_host.cpp $(ASAN_BUILD)/host/src/gpu_direct_ring.o -o $@
 
 $(ASAN_BUILD)/test_ring4_ag_host: tests/test_ring4_ag_host.cpp $(ASAN_BUILD)/host/src/gpu_direct_ring.o include/ds41_gpu_direct_ring.hpp include/ds41_startup_agree.hpp | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_ring4_ag_host.cpp $(ASAN_BUILD)/host/src/gpu_direct_ring.o -o $@
@@ -2110,6 +2119,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_engram_sp_dedup_host \
 	$(ASAN_BUILD)/test_multislot_sync_a1_a3_host \
 	$(ASAN_BUILD)/test_gpu_direct_ring_host \
+	$(ASAN_BUILD)/test_c1_wake_kvsearch_host \
 	$(ASAN_BUILD)/test_ring4_ag_host \
 	$(ASAN_BUILD)/test_ring4_paired_rs_host \
 	$(ASAN_BUILD)/test_direct_mr_lpt_host \

@@ -83,7 +83,7 @@ inline constexpr int kLptMaxM          = 96;
 struct W2Rows {
     const uint32_t* const* table;
     bool descriptors;
-    constexpr W2Rows(const uint32_t* const* p, bool encoded = false)
+    constexpr W2Rows(const uint32_t* const* p = nullptr, bool encoded = false)
         : table(p), descriptors(encoded) {}
 };
 
@@ -4852,10 +4852,13 @@ inline cudaError_t launch_decode_w2_lpt_lockfree(
     cudaStream_t stream,
     int pdl_override = -1,
     uint32_t* d_shared_done_flag = kLptSharedDoneFlag,
-    uint32_t* d_w2_arrive_ctr    = nullptr
+    uint32_t* d_w2_arrive_ctr    = nullptr,
+    W2Rows prebound_w2_rows      = {}
 ) {
     if (!ds41::moe_w2::lpt_width(K) && K != ds41::moe_w2::kTp2InterPerRank && K != ds41::moe_w2::kTp1InterPerRank) return cudaErrorInvalidValue;
-    const W2Rows rows = detail::w2_rows(d_s2_ptrs, d_s2_offs, N, K);
+    const W2Rows rows = (prebound_w2_rows.table != nullptr)
+        ? prebound_w2_rows
+        : detail::w2_rows(d_s2_ptrs, d_s2_offs, N, K);
     const int max_active = (M * kTopK < kNumRoutedExperts) ? (M * kTopK) : kNumRoutedExperts;
     const int ntiles     = (N + 63) / 64;
     const bool use_m32   = (M >= 24) && K != 768; // three CTAs per SM hold no 32-row tile at 768
@@ -4929,14 +4932,17 @@ inline bool launch_decode_moe_lpt_ordered(
     int early_w2_k_ready_override = -1,
     int early_w2_frac_den_override = -1,
     c1::Options c1_opts = {},
-    LptPdlRedAsyncCtx pdl_ra = {}
+    LptPdlRedAsyncCtx pdl_ra = {},
+    W2Rows prebound_w2_rows = {}
 ) {
     if (!ds41::moe_w2::lpt_width(I_rank) && I_rank != ds41::moe_w2::kTp2InterPerRank && I_rank != ds41::moe_w2::kTp1InterPerRank) return false;
     // Width 768 has no fused kernel. Its split pair gives the same bits, but only a fused kernel can
     // poll the shared-expert flag of a low-level caller.
     const bool has_fused = I_rank != ds41::moe_w2::kTp3InterPerRank;
     if (!has_fused && !split && d_shared_done_flag != nullptr) return false;
-    const W2Rows rows = detail::w2_rows(d_s2_ptrs, d_s2_offs, H, I_rank);
+    const W2Rows rows = (prebound_w2_rows.table != nullptr)
+        ? prebound_w2_rows
+        : detail::w2_rows(d_s2_ptrs, d_s2_offs, H, I_rank);
     const bool is_wh2w   = (dmr_sink.mode == LptDirectMrMode::WORMHOLE_2WAVE) &&
                            (dmr_sink.ring_ctrl != nullptr) && (dmr_sink.ring_ds != nullptr) &&
                            (dmr_sink.wave_sync != nullptr) &&

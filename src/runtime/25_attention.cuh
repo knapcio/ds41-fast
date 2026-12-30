@@ -1894,7 +1894,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                     lw.idx_weights_proj.dtype == ds41::pack::DTYPE_BF16 &&
                     ds41::kv_search::front_ok(M_q, d_act_fp8_, d_act_scale_, lw.idx_wq_b.weight, lw.idx_wq_b.scale,
                                               d_x_in_q, lw.idx_weights_proj.data)
-                        ? ds41::longctx::kv_search_parts(kv_search_mode_, M_q, max_pos_q, forward_is_prefill_) : 0u;
+                        ? ds41::longctx::kv_search_parts(kv_search_mode_, M_q, max_pos_q, forward_is_prefill_, ratio) : 0u;
                 if (new_search & ds41::kv_search::kFront) {
                     if (!check_cuda(ds41::kv_search::launch_front(
                             d_act_fp8_, d_act_scale_, lw.idx_wq_b.weight, lw.idx_wq_b.scale,

@@ -2399,6 +2399,8 @@ struct Tp4CommHooks {
     // Inspect the mapped fault word after a system-release publication without
     // draining later work already queued on the decode stream.
     std::function<bool()> check_queued_fault;
+    // Lock-free fast-path wake for an idle/napping RDMA proxy before imminent GPU work.
+    std::function<void()> wake_proxy;
     bool graph_fold_short = false;
     bool tp2_wave_reset = false;
 };
@@ -5473,6 +5475,13 @@ private:
     ds41::draft_vocab::Follow     draft_vocab_follow_;
     ds41::draft_vocab::Mode       draft_vocab_mode_ = ds41::draft_vocab::Mode::Off;
     struct { uint64_t drafts = 0, small = 0, choices = 0; } draft_vocab_count_;
+    // Cached immutable per-layer LPT W2 scale-descriptor views resolved once at init
+    // (avoids per-layer driver pointer queries, mutex lock, and vector scan on host submission).
+    struct CachedLptW2Rows {
+        const uint32_t* const* table = nullptr;
+        bool descriptors = false;
+    };
+    CachedLptW2Rows lpt_w2_rows_cache_[kNumLayers]{};
     // Opt 1: L2-resident per-row symmetric INT8 Markov-256 head (~8.4 MB/rank)
     int8_t*          d_dspark_mk_i8_w_      = nullptr; // [V_local, D_mk]
     float*           d_dspark_mk_i8_sc_     = nullptr; // [V_local]

@@ -130,6 +130,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
         }
     }
     auto_seed_overlapped_pending_ = false;
+    if (comm_.wake_proxy) comm_.wake_proxy();
     auto* pipe = h_c1_;
     const bool queueing = pipe && pipe->queueing;
     TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);

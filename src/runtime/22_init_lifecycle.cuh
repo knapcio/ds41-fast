@@ -2337,7 +2337,9 @@ bool Ds41Tp4Runtime::init(
     }
     if (dense_one_) dense_one_->show_all(false);
     // audit fix: pre-build inline W2 scale tables once at boot (strictly
-    // outside CUDA Graph capture so M=7 graph capture never hits cudaMalloc!).
+    // outside CUDA Graph capture so M=7 graph capture never hits cudaMalloc!)
+    // and cache each layer's immutable descriptor view to avoid per-layer lookup overhead.
+    for (int L = 0; L < kNumLayers; ++L) lpt_w2_rows_cache_[L] = {};
     if (ds41::decode_moe_lpt::inline_w2_enabled() && !weights_->nvme_offload_active()) {
         for (int L = cfg_.start_layer; L < cfg_.end_layer; ++L) {
             if (weights_->has_layer(L)) {
@@ -2345,6 +2347,9 @@ bool Ds41Tp4Runtime::init(
                 if (e.d_s2_ptrs != nullptr) {
                     (void)ds41::decode_moe_lpt::detail::prepare_w2_rows(
                         e.d_s2_ptrs, e.d_s2_offs, H, e.inter_per_rank);
+                    const auto w2v = ds41::decode_moe_lpt::detail::w2_rows(
+                        e.d_s2_ptrs, e.d_s2_offs, H, e.inter_per_rank);
+                    lpt_w2_rows_cache_[L] = {w2v.table, w2v.descriptors};
                 }
             }
         }
@@ -5273,6 +5278,7 @@ void Ds41Tp4Runtime::destroy() {
         }
         z2b_bridge_ = nullptr;
     }
+    for (int L = 0; L < kNumLayers; ++L) lpt_w2_rows_cache_[L] = {};
     if (preserve_gpu_bufs) (void)dense_one_.release();
     dense_one_.reset();
     if (hfd_bank_) {

@@ -1557,6 +1557,7 @@ public:
                 }
             }
             hooks.check_queued_fault = [this]() { return this->check_ring_fault(); };
+            hooks.wake_proxy = [this]() { this->ring_proxy_.wake_if_sleeping(); };
             hooks.check_fault = [this]() -> bool {
                 return this->drain_ring_pending();
             };

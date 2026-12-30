@@ -1996,6 +1996,87 @@ struct GpuDirectRingProxyStats {
     uint64_t rsag_helper_parks   = 0; // Number of helper condvar parks after idle spin expiry
 };
 
+// Lock-free fast-path wake latch for an idle/napping RDMA proxy thread.
+// Uses a seq_cst store-load Dekker pair so a caller waking an active/spinning
+// proxy never acquires a mutex or issues a syscall, while a sleeping proxy is
+// guaranteed never to miss a wake signal.
+class ProxyWakeLatch {
+public:
+    void reset() noexcept {
+        sleeping_.store(false, std::memory_order_release);
+        wake_seq_.store(0u, std::memory_order_release);
+        last_observed_wake_seq_ = 0u;
+        early_wakes_.store(0u, std::memory_order_relaxed);
+    }
+
+    // Called from any producer thread before issuing imminent GPU/RDMA work.
+    // Zero mutex/syscall when the proxy is already awake and spinning.
+    void wake_if_sleeping() noexcept {
+        wake_seq_.fetch_add(1u, std::memory_order_seq_cst);
+        if (!sleeping_.load(std::memory_order_seq_cst)) return;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+        }
+        cv_.notify_one();
+    }
+
+    // Called by stop() after setting `stop_requested = true`.
+    void notify_stop() noexcept {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+        }
+        cv_.notify_all();
+    }
+
+    // Called exclusively by the proxy thread on real work activity.
+    void note_activity() noexcept {
+        last_observed_wake_seq_ = wake_seq_.load(std::memory_order_acquire);
+    }
+
+    // Called exclusively by the proxy thread to nap up to `sleep_us` microseconds.
+    // Returns true iff woken early by wake_if_sleeping() (not timeout or stop).
+    template <class StopPred>
+    bool wait_for_us(uint32_t sleep_us, StopPred&& stop_requested) noexcept {
+        const uint64_t cur_wake = wake_seq_.load(std::memory_order_acquire);
+        if (cur_wake != last_observed_wake_seq_) {
+            last_observed_wake_seq_ = cur_wake;
+            early_wakes_.fetch_add(1u, std::memory_order_relaxed);
+            return true;
+        }
+        bool woken = false;
+        {
+            std::unique_lock<std::mutex> lk(mtx_);
+            sleeping_.store(true, std::memory_order_seq_cst);
+            cv_.wait_for(lk, std::chrono::microseconds(sleep_us), [&]() {
+                if (stop_requested()) return true;
+                const uint64_t w = wake_seq_.load(std::memory_order_seq_cst);
+                if (w != last_observed_wake_seq_) {
+                    woken = true;
+                    return true;
+                }
+                return false;
+            });
+            sleeping_.store(false, std::memory_order_release);
+        }
+        if (woken) {
+            last_observed_wake_seq_ = wake_seq_.load(std::memory_order_acquire);
+            early_wakes_.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return woken;
+    }
+
+    bool is_sleeping() const noexcept { return sleeping_.load(std::memory_order_acquire); }
+    uint64_t early_wake_count() const noexcept { return early_wakes_.load(std::memory_order_acquire); }
+
+private:
+    std::atomic<bool>       sleeping_{false};
+    std::atomic<uint64_t>   wake_seq_{0};
+    uint64_t                last_observed_wake_seq_ = 0u;
+    std::atomic<uint64_t>   early_wakes_{0};
+    std::mutex              mtx_;
+    std::condition_variable cv_;
+};
+
 class GpuDirectRingProxy {
 public:
     GpuDirectRingProxy();
@@ -2015,6 +2096,11 @@ public:
     bool quad_rail_active() const noexcept { return quad_rail_active_atomic_.load(std::memory_order_acquire); }
     size_t pairwise_min_bytes() const noexcept { return cfg_.pairwise_min_bytes; }
     bool wait_direct_sends_drained(uint32_t timeout_ms = 5000u) const noexcept;
+    // Lock-free fast-path wake for an idle/napping proxy before imminent GPU work.
+    // Zero mutex/syscall when proxy is already awake and spinning.
+    void wake_if_sleeping() noexcept;
+    bool is_sleeping() const noexcept { return wake_latch_.is_sleeping(); }
+    uint64_t early_wake_count() const noexcept { return wake_latch_.early_wake_count(); }
 
     GpuDirectRingProxyStats stats() const noexcept;
 
@@ -2158,9 +2244,10 @@ private:
 
     std::atomic<bool>        running_{false};
     std::atomic<bool>        stop_requested_{false};
-    std::mutex               wake_mtx_;
-    std::condition_variable  wake_cv_;
+    ProxyWakeLatch           wake_latch_;
     std::thread              worker_;
+
+    bool nap_wait_us(uint32_t sleep_us) noexcept;
 
     // Scratch buffers owned exclusively by the proxy thread for RS_F32_AG_BF16_2ROUND
     std::vector<float>       rs_rx_scratch_[kGpuDirectRingPeers];

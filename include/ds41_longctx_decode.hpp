@@ -22,12 +22,18 @@ inline constexpr unsigned kv_search_mode(const char* env, int world_size) noexce
     return env[0] >= '0' && env[0] <= '3' && !env[1] ? static_cast<unsigned>(env[0] - '0') : 0u;
 }
 
-// The decode graph key has the 16,384 position bit. Use the longest row, even on layers with half as many keys.
+// Per-source back-half eligibility for ds41_kv_search.cuh: fits iff visible compressed keys
+// `(max_pos + 1) / ratio <= cand::max_keys` (pos <= 16,383 for ratio 1; pos <= 32,768 for ratio 2).
 inline constexpr int kSearchRows = 8;
-inline constexpr unsigned kv_search_parts(unsigned mode, int rows, int max_pos, bool prefill) noexcept {
+inline constexpr bool kv_search_back_fits(int max_pos, int ratio = 1) noexcept {
     static_assert(cand::max_keys == 16384);
-    if (prefill || rows < 1 || rows > kSearchRows || max_pos < 0) return 0u;
-    return mode & (max_pos < cand::max_keys ? 3u : 1u);
+    if (max_pos < 0 || ratio <= 0) return false;
+    return ((static_cast<int64_t>(max_pos) + 1) / ratio) <= cand::max_keys;
+}
+inline constexpr unsigned kv_search_parts(unsigned mode, int rows, int max_pos, bool prefill, int ratio = 1) noexcept {
+    static_assert(cand::max_keys == 16384);
+    if (prefill || rows < 1 || rows > kSearchRows || max_pos < 0 || ratio <= 0) return 0u;
+    return mode & (kv_search_back_fits(max_pos, ratio) ? 3u : 1u);
 }
 
 #ifdef __CUDACC__

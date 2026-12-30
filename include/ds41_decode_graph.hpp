@@ -422,7 +422,7 @@ struct DecodeGraphKey {
     uint8_t  keep_full_logits   = 0; // 1 => full BF16 LM head into d_logits_local_ (verify=block)
     uint8_t  skip_target_sample = 0; // 1 => skip redundant target argmax when keep_full_logits=1
     uint8_t  segment            = 0; // 0=full, 1=SegA(embed+L0), 2=SegB(L1..L13), 3=SegC(L14..L39+head)
-    uint8_t  longctx_flags      = 0; // bit0=shared index, bit1=certified pruning, bit2=grouped tiles
+    uint8_t  longctx_flags      = 0; // bit0=shared index, bit1=certified pruning, bit2=grouped tiles, bit3=ratio2 >16384 keys
     uint8_t  mixed_slots        = 0; // 1 => ungrouped long-context tiles, one query per CTA
     uint8_t  short_idx_skip     = 0; // bit0=ratio2(<=1024), bit1=ratio1(<=511) 0-ULP indexer skip
     uint8_t  glp_active         = 0; // Per-step GLP active bit (0 = unsteered stock, 1 = steered GLP)
@@ -490,6 +490,7 @@ inline DecodeGraphKey make_decode_graph_segment_key(
     const uint8_t attn_split_bits = static_cast<uint8_t>(base_key.short_idx_skip & 0x30u);
     if (segment == kDecodeGraphSegmentA) {
         k.mixed_slots        = 0u; // No CSA2 indexers in segment A.
+        k.longctx_flags     &= static_cast<uint8_t>(~0x08u); // SegA (embed + L0) has no ratio-2 indexer
         k.engram_mask        = 0u;
         k.do_head            = 0u;
         k.keep_full_logits   = 0u;

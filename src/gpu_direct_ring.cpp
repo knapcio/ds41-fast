@@ -1228,6 +1228,7 @@ bool GpuDirectRingProxy::start(
     prev_pairwise_dual_     = false;
 
     stop_requested_.store(false, std::memory_order_release);
+    wake_latch_.reset();
     ops_completed_.store(0u, std::memory_order_relaxed);
     idle_sleep_count_.store(0u, std::memory_order_relaxed);
     fault_count_.store(0u, std::memory_order_relaxed);
@@ -1282,15 +1283,24 @@ bool GpuDirectRingProxy::start(
     }
 }
 
+void GpuDirectRingProxy::wake_if_sleeping() noexcept {
+    if (!running_.load(std::memory_order_acquire)) return;
+    wake_latch_.wake_if_sleeping();
+}
+
+bool GpuDirectRingProxy::nap_wait_us(uint32_t sleep_us) noexcept {
+    idle_sleep_count_.fetch_add(1u, std::memory_order_relaxed);
+    return wake_latch_.wait_for_us(sleep_us, [&]() {
+        return stop_requested_.load(std::memory_order_acquire);
+    });
+}
+
 void GpuDirectRingProxy::stop() {
     if (!running_.load(std::memory_order_acquire) && !worker_.joinable()) {
         return;
     }
     stop_requested_.store(true, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lk(wake_mtx_);
-        wake_cv_.notify_all();
-    }
+    wake_latch_.notify_stop();
     if (worker_.joinable()) {
         worker_.join();
     }
@@ -2775,6 +2785,7 @@ void GpuDirectRingProxy::thread_main() {
             slot_idx = (slot_idx + 1u) % kGpuDirectRingSlots;
             empty_spins = 0u;
             reap_div = 0u;
+            wake_latch_.note_activity();
             nap_ctrl.on_activity(now_ns());
             if (wfet_on) last_active_ticks = ds41::arm64_wfet::read_cntvct();
             continue;
@@ -2796,11 +2807,11 @@ void GpuDirectRingProxy::thread_main() {
             (ds41::arm64_wfet::read_cntvct() - last_active_ticks) >= wfet_spin_ticks) {
             const uint32_t sleep_us = nap_ctrl.evaluate_idle_us(now_ns(), total_pending_sends_);
             if (sleep_us > 0u) {
-                idle_sleep_count_.fetch_add(1u, std::memory_order_relaxed);
-                std::unique_lock<std::mutex> lk(wake_mtx_);
-                wake_cv_.wait_for(lk, std::chrono::microseconds(sleep_us), [&]() {
-                    return stop_requested_.load(std::memory_order_acquire);
-                });
+                if (nap_wait_us(sleep_us)) {
+                    empty_spins = 0u;
+                    nap_ctrl.on_activity(now_ns());
+                    last_active_ticks = ds41::arm64_wfet::read_cntvct();
+                }
                 continue;
             }
             ds41::arm64_wfet::park_eq_u64_ticks(&slot.gpu_ready_seq, ready_seq, wfet_ticks);
@@ -2813,11 +2824,10 @@ void GpuDirectRingProxy::thread_main() {
         if (total_pending_sends_ == 0u && (++empty_spins & 255u) == 0u) {
             const uint32_t sleep_us = nap_ctrl.evaluate_idle_us(now_ns(), total_pending_sends_);
             if (sleep_us > 0u) {
-                idle_sleep_count_.fetch_add(1u, std::memory_order_relaxed);
-                std::unique_lock<std::mutex> lk(wake_mtx_);
-                wake_cv_.wait_for(lk, std::chrono::microseconds(sleep_us), [&]() {
-                    return stop_requested_.load(std::memory_order_acquire);
-                });
+                if (nap_wait_us(sleep_us)) {
+                    empty_spins = 0u;
+                    nap_ctrl.on_activity(now_ns());
+                }
                 continue;
             }
         }

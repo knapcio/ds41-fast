@@ -3549,6 +3549,13 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 pdl_ra.ev_w2_done   = ev_w2_done_[static_cast<size_t>(layer_id)];
                 pdl_ra.fatal_out    = &c1_moe_pdl_redasync_fatal_;
             }
+            const ds41::decode_moe_lpt::W2Rows prebound_w2_rows =
+                (!weights_->nvme_offload_active() && layer_id >= 0 && layer_id < kNumLayers &&
+                 lpt_w2_rows_cache_[layer_id].table != nullptr)
+                    ? ds41::decode_moe_lpt::W2Rows(
+                          lpt_w2_rows_cache_[layer_id].table,
+                          lpt_w2_rows_cache_[layer_id].descriptors)
+                    : ds41::decode_moe_lpt::W2Rows{};
             if (!ds41::decode_moe_lpt::launch_decode_moe_lpt_ordered(
                 split, finish_shared,
                 d_act_fp8_, d_act_scale_, d_expert_rows_, d_pair_rw_, d_pair_slot_,
@@ -3563,7 +3570,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                 /*d_shared_done_flag=*/nullptr,
                 ds41::decode_moe_lpt::prompt_mode(extend_lpt,
                     ds41::decode_moe_lpt::decode_moe_lpt_fused_mode_env_default()),
-                lpt_dmr_sink, -1, -1, -1, c1_opts, pdl_ra)) {
+                lpt_dmr_sink, -1, -1, -1, c1_opts, pdl_ra, prebound_w2_rows)) {
                 if (c1_moe_pdl_redasync_fatal_) {
                     decode_graphs_.invalidate_all();
                 }
