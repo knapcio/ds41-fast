@@ -701,6 +701,9 @@ bool Ds41Tp4Runtime::forward_tokens(
     if (has_pending_dspark_seed()) {
         if (!flush_pending_dspark_seed(err_out)) return false;
     }
+    // Fail-closed: invalidate previously published batch row state before starting this pass;
+    // publish the new pass's validity atomically alongside `dspark_last_batch_m_` only on success.
+    invalidate_batch_row_state();
 
     const auto h_meta_t0 = std::chrono::steady_clock::now();
 
@@ -714,6 +717,18 @@ bool Ds41Tp4Runtime::forward_tokens(
     const bool slice_tails_head =
         (out && out->lm_head_slice_tails_only && !last_only_head && M > 1 && !out->keep_full_logits &&
          (out->h_local_logits_out == nullptr || out->h_local_logits_slice_tails));
+    const bool allow_compact_sp_gather = (out != nullptr) && out->allow_compact_sp_gather;
+    const bool capture_seed_rows = (out != nullptr) && out->capture_dspark_seed_rows;
+    const bool engine_owns_packed_dspark_seed = (out != nullptr) && out->engine_owns_packed_dspark_seed;
+    if (allow_compact_sp_gather &&
+        (out->h_streams4_bf16_out != nullptr ||
+         out->h_final_hidden_bf16_out != nullptr ||
+         (out->h_local_logits_out != nullptr && !out->h_local_logits_slice_tails))) {
+        if (err_out) *err_out = "allow_compact_sp_gather is incompatible with dense diagnostic captures";
+        return false;
+    }
+    ds41::packed_sp::BatchRowValidity pass_validity{};
+    pass_validity.reset_dense(M);
 
     // (#5B): Zero-host inline `win_prev` for contiguous single-slot non-graph batches.
     // Keeps CUDA-graph decode fast-path (M <= 96, non-prefill) on `d_batch_win_prev_` so captured graphs
@@ -1391,32 +1406,14 @@ bool Ds41Tp4Runtime::forward_tokens(
     last_draft_sparse_valid_ = false;
     last_draft_sparse_K_     = 0;
     last_dspark_cont_ctx_.valid = false;
-    // Classify batch for official 128-token DSpark SWA KV cache auto-seeding:
-    //   - `is_prefill_chunk`: prefill chunk (never speculative verify where rejected rows must not write!)
-    //   - `all_slots_unique`: single-row decode or multi-slot non-spec decode (every row is committed!)
-    bool all_slots_unique = true;
-    if (M > 1) {
-        if (contiguous_single_slot) {
-            all_slots_unique = false;
-        } else {
-            std::vector<uint8_t> seen(static_cast<size_t>(cfg_.max_slots), 0u);
-            for (int m = 0; m < M; ++m) {
-                const int s = slot_ids[m];
-                if (seen[static_cast<size_t>(s)]) {
-                    all_slots_unique = false;
-                    break;
-                }
-                seen[static_cast<size_t>(s)] = 1u;
-            }
-        }
-    }
-    const bool is_prefill_chunk =
-        (M > 1) && (last_only_head || !do_head || (prompt_total_len > 0u) ||
-                    (contiguous_single_slot && !kv_pool_.has_any_spec_snapshot() &&
-                     (positions[0] == 0 || M > kMaxSpecK + 1)));
-    const bool auto_seed_dspark_win =
-        has_dspark() && effective_dspark_win_kv() && !kv_pool_.has_any_spec_snapshot() &&
-        (is_prefill_chunk || all_slots_unique);
+    // Classify batch for official 128-token DSpark SWA KV cache auto-seeding (shared with
+    // engine's compute_forward_auto_seeded_start_row so rank 0, workers, and runtime stay
+    // in exact lockstep; suppresses cross-slot trailing-128 auto-seed when M > kSwaWindow).
+    const int auto_seed_start_row = ds41::packed_sp::compute_auto_seed_start_row(
+        has_dspark(), last_only_head, !do_head, prompt_total_len,
+        slot_ids, positions, M, effective_dspark_win_kv(),
+        kv_pool_.has_any_spec_snapshot(), kMaxSpecK, engine_owns_packed_dspark_seed);
+    const bool auto_seed_dspark_win = (auto_seed_start_row < M);
 
     // =========================================================================
     // Single-Graph 40-Layer TP4 Decode Fast-Path (`DS41_CUDA_GRAPH=1`)
@@ -1855,7 +1852,6 @@ bool Ds41Tp4Runtime::forward_tokens(
                 lm_head_path(M, keep_full_logits_graph_ok) == ds41::lmhead_g16::HeadPath::kG16 &&
                 !queue_token_lists(sample_params, M, err_out)) return false;
 
-            dspark_last_batch_m_ = M;
             for (int m = 0; m < M; ++m) {
                 sync_dspark_slot_state(slot_ids[m]);
                 if (positions[m] + 1 > kv_pool_.slot_seq_len(slot_ids[m])) {
@@ -1955,6 +1951,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                     }
                     inflight_win_guard.retire_synced();
                     fwd_dma_guard.armed = false;
+                    publish_batch_row_state(M, pass_validity);
                     return true;
                 }
                 if (weights_->world_size() > 1 && !use_graph_ring_argmax) {
@@ -1981,6 +1978,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                     inflight_win_guard.retire_synced();
                 }
                 fwd_dma_guard.armed = false;
+                publish_batch_row_state(M, pass_validity);
                 return true;
             }
             if (!sync_forward(true, "sync forward_tokens graph")) {
@@ -2001,6 +1999,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             }
             inflight_win_guard.retire_synced();
             fwd_dma_guard.armed = false;
+            publish_batch_row_state(M, pass_validity);
             return true;
         }
     }
@@ -3699,10 +3698,11 @@ bool Ds41Tp4Runtime::forward_tokens(
 
         for (int ti = 0; ti < dspark_num_taps_; ++ti) {
             if (dspark_tap_layers_[ti] == L) {
-                const int n_tail = (d_dspark_seed_taps_ != nullptr) ? std::min(cur_M, dspark_tail_target) : 0;
-                const int tail_off = cur_M - n_tail;
+                const int agreed_n_tail = (has_dspark() || capture_seed_rows) ? std::min(cur_M, dspark_tail_target) : 0;
+                const int local_n_tail  = (d_dspark_seed_taps_ != nullptr) ? std::min(cur_M, dspark_tail_target) : 0;
+                const int tail_off      = cur_M - local_n_tail;
                 if (L == kNumLayers - 1) {
-                    dspark_seed_M = n_tail;
+                    dspark_seed_M = local_n_tail;
                 }
                 if (sp_active && sp_cyclic4) {
                     const int R = weights_->rank();
@@ -3732,29 +3732,94 @@ bool Ds41Tp4Runtime::forward_tokens(
                         d_slot_taps_,
                         cur_M, dspark_max_tap_rows_, dspark_num_taps_, ti, kHiddenSize,
                         d_dspark_seed_taps_, tail_off);
+                    if (ced_view.cur_off != 0) pass_validity.set_taps_range(0, 0);
+                    else pass_validity.set_taps_range(0, cur_M);
                 } else if (sp_active) {
                     const int m_sp_stride = sp_stride(cur_M);
                     const int m_sp_valid = sp_count(cur_M);
                     const size_t ro = static_cast<size_t>(sp_first(cur_M));
-                    if (m_sp_valid > 0) {
-                        rt_sp_mhc_mean_tap_local_kernel<<<dim3((kHiddenSize + 255) / 256, m_sp_valid), 256, 0, stream_>>>(
-                            d_h4_a_ + ro * kHcMult * kHiddenSize,
-                            d_o_local_ + ro * kHiddenSize,
-                            m_sp_valid, kHiddenSize);
+                    const size_t tap_scratch_cap =
+                        static_cast<size_t>(sp_ranks()) * static_cast<size_t>(m_sp_stride) *
+                        kHiddenSize * sizeof(__nv_bfloat16);
+                    // Collective size depends ONLY on rank-agreed flags (never rank-local d_dspark_seed_taps_!).
+                    const auto tap_plan = ds41::packed_sp::plan_tap_gather(
+                        slot_ids, positions, cur_M, sp_ranks(), cfg_.max_slots,
+                        allow_compact_sp_gather, slice_tails_head, last_only_head, skip_head,
+                        /*sp_cyclic4=*/false, ced_view.cur_off,
+                        has_dspark(), effective_dspark_win_kv(), capture_seed_rows, dspark_tail_target,
+                        dspark_max_tap_rows_, tap_scratch_cap,
+                        static_cast<size_t>(kHiddenSize) * sizeof(__nv_bfloat16));
+                    if (tap_plan.compact) {
+                        const int W = sp_ranks();
+                        const int R = weights_->rank();
+                        h_compact_tap_rows_ = tap_plan.live_rows;
+                        if (!check_cuda(cudaMemcpyAsync(
+                                d_tok_to_pairs_, h_compact_tap_rows_.data(),
+                                static_cast<size_t>(tap_plan.total_live) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, stream_), "H2D compact_tap_rows", err_out)) {
+                            return false;
+                        }
+                        const size_t tap_q_bytes =
+                            static_cast<size_t>(tap_plan.max_live) * kHiddenSize * sizeof(__nv_bfloat16);
+                        auto* tap_all_bytes = reinterpret_cast<uint8_t*>(d_o_local_);
+                        auto* tap_self = reinterpret_cast<__nv_bfloat16*>(
+                            tap_all_bytes + static_cast<size_t>(R) * tap_q_bytes);
+                        const int cnt_self = tap_plan.rank_cnt[static_cast<size_t>(R)];
+                        if (cnt_self > 0) {
+                            rt_sp_compact_mhc_mean_tap_local_kernel<<<dim3((kHiddenSize + 255) / 256, cnt_self), 256, 0, stream_>>>(
+                                d_h4_a_,
+                                d_tok_to_pairs_ + tap_plan.rank_off[static_cast<size_t>(R)],
+                                tap_self,
+                                cnt_self, kHiddenSize);
+                        }
+                        if (!run_sp_allgather_bytes(
+                                tap_self,
+                                d_o_local_,
+                                tap_q_bytes,
+                                stream_, err_out)) {
+                            return false;
+                        }
+                        SpCompactRankMeta4 meta{};
+                        for (int r = 0; r < 4; ++r) {
+                            meta.off[r] = tap_plan.rank_off[static_cast<size_t>(r)];
+                            meta.cnt[r] = tap_plan.rank_cnt[static_cast<size_t>(r)];
+                        }
+                        const int compact_tail_off = cur_M - agreed_n_tail;
+                        __nv_bfloat16* compact_seed_dst = (agreed_n_tail > 0) ? d_dspark_seed_taps_ : nullptr;
+                        rt_sp_compact_scatter_taps_kernel<<<dim3((kHiddenSize + 255) / 256, tap_plan.max_live, W), 256, 0, stream_>>>(
+                            d_o_local_, d_tok_to_pairs_, meta, tap_plan.max_live, d_tap_slot_dst_,
+                            (ced_view.cur_off == 0) ? d_batch_taps_ : nullptr,
+                            d_slot_taps_,
+                            dspark_max_tap_rows_, dspark_num_taps_, ti, kHiddenSize,
+                            compact_seed_dst, compact_tail_off);
+                        if (ced_view.cur_off == 0) {
+                            pass_validity.set_sparse_taps(cur_M, tap_plan.live_rows);
+                        } else {
+                            pass_validity.set_taps_range(0, 0);
+                        }
+                    } else {
+                        if (m_sp_valid > 0) {
+                            rt_sp_mhc_mean_tap_local_kernel<<<dim3((kHiddenSize + 255) / 256, m_sp_valid), 256, 0, stream_>>>(
+                                d_h4_a_ + ro * kHcMult * kHiddenSize,
+                                d_o_local_ + ro * kHiddenSize,
+                                m_sp_valid, kHiddenSize);
+                        }
+                        if (!run_sp_allgather_bytes(
+                                d_o_local_ + ro * kHiddenSize,
+                                d_o_local_,
+                                static_cast<size_t>(m_sp_stride) * kHiddenSize * sizeof(__nv_bfloat16),
+                                stream_, err_out)) {
+                            return false;
+                        }
+                        rt_sp_scatter_taps_kernel<<<dim3((kHiddenSize + 255) / 256, cur_M), 256, 0, stream_>>>(
+                            d_o_local_, d_tap_slot_dst_,
+                            (ced_view.cur_off == 0) ? d_batch_taps_ : nullptr,
+                            d_slot_taps_,
+                            cur_M, dspark_max_tap_rows_, dspark_num_taps_, ti, kHiddenSize,
+                            d_dspark_seed_taps_, tail_off);
+                        if (ced_view.cur_off != 0) pass_validity.set_taps_range(0, 0);
+                        else pass_validity.set_taps_range(0, cur_M);
                     }
-                    if (!run_sp_allgather_bytes(
-                            d_o_local_ + ro * kHiddenSize,
-                            d_o_local_,
-                            static_cast<size_t>(m_sp_stride) * kHiddenSize * sizeof(__nv_bfloat16),
-                            stream_, err_out)) {
-                        return false;
-                    }
-                    rt_sp_scatter_taps_kernel<<<dim3((kHiddenSize + 255) / 256, cur_M), 256, 0, stream_>>>(
-                        d_o_local_, d_tap_slot_dst_,
-                        (ced_view.cur_off == 0) ? d_batch_taps_ : nullptr,
-                        d_slot_taps_,
-                        cur_M, dspark_max_tap_rows_, dspark_num_taps_, ti, kHiddenSize,
-                        d_dspark_seed_taps_, tail_off);
                 } else {
                     rt_capture_mhc_mean_tap_kernel<<<dim3((kHiddenSize + 255) / 256, cur_M), 256, 0, stream_>>>(
                         d_h4_a_, d_tap_slot_dst_,
@@ -3762,6 +3827,8 @@ bool Ds41Tp4Runtime::forward_tokens(
                         d_slot_taps_,
                         cur_M, dspark_max_tap_rows_, dspark_num_taps_, ti, kHiddenSize,
                         d_dspark_seed_taps_, tail_off);
+                    if (ced_view.cur_off != 0) pass_validity.set_taps_range(0, 0);
+                    else pass_validity.set_taps_range(0, cur_M);
                 }
             }
         }
@@ -3921,14 +3988,59 @@ bool Ds41Tp4Runtime::forward_tokens(
 
     const int final_off = ced_view.cur_off;
     const int final_M   = ced_stopped_early ? 0 : (M - final_off);
-    dspark_last_batch_m_ = ced_stopped_early ? 0 : M;
 
     // Exit SP cleanly before post-loop hidden/streams4 capture & LM head (only if still SP and not CED early-stopped!)
+    bool compact_final_h4_done = false;
     if (!ced_stopped_early && final_M > 0 && sp_active) {
         if (sp_cyclic4) {
             if (!exit_cyclic4_sp_gather_h4(final_off)) return false;
         } else {
-            if (!exit_sp_gather_h4(final_M)) return false;
+            const size_t h4_b_cap =
+                static_cast<size_t>(cfg_.max_batch_tokens) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16);
+            const auto h4_plan = ds41::packed_sp::plan_final_h4_gather(
+                slot_ids, positions, final_M, sp_ranks(), cfg_.max_slots,
+                allow_compact_sp_gather, slice_tails_head, last_only_head, skip_head,
+                /*sp_cyclic4=*/false, final_off, h4_b_cap, kSpH4PackRowBytes);
+            if (h4_plan.compact) {
+                const int W = sp_ranks();
+                const int R = weights_->rank();
+                h_compact_h4_rows_ = h4_plan.live_rows;
+                if (!check_cuda(cudaMemcpyAsync(
+                        d_tok_to_pairs_, h_compact_h4_rows_.data(),
+                        static_cast<size_t>(h4_plan.total_live) * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, stream_), "H2D compact_h4_rows", err_out)) {
+                    return false;
+                }
+                const size_t q_bytes = static_cast<size_t>(h4_plan.max_live) * kSpH4PackRowBytes;
+                uint8_t* packed_all = reinterpret_cast<uint8_t*>(d_h4_b_);
+                uint8_t* packed_q   = packed_all + static_cast<size_t>(R) * q_bytes;
+                const int cnt_self  = h4_plan.rank_cnt[static_cast<size_t>(R)];
+                if (cnt_self > 0) {
+                    const unsigned int pb = static_cast<unsigned int>(
+                        std::min<size_t>(96u, (static_cast<size_t>(cnt_self) * kSpH4PackRowU4 + 255u) / 256u));
+                    rt_sp_compact_pack_h4_kernel<<<pb, 256, 0, stream_>>>(
+                        d_h4_a_, d_pre_mix_a_,
+                        d_tok_to_pairs_ + h4_plan.rank_off[static_cast<size_t>(R)],
+                        packed_q, cnt_self);
+                }
+                if (!run_sp_allgather_bytes(packed_q, packed_all, q_bytes, stream_, err_out)) {
+                    return false;
+                }
+                SpCompactRankMeta4 meta{};
+                for (int r = 0; r < 4; ++r) {
+                    meta.off[r] = h4_plan.rank_off[static_cast<size_t>(r)];
+                    meta.cnt[r] = h4_plan.rank_cnt[static_cast<size_t>(r)];
+                }
+                const unsigned int ub = static_cast<unsigned int>(
+                    std::min<size_t>(96u, (static_cast<size_t>(h4_plan.max_live) * kSpH4PackRowU4 + 255u) / 256u));
+                rt_sp_compact_unpack_h4_kernel<<<dim3(ub, W), 256, 0, stream_>>>(
+                    packed_all, d_tok_to_pairs_, meta, d_h4_a_, d_pre_mix_a_, h4_plan.max_live, /*skip_src=*/R);
+                sp_active = false;
+                compact_final_h4_done = true;
+                pass_validity.set_sparse_hidden(final_M, h4_plan.live_rows, final_off);
+            } else {
+                if (!exit_sp_gather_h4(final_M)) return false;
+            }
         }
     }
 
@@ -3936,10 +4048,21 @@ bool Ds41Tp4Runtime::forward_tokens(
     if (!ced_stopped_early && final_M > 0) {
         // A terminal CED row keeps its original batch index for slot commits.
         const int remaining = std::max(0, dspark_max_tap_rows_ - final_off);
-        rt_capture_last_hidden_kernel<<<dim3((kHiddenSize + 255) / 256, final_M), 256, 0, stream_>>>(
-            d_h4_a_, d_pre_mix_a_, d_tap_slot_dst_,
-            remaining ? d_batch_last_hidden_ + static_cast<size_t>(final_off) * kHiddenSize : nullptr,
-            d_slot_last_hidden_, final_M, remaining, kHiddenSize);
+        if (compact_final_h4_done) {
+            const int n_live = static_cast<int>(h_compact_h4_rows_.size());
+            rt_capture_last_hidden_indexed_kernel<<<dim3((kHiddenSize + 255) / 256, n_live), 256, 0, stream_>>>(
+                d_h4_a_, d_pre_mix_a_, d_tok_to_pairs_, d_tap_slot_dst_,
+                remaining ? d_batch_last_hidden_ + static_cast<size_t>(final_off) * kHiddenSize : nullptr,
+                d_slot_last_hidden_, n_live, remaining, kHiddenSize);
+        } else {
+            rt_capture_last_hidden_kernel<<<dim3((kHiddenSize + 255) / 256, final_M), 256, 0, stream_>>>(
+                d_h4_a_, d_pre_mix_a_, d_tap_slot_dst_,
+                remaining ? d_batch_last_hidden_ + static_cast<size_t>(final_off) * kHiddenSize : nullptr,
+                d_slot_last_hidden_, final_M, remaining, kHiddenSize);
+            pass_validity.set_hidden_range(final_off, final_off + final_M);
+        }
+    } else {
+        pass_validity.reset_invalid();
     }
 
     // Restore base device pointers before post-loop host copies / LM head!
@@ -4264,6 +4387,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             if (out) out->sampled.clear();
             inflight_win_guard.retire_synced();
             fwd_dma_guard.armed = false;
+            publish_batch_row_state(M, pass_validity);
             return true;
         }
         // A terminal prompt needs just one candidate. Use the same
@@ -4367,6 +4491,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         inflight_win_guard.retire_synced();
         fwd_dma_guard.armed = false;
         l20_publish_capture();
+        publish_batch_row_state(M, pass_validity);
         return true;
     }
 
@@ -4383,6 +4508,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     if (!validate_vision_rx_completion()) return false;
     fwd_dma_guard.armed = false;
     l20_publish_capture();
+    publish_batch_row_state(M, pass_validity);
     return true;
 }
 
@@ -4675,6 +4801,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             }
             if (engram_.finish_prefetch) engram_.finish_prefetch();
             if (has_pending_dspark_seed() && !flush_pending_dspark_seed(err_out)) return false;
+            invalidate_batch_row_state();
             if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
                 if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0),
                                 "wait HFD before TP=2 LM", err_out)) return false;
@@ -5145,7 +5272,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                     if (err_out) *err_out = "TP=2 ring fault detected after TP=2 Layer-Major";
                     return fail_tp2_lm();
                 }
-                dspark_last_batch_m_ = 0;
+                invalidate_batch_row_state();
                 sync_dspark_slot_state(slot_ids[0]);
                 if (positions[M_pair - 1] + 1 > kv_pool_.slot_seq_len(slot_ids[0])) {
                     kv_pool_.set_slot_seq_len(slot_ids[0], positions[M_pair - 1] + 1);
@@ -5500,6 +5627,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
     if (has_pending_dspark_seed()) {
         if (!flush_pending_dspark_seed(err_out)) return false;
     }
+    invalidate_batch_row_state();
     if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
         if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0),
                         "wait HFD before forward_tokens_paired_32k", err_out)) {
@@ -5732,7 +5860,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             return fail_after_kv_mutation();
         }
         // Commit seq_len only after full pair completes and syncs cleanly!
-        dspark_last_batch_m_ = 0;
+        invalidate_batch_row_state();
         sync_dspark_slot_state(slot_ids[0]);
         if (positions[M_pair - 1] + 1 > kv_pool_.slot_seq_len(slot_ids[0])) {
             kv_pool_.set_slot_seq_len(slot_ids[0], positions[M_pair - 1] + 1);

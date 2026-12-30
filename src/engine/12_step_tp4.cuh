@@ -2237,6 +2237,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         //     when `has_dspark()` AND `forward_tokens()` will NOT already auto-seed every row!
         const uint32_t prompt_total_len =
             (total_M <= ds41::runtime::kDecodeGraphMaxM) ? 1u : 0u;
+        const bool engine_owns_packed_seed = engine->tp4_runtime.has_dspark();
         const int auto_seeded_start_row = compute_forward_auto_seeded_start_row(
             engine->tp4_runtime.has_dspark(),
             /*lm_head_last_row_only=*/false,
@@ -2245,7 +2246,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             slot_ids.data(),
             positions.data(),
             total_M,
-            engine->tp4_runtime.effective_dspark_win_kv());
+            engine->tp4_runtime.effective_dspark_win_kv(),
+            engine->tp4_runtime.has_any_spec_snapshot(),
+            engine_owns_packed_seed);
         const bool seed_prefill_dspark_win =
             engine->tp4_runtime.has_dspark() && (auto_seeded_start_row > 0);
         const bool use_slice_tails_head =
@@ -2284,6 +2287,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         ds41::runtime::ForwardOutput fout{};
         fout.lm_head_last_row_only = false;
         fout.lm_head_slice_tails_only = use_slice_tails_head;
+        fout.allow_compact_sp_gather  = use_slice_tails_head;
+        fout.engine_owns_packed_dspark_seed = seed_prefill_dspark_win;
         fout.skip_lm_head = !any_final;
         std::string ferr;
         auto tf = pf_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

@@ -237,6 +237,7 @@ public:
     std::unique_ptr<MaskedDrawDevice> device = std::make_unique<MaskedDrawDevice>();
     std::unique_ptr<MaskedDrawHost> host = std::make_unique<MaskedDrawHost>();
     const uint16_t *d_batch_last_hidden_ = nullptr, *d_slot_last_hidden_ = nullptr;
+    struct { bool hidden_valid(int, int) const noexcept { return true; } } batch_row_validity_{};
     MaskedDrawDevice* d_masked_ = device.get();
     MaskedDrawHost* h_masked_ = host.get();
     float *d_masked_logits_ = nullptr, *h_row_logits_ = nullptr;

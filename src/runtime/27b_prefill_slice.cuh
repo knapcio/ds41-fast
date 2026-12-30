@@ -530,6 +530,8 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     const auto  s_agreed_w2    = pp_agreed_w2_plan_;
     const int   s_pf_end       = tp2_pf_end_layer_; // with 40 from a decode step, layer 19 would read ahead for nothing
     const size_t s_l2_pin      = l2_persist_cur_bytes_;
+    const int   s_last_batch_m = dspark_last_batch_m_;
+    const auto  s_row_validity = batch_row_validity_;
     const bool  s_snapshot     = kv_pool_.has_any_spec_snapshot();
     const bool  s_fork         = kv_pool_.has_active_fork();
     inline_win_p0_    = -1;
@@ -569,6 +571,10 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     // deferred before this chunk reuses the taps and scratch they are read from (excluded from park_ms).
     InflightDsparkWinGuard inflight_win_guard{this, true};
     if (has_pending_dspark_seed() && !flush_pending_dspark_seed(err_out)) return false;
+    // Restore the suspended pass's pre-publish batch row state (invalidating any interleaved decode's
+    // batch rows before this resumed pass overwrites scratch/taps).
+    dspark_last_batch_m_ = s_last_batch_m;
+    batch_row_validity_  = s_row_validity;
     if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
         if (!check_cuda(cudaStreamWaitEvent(stream_, ev_hfd_upd_done_, 0),
                         "wait HFD before prefill slice resume", err_out)) {

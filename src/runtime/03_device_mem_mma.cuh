@@ -310,6 +310,68 @@ __global__ void rt_sp_ced_unpack_h4_ranges_kernel(
     }
 }
 
+// Compact live-row SP Pack / Unpack kernels for packed multi-slot SP prefill (40,976 B/row)
+struct SpCompactRankMeta4 {
+    int off[4];
+    int cnt[4];
+};
+
+__global__ void rt_sp_compact_pack_h4_kernel(
+    const __nv_bfloat16* __restrict__ h4_in,
+    const float* __restrict__ pm_in,
+    const int32_t* __restrict__ live_rows_self,
+    uint8_t* __restrict__ packed_q, // [cnt, 40976]
+    int cnt
+) {
+    if (cnt <= 0) return;
+    const size_t tot_u4 = static_cast<size_t>(cnt) * kSpH4PackRowU4;
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const uint4* h4_4 = reinterpret_cast<const uint4*>(h4_in);
+    const uint4* pm_4 = reinterpret_cast<const uint4*>(pm_in);
+    uint4* out_4 = reinterpret_cast<uint4*>(packed_q);
+    for (size_t idx = tid; idx < tot_u4; idx += stride) {
+        const size_t r   = idx / kSpH4PackRowU4;
+        const size_t col = idx - r * kSpH4PackRowU4;
+        const size_t g   = static_cast<size_t>(live_rows_self[r]);
+        out_4[idx] = (col < 2560u) ? h4_4[g * 2560u + col] : pm_4[g];
+    }
+}
+
+__global__ void rt_sp_compact_unpack_h4_kernel(
+    const uint8_t* __restrict__ packed_all, // [W, max_live, 40976]
+    const int32_t* __restrict__ live_rows_all,
+    SpCompactRankMeta4 meta,
+    __nv_bfloat16* __restrict__ h4_out,
+    float* __restrict__ pm_out,
+    int max_live,
+    int skip_src
+) {
+    const int src = static_cast<int>(blockIdx.y);
+    if (src == skip_src) return;
+    const int cnt = meta.cnt[src];
+    if (cnt <= 0) return;
+    const int off = meta.off[src];
+    const size_t tot_u4 = static_cast<size_t>(cnt) * kSpH4PackRowU4;
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const uint4* in_4 = reinterpret_cast<const uint4*>(
+        packed_all + static_cast<size_t>(src) * static_cast<size_t>(max_live) * kSpH4PackRowBytes);
+    uint4* h4_4 = reinterpret_cast<uint4*>(h4_out);
+    uint4* pm_4 = reinterpret_cast<uint4*>(pm_out);
+    for (size_t idx = tid; idx < tot_u4; idx += stride) {
+        const size_t r   = idx / kSpH4PackRowU4;
+        const size_t col = idx - r * kSpH4PackRowU4;
+        const size_t g   = static_cast<size_t>(live_rows_all[off + static_cast<int>(r)]);
+        const uint4 v    = in_4[idx];
+        if (col < 2560u) {
+            h4_4[g * 2560u + col] = v;
+        } else {
+            pm_4[g] = v;
+        }
+    }
+}
+
 // Paced 1-Warp L2 Prefetch Kernel (DS41_L2PF=1, M <= 16):
 // Warms the next dense weight matrix into GB10's 24 MB L2 during idle DRAM windows
 // (FlashAttn / RoCE AllReduce) in paced 8 KiB chunks. 100% read-only, 0-ULP side-effect-free!

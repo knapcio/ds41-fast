@@ -177,7 +177,6 @@
 3 29_decode_forward.cuh: M > 1024
 1 29_decode_forward.cuh: M > 128
 1 29_decode_forward.cuh: M > kDecodeGraphMaxM
-1 29_decode_forward.cuh: M > kMaxSpecK
 2 29_decode_forward.cuh: M >= 1024
 1 29_decode_forward.cuh: M >= 129
 1 29_decode_forward.cuh: M >= 16

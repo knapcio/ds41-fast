@@ -51,6 +51,7 @@
 #include "ds41_small_switches.hpp"
 #include "ds41_staged_swa.hpp"
 #include "ds41_ced_tail_rows.hpp"
+#include "ds41_packed_sp_gather.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2675,6 +2676,17 @@ struct ForwardOutput {
     // LM head + argmax ONLY on each contiguous slot slice's tail row (`m == M - 1 || slot[m+1] != slot[m]`),
     // scattering results back into `sampled[m]` (e.g., 16 rows instead of 1,292 on C16 -> -35 ms!).
     bool lm_head_slice_tails_only = false;
+    // Rank-agreed engine guarantee that NO rank requests dense full-row diagnostic captures
+    // (`h_streams4_bf16_out`, `h_final_hidden_bf16_out`, or dense `h_local_logits_out`), allowing
+    // compact live-rows-only SP AllGather for taps and final H4. Must be identical on all ranks!
+    bool allow_compact_sp_gather = false;
+    // Rank-agreed flag requesting trailing <= 128 seed-tap rows in compact SP tap AllGather even
+    // when no draft model is loaded (e.g. `keep_dspark_seed_rows()` test hook). Must match across ranks!
+    bool capture_dspark_seed_rows = false;
+    // Rank-agreed flag indicating the engine owns the post-forward packed multi-slot DSpark
+    // seed schedule for `M > 128` (`kFwdFlagSeedPrefillDsparkWin`), suppressing cross-slot
+    // trailing-128 auto-seed inside `forward_tokens()`. Standalone callers leave this false.
+    bool engine_owns_packed_dspark_seed = false;
     // If true, skips LM head completely for this call (non-final prefill chunks -> 0.00 ms!).
     bool skip_lm_head = false;
     // If true, bypasses Cert-INT8 pruning so exact FP32 target logits remain
@@ -2992,6 +3004,7 @@ public:
 #endif
     const ds41::paired_32k::Paired32kDiag& paired_32k_diag() const noexcept { return paired_32k_diag_; }
     void reset_paired_32k_diag() noexcept { paired_32k_diag_.reset(); }
+    bool has_any_spec_snapshot() const noexcept { return kv_pool_.has_any_spec_snapshot(); }
     // Launches of the split W2 kernel since init: [0] with two fences per ticket release, [1] with one.
     const std::array<uint64_t, 2>& w2_fence_launches() const noexcept { return w2_fence_launches_; }
 
@@ -5552,6 +5565,17 @@ private:
     std::array<int32_t, kSwaWindow> pending_dspark_seed_slots_{};
     std::array<int32_t, kSwaWindow> pending_dspark_seed_pos_{};
     // Deferred batched-prefill DSpark SWA window commit queue (reads from d_batch_taps_)
+    std::vector<int32_t> h_compact_tap_rows_;
+    std::vector<int32_t> h_compact_h4_rows_;
+    ds41::packed_sp::BatchRowValidity batch_row_validity_{};
+    void invalidate_batch_row_state() noexcept {
+        dspark_last_batch_m_ = 0;
+        batch_row_validity_.reset_invalid();
+    }
+    void publish_batch_row_state(int batch_m, const ds41::packed_sp::BatchRowValidity& validity) {
+        dspark_last_batch_m_ = std::max(0, batch_m);
+        batch_row_validity_  = validity;
+    }
     std::vector<int32_t> pending_batch_seed_slots_;
     std::vector<int32_t> pending_batch_seed_rows_;
     std::vector<int32_t> pending_batch_seed_pos_;

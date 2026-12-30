@@ -1522,6 +1522,8 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     static_cast<uint64_t>(sizeof(ds41::runtime::Ds41Tp4Runtime::BlockVerifySlotReq)),
                     // Every rank takes part when rows are drawn again or their logits go to rank 0. 4: it also knows the token lists.
                     (eng->tp4_runtime.masked_draws_ready() ? 1ULL : 0ULL) | (eng->tp4_runtime.row_logits_ready() ? 2ULL : 0ULL) | 4ULL,
+                    // Compact live-row packed-SP AllGather wire sequence tag (prevents mixed old/new rank pairing).
+                    ds41::packed_sp::kStartupCompactSpTag,
                 };
                 if (eng->tp4_runtime.dspark_moe_m3_pdl_requested() && cfg->rank == 0u) {
                     const uint32_t elig_mask = eng->tp4_runtime.dspark_moe_m3_pdl_eligible_layer_mask();

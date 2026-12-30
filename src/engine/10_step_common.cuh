@@ -535,10 +535,11 @@ inline int dspark_batch_tap_row_cap(const ds41_engine_t* engine) noexcept {
     return std::min(engine->max_prefill_chunk, cap);
 }
 
-// audit P1-5: Computes the starting row `[auto_seed_begin .. M)` that
+// audit P1-5 + Fix 4B: Computes the starting row `[auto_seed_begin .. M)` that
 // `Ds41Tp4Runtime::forward_tokens()` already auto-seeded into DSpark's SWA-128 window
-// (returns `M` when nothing was auto-seeded). Matches `forward_tokens()` deterministically
-// across all ranks so batched prefill NEVER double-seeds taps or repeats sharded AllGathers!
+// (returns `M` when nothing was auto-seeded). Delegates to the exact shared helper in
+// `ds41::packed_sp::compute_auto_seed_start_row` so rank 0, workers, and runtime stay
+// in lockstep and never cross-slot auto-seed when M > kSwaWindow.
 inline int compute_forward_auto_seeded_start_row(
     bool has_dspark,
     bool lm_head_last_row_only,
@@ -548,46 +549,16 @@ inline int compute_forward_auto_seeded_start_row(
     const int32_t* positions,
     int M,
     bool win_kv_on,
-    bool has_spec_snapshot = false
+    bool has_spec_snapshot = false,
+    bool engine_owns_packed_dspark_seed = false
 ) {
-    if (!has_dspark || !win_kv_on || has_spec_snapshot || M <= 0 || !slot_ids || !positions) return M;
-
-    bool contiguous_single_slot = (M > 1);
-    for (int m = 1; m < M; ++m) {
-        if (slot_ids[m] != slot_ids[0] || positions[m] != positions[m - 1] + 1) {
-            contiguous_single_slot = false;
-            break;
-        }
-    }
-    bool all_slots_unique = !contiguous_single_slot;
-    if (M > 1 && all_slots_unique) {
-        uint64_t seen_lo[4] = {0ULL, 0ULL, 0ULL, 0ULL};
-        std::unordered_set<int32_t> seen_hi;
-        for (int m = 0; m < M; ++m) {
-            const int32_t s = slot_ids[m];
-            if (s >= 0 && s < 256) {
-                const uint64_t bit = 1ULL << (static_cast<unsigned>(s) & 63u);
-                uint64_t& word = seen_lo[static_cast<unsigned>(s) >> 6u];
-                if ((word & bit) != 0ULL) {
-                    all_slots_unique = false;
-                    break;
-                }
-                word |= bit;
-            } else if (!seen_hi.insert(s).second) {
-                all_slots_unique = false;
-                break;
-            }
-        }
-    }
-    const bool do_head = !skip_lm_head;
-    const bool is_prefill_chunk =
-        (M > 1) && (lm_head_last_row_only || !do_head || (prompt_total_len > 0u) ||
-                    (contiguous_single_slot && (positions[0] == 0 || M > ds41::runtime::kMaxSpecK + 1)));
-    if (!(is_prefill_chunk || all_slots_unique)) return M;
-    return M - std::min(M, ds41::kSwaWindow);
+    return ds41::packed_sp::compute_auto_seed_start_row(
+        has_dspark, lm_head_last_row_only, skip_lm_head, prompt_total_len,
+        slot_ids, positions, M, win_kv_on, has_spec_snapshot, ds41::runtime::kMaxSpecK,
+        engine_owns_packed_dspark_seed);
 }
 
-// Pass 12J + audit P1-5: Commit each distinct slot's trailing `<= 128` rows
+// Pass 12J + audit P1-5 + Fix 4B: Commit each distinct slot's trailing `<= 128` rows
 // captured in `d_batch_taps_` into the official DSpark SWA-128 KV window in exact
 // cross-rank lockstep (rank 0 + workers), skipping any slot whose entire trailing window
 // was ALREADY auto-seeded by `forward_tokens()` (`row >= auto_seeded_start_row`).
@@ -609,66 +580,20 @@ inline bool commit_batched_prefill_dspark_window_locked(
     const int tap_cap = std::min(M, dspark_batch_tap_row_cap(engine));
     if (tap_cap <= 0) return true;
 
-    struct SlotRows {
-        int32_t slot_id = -1;
-        std::vector<int32_t> rows;
-    };
-    std::vector<SlotRows> per_slot;
-    per_slot.reserve(16u);
-    std::unordered_map<int32_t, size_t> slot_to_idx;
-    slot_to_idx.reserve(16u);
-
-    for (int row = 0; row < tap_cap; ++row) {
-        const int32_t s = slot_ids[row];
-        const int32_t p = positions[row];
-        if (s < 0 || p < 0) continue;
-        auto it = slot_to_idx.find(s);
-        if (it == slot_to_idx.end()) {
-            const size_t idx = per_slot.size();
-            slot_to_idx.emplace(s, idx);
-            per_slot.push_back({s, {}});
-            per_slot.back().rows.push_back(row);
-        } else {
-            per_slot[it->second].rows.push_back(row);
-        }
-    }
-
-    std::vector<int32_t> win_slots;
-    std::vector<int32_t> win_rows;
-    std::vector<int32_t> win_pos;
-    win_slots.reserve(static_cast<size_t>(tap_cap));
-    win_rows.reserve(static_cast<size_t>(tap_cap));
-    win_pos.reserve(static_cast<size_t>(tap_cap));
-
-    for (const auto& sr : per_slot) {
-        const size_t n = sr.rows.size();
-        const size_t start = (n > static_cast<size_t>(ds41::kSwaWindow))
-            ? (n - static_cast<size_t>(ds41::kSwaWindow))
-            : 0u;
-        // Skip this slot completely if forward_tokens() already auto-seeded ALL of its
-        // trailing `<= 128` rows in exact ascending order!
-        if (n == 0u || sr.rows[start] >= auto_seeded_start_row) {
-            continue;
-        }
-        for (size_t i = start; i < n; ++i) {
-            const int32_t row = sr.rows[i];
-            win_slots.push_back(sr.slot_id);
-            win_rows.push_back(row);
-            win_pos.push_back(positions[row]);
-        }
-    }
-    if (win_slots.empty()) return true;
+    const auto sched = ds41::packed_sp::plan_batched_dspark_seed_schedule(
+        slot_ids, positions, M, tap_cap, auto_seeded_start_row);
+    if (sched.slots.empty()) return true;
 
     // Defer batched-prefill DSpark SWA seed off the TTFT critical path into decode step 1!
     if (allow_defer && engine->tp4_runtime.defer_dspark_seed_enabled()) {
         return engine->tp4_runtime.defer_dspark_window_from_batch(
-            win_slots.data(), win_rows.data(), win_pos.data(),
-            static_cast<int>(win_slots.size()), err_out);
+            sched.slots.data(), sched.rows.data(), sched.positions.data(),
+            static_cast<int>(sched.slots.size()), err_out);
     }
 
     return engine->tp4_runtime.commit_dspark_window_from_batch(
-        win_slots.data(), win_rows.data(), win_pos.data(),
-        static_cast<int>(win_slots.size()), err_out);
+        sched.slots.data(), sched.rows.data(), sched.positions.data(),
+        static_cast<int>(sched.slots.size()), err_out);
 }
 
 // ----------------------------------------------------------------------------

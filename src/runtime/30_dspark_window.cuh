@@ -20,6 +20,11 @@ bool Ds41Tp4Runtime::commit_slot_tap_from_batch(
         if (err_out) *err_out = "Invalid slot_id or batch_row in commit_slot_tap_from_batch";
         return false;
     }
+    if (!batch_row_validity_.tap_valid(batch_row, dspark_max_tap_rows_) ||
+        !batch_row_validity_.hidden_valid(batch_row, dspark_max_tap_rows_)) {
+        if (err_out) *err_out = "batch_row was not captured in compact SP pass (commit_slot_tap_from_batch)";
+        return false;
+    }
     if (async_ckpt_faulted_ || async_ckpt_fsm_.active) {
         if (!finish_pending_async_checkpoint(err_out)) return false;
     }
@@ -585,14 +590,11 @@ bool Ds41Tp4Runtime::defer_dspark_window_from_batch(
         if (err_out) *err_out = "Null pointer in defer_dspark_window_from_batch";
         return false;
     }
-    const int max_valid_row = std::min(dspark_last_batch_m_, dspark_max_tap_rows_);
-    for (int i = 0; i < count; ++i) {
-        if (slot_ids[i] < 0 || slot_ids[i] >= cfg_.max_slots ||
-            batch_rows[i] < 0 || batch_rows[i] >= max_valid_row ||
-            positions[i] < 0) {
-            if (err_out) *err_out = "Invalid slot_id, batch_row, or position in defer_dspark_window_from_batch";
-            return false;
-        }
+    if (!ds41::packed_sp::validate_batch_window_rows(
+            batch_row_validity_, dspark_last_batch_m_, dspark_max_tap_rows_, cfg_.max_slots,
+            slot_ids, batch_rows, positions, count)) {
+        if (err_out) *err_out = "Invalid or uncaptured slot_id, batch_row, or position in defer_dspark_window_from_batch";
+        return false;
     }
     const size_t new_size = pending_batch_seed_slots_.size() + static_cast<size_t>(count);
     pending_batch_seed_slots_.reserve(new_size);
@@ -627,6 +629,9 @@ bool Ds41Tp4Runtime::project_dspark_seed_main(
     const int tap_dim = dsp.num_taps * H;
 
     // 1. Batched main_proj + main_norm ONCE across all `count` rows (`[count, 15360] -> [count, 5120]`)
+    // When DS41_TC_DECODE_GEMV=0, force MMA sequential-K accumulation across all seed chunk counts
+    // (`M = 1..128`) so split seed fragments (e.g. 128+1) match bit-for-bit without GEMV warp-sum drift.
+    const bool force_seq_k = !dspark_cfg_.tc_decode_gemv;
     const bool use_fp4_main = dspark_seed_fp4_main();
     const bool use_shard_main = !force_local_main_proj && should_shard_dspark_main_proj(count);
     if (use_shard_main) {
@@ -642,7 +647,7 @@ bool Ds41Tp4Runtime::project_dspark_seed_main(
         } else {
             launch_linear_fp8(d_taps, d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
                               dsp.main_proj, d_sharded_ag_tx_, true,
-                              count, n_local, tap_dim, row_off, 0, stream_);
+                              count, n_local, tap_dim, row_off, 0, stream_, force_seq_k);
         }
         const size_t elems_per_rank = static_cast<size_t>(count) * static_cast<size_t>(rows.slot);
         if (count == 1 && W == kWorldSize) {
@@ -665,7 +670,7 @@ bool Ds41Tp4Runtime::project_dspark_seed_main(
                 d_dspark_seed_x_, count, H, tap_dim, 0, 0, stream_);
         } else {
             launch_linear_fp8(d_taps, d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
-                              dsp.main_proj, d_dspark_seed_x_, true, count, H, tap_dim, 0, 0, stream_);
+                              dsp.main_proj, d_dspark_seed_x_, true, count, H, tap_dim, 0, 0, stream_, force_seq_k);
         }
     }
     if (dspark_cfg_.fast_p17f && H == kHiddenSize) {
@@ -693,8 +698,10 @@ void Ds41Tp4Runtime::launch_dspark_seed_wkv(int m, int count, __nv_bfloat16* d_k
             dspark_layers_fp4_[static_cast<size_t>(m)].wkv,
             d_kv_out, count, kHeadDim, kHiddenSize, 0, 0, stream_);
     } else {
+        const bool force_seq_k = !dspark_cfg_.tc_decode_gemv;
         launch_linear_fp8_prequant(d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
-                                   lw.wkv, d_kv_out, true, count, kHeadDim, kHiddenSize, 0, 0, stream_);
+                                   lw.wkv, d_kv_out, true, count, kHeadDim, kHiddenSize, 0, 0, stream_,
+                                   1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_seq_k);
     }
 }
 
@@ -823,6 +830,7 @@ bool Ds41Tp4Runtime::seed_dspark_window_prologue_graphed(int C_pad, std::string*
                              d_dspark_seed_act_sc_, C_pad, tap_dim, stream_);
 
     // 2. Batched `main_proj` (sharded TP4 or unsharded, MXFP4 when dense FP4 active!)
+    const bool force_seq_k = !dspark_cfg_.tc_decode_gemv;
     const bool use_fp4_main = dspark_seed_fp4_main();
     const bool use_shard_main = should_shard_dspark_main_proj(C_pad);
     if (use_shard_main) {
@@ -837,7 +845,8 @@ bool Ds41Tp4Runtime::seed_dspark_window_prologue_graphed(int C_pad, std::string*
         } else {
             launch_linear_fp8_prequant(d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
                               dsp.main_proj, d_sharded_ag_tx_, true,
-                              C_pad, n_local, tap_dim, row_off, 0, stream_);
+                              C_pad, n_local, tap_dim, row_off, 0, stream_,
+                              1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_seq_k);
         }
         const size_t elems_per_rank = static_cast<size_t>(C_pad) * static_cast<size_t>(rows.slot);
         prep_mark(p38a::AgStart);
@@ -855,7 +864,8 @@ bool Ds41Tp4Runtime::seed_dspark_window_prologue_graphed(int C_pad, std::string*
                 d_dspark_seed_x_, C_pad, H, tap_dim, 0, 0, stream_);
         } else {
             launch_linear_fp8_prequant(d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
-                              dsp.main_proj, d_dspark_seed_x_, true, C_pad, H, tap_dim, 0, 0, stream_);
+                              dsp.main_proj, d_dspark_seed_x_, true, C_pad, H, tap_dim, 0, 0, stream_,
+                              1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_seq_k);
         }
     }
 
@@ -874,7 +884,8 @@ bool Ds41Tp4Runtime::seed_dspark_window_prologue_graphed(int C_pad, std::string*
                 d_dspark_seed_kv_, C_pad, kHeadDim, H, 0, 0, stream_);
         } else {
             launch_linear_fp8_prequant(d_dspark_seed_act_fp8_, d_dspark_seed_act_sc_,
-                                       lw.wkv, d_dspark_seed_kv_, true, C_pad, kHeadDim, H, 0, 0, stream_);
+                                       lw.wkv, d_dspark_seed_kv_, true, C_pad, kHeadDim, H, 0, 0, stream_,
+                                       1, 0, 0, 0, 0, 0, nullptr, nullptr, false, force_seq_k);
         }
         ds41::dspark_p17f::dspark_kv_norm_rope_qdq_scatter_pred_kernel<><<<C_pad, 256, 0, stream_>>>(
             d_dspark_seed_kv_, lw.kv_norm.data, lw.kv_norm.dtype,
@@ -927,14 +938,11 @@ bool Ds41Tp4Runtime::commit_dspark_window_from_batch_impl(
         if (err_out) *err_out = "Null pointer in commit_dspark_window_from_batch";
         return false;
     }
-    const int max_valid_row = std::min(dspark_last_batch_m_, dspark_max_tap_rows_);
-    for (int i = 0; i < count; ++i) {
-        if (slot_ids[i] < 0 || slot_ids[i] >= cfg_.max_slots ||
-            batch_rows[i] < 0 || batch_rows[i] >= max_valid_row ||
-            positions[i] < 0) {
-            if (err_out) *err_out = "Invalid slot_id, batch_row, or position in commit_dspark_window_from_batch";
-            return false;
-        }
+    if (!ds41::packed_sp::validate_batch_window_rows(
+            batch_row_validity_, dspark_last_batch_m_, dspark_max_tap_rows_, cfg_.max_slots,
+            slot_ids, batch_rows, positions, count)) {
+        if (err_out) *err_out = "Invalid or uncaptured slot_id, batch_row, or position in commit_dspark_window_from_batch";
+        return false;
     }
 
     if (auto* ps = h_c1_; ps && ps->awaiting_commit) {

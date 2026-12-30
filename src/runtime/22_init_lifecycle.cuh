@@ -521,7 +521,7 @@ bool Ds41Tp4Runtime::init(
         }
     }
     dspark_max_tap_rows_ = std::min(max_M, 2048);
-    dspark_last_batch_m_ = 0;
+    invalidate_batch_row_state();
 
     // On NVMe-offload worlds (`W <= 2`), probe GB10 Display Carve-Out (+1,968 MiB physical LPDDR5X
     // outside Linux MemTotal) early so large static GPU scratch buffers and/or Mode A resident
@@ -5195,7 +5195,7 @@ void Ds41Tp4Runtime::destroy() {
     dspark_win_last_pos_.clear();
     dspark_win_valid_count_.clear();
     dspark_win_slot_epoch_.clear();
-    dspark_last_batch_m_ = 0;
+    invalidate_batch_row_state();
     for (int L = 0; L < kNumLayers; ++L) {
         freep(d_hc_attn_hilo_[L]);
         freep(d_hc_ffn_hilo_[L]);

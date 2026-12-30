@@ -168,6 +168,94 @@ __global__ void rt_capture_last_hidden_kernel(
     ds41::prim::pdl_launch_dependents<USE_PDL>();
 }
 
+// Compact live-row SP tap pack & scatter kernels (0-ULP match to rt_sp_mhc_mean_tap_local_kernel / rt_sp_scatter_taps_kernel!)
+__global__ void rt_sp_compact_mhc_mean_tap_local_kernel(
+    const __nv_bfloat16* __restrict__ h4_all,         // [M, 4, H]
+    const int32_t* __restrict__ live_rows_self,       // [cnt]
+    __nv_bfloat16* __restrict__ out_q,                // [cnt, H]
+    int cnt, int H
+) {
+    const int r = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (r >= cnt || d >= H) return;
+    const size_t g = static_cast<size_t>(live_rows_self[r]);
+    const size_t base = g * 4 * H;
+    const float avg = 0.25f * (
+        __bfloat162float(h4_all[base + 0 * H + d]) +
+        __bfloat162float(h4_all[base + 1 * H + d]) +
+        __bfloat162float(h4_all[base + 2 * H + d]) +
+        __bfloat162float(h4_all[base + 3 * H + d]));
+    out_q[static_cast<size_t>(r) * H + d] = __float2bfloat16(avg);
+}
+
+__global__ void rt_sp_compact_scatter_taps_kernel(
+    const __nv_bfloat16* __restrict__ packed_all,     // [W, max_live, H]
+    const int32_t* __restrict__ live_rows_all,        // [total_live]
+    SpCompactRankMeta4 meta,
+    int max_live,
+    const int32_t* __restrict__ tap_slot_dst,         // [M]
+    __nv_bfloat16* __restrict__ batch_taps,           // [max_tap_rows, num_taps, H] (nullable)
+    __nv_bfloat16* __restrict__ slot_taps,            // [max_slots, num_taps, H] (nullable)
+    int max_tap_rows, int num_taps, int tap_idx, int H,
+    __nv_bfloat16* __restrict__ seed_taps = nullptr,  // [<=128, num_taps, H] (nullable)
+    int seed_tail_off = 0
+) {
+    const int src = static_cast<int>(blockIdx.z);
+    const int r   = static_cast<int>(blockIdx.y);
+    const int d   = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (r >= meta.cnt[src] || d >= H) return;
+    const int g = live_rows_all[meta.off[src] + r];
+    const __nv_bfloat16 bv = packed_all[(static_cast<size_t>(src) * max_live + r) * H + d];
+    if (batch_taps != nullptr && g < max_tap_rows) {
+        batch_taps[(static_cast<size_t>(g) * num_taps + tap_idx) * H + d] = bv;
+    }
+    if (seed_taps != nullptr && g >= seed_tail_off) {
+        const int sr = g - seed_tail_off;
+        if (sr < kSwaWindow) {
+            seed_taps[(static_cast<size_t>(sr) * num_taps + tap_idx) * H + d] = bv;
+        }
+    }
+    if (slot_taps != nullptr && tap_slot_dst != nullptr) {
+        const int dst_slot = tap_slot_dst[g];
+        if (dst_slot >= 0) {
+            slot_taps[(static_cast<size_t>(dst_slot) * num_taps + tap_idx) * H + d] = bv;
+        }
+    }
+}
+
+// Capture collapsed final hidden state `[num_live, H]` BF16 for indexed live rows only
+__global__ void rt_capture_last_hidden_indexed_kernel(
+    const __nv_bfloat16* __restrict__ h4,
+    const float* __restrict__ pre_mix,
+    const int32_t* __restrict__ live_rows,
+    const int32_t* __restrict__ tap_slot_dst,
+    __nv_bfloat16* __restrict__ batch_hidden, // [max_tap_rows, H] (nullable)
+    __nv_bfloat16* __restrict__ slot_hidden,  // [max_slots, H] (nullable)
+    int num_live, int max_tap_rows, int H
+) {
+    const int idx = static_cast<int>(blockIdx.y);
+    const int d   = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= num_live || d >= H) return;
+    const int m = live_rows[idx];
+    const size_t base = static_cast<size_t>(m) * 4 * H;
+    const float acc =
+        pre_mix[m * 4 + 0] * __bfloat162float(h4[base + 0 * H + d]) +
+        pre_mix[m * 4 + 1] * __bfloat162float(h4[base + 1 * H + d]) +
+        pre_mix[m * 4 + 2] * __bfloat162float(h4[base + 2 * H + d]) +
+        pre_mix[m * 4 + 3] * __bfloat162float(h4[base + 3 * H + d]);
+    const __nv_bfloat16 bv = __float2bfloat16(acc);
+
+    if (batch_hidden != nullptr && m < max_tap_rows) {
+        batch_hidden[static_cast<size_t>(m) * H + d] = bv;
+    }
+    if (slot_hidden != nullptr && tap_slot_dst != nullptr) {
+        const int dst_slot = tap_slot_dst[m];
+        if (dst_slot >= 0) {
+            slot_hidden[static_cast<size_t>(dst_slot) * H + d] = bv;
+        }
+    }
+}
+
 // Snapshot SWA ring slots `(base_pos + j) & 127` for `j = 0..snap_cnt-1` before speculative verify
 __global__ void rt_kv_win_ring_snapshot_kernel(
     const __nv_bfloat16* __restrict__ win_ring, // [max_slots, num_layers, 128, 512]

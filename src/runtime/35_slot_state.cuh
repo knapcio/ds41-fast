@@ -1283,6 +1283,9 @@ bool Ds41Tp4Runtime::stored_rows_ready(const ds41::grammar::MaskedRow* rows, int
     for (int i = 0; i < n; ++i) {
         const auto& r = rows[i];
         if (r.slot < 0 || r.slot >= cfg_.max_slots || r.position < 0 || r.batch_row >= pass_rows) return fail("row out of range");
+        if (r.batch_row >= 0 && !batch_row_validity_.hidden_valid(r.batch_row, dspark_max_tap_rows_)) {
+            return fail("row not captured in compact SP pass");
+        }
         in.seeds[i]  = r.seed;
         in.pos[i]    = static_cast<uint64_t>(r.position);
         in.temps[i]  = r.temperature;

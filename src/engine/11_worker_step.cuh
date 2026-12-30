@@ -1206,6 +1206,8 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
                 ds41::runtime::ForwardOutput fout{};
                 fout.lm_head_last_row_only = (fwd_flags & 2u) != 0u;
                 fout.lm_head_slice_tails_only = (fwd_flags & kFwdFlagLmHeadSliceTails) != 0u;
+                fout.allow_compact_sp_gather  = fout.lm_head_slice_tails_only;
+                fout.engine_owns_packed_dspark_seed = (fwd_flags & kFwdFlagSeedPrefillDsparkWin) != 0u;
                 fout.skip_lm_head = (fwd_flags & 4u) != 0u;
                 fout.keep_full_logits = (fwd_flags & 8u) != 0u;
                 fout.skip_target_sample = (fwd_flags & 16u) != 0u;
@@ -1249,6 +1251,7 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
                     engine->tp4_runtime.tp2_set_lone_request((fwd_flags & kFwdFlagLoneRequest) != 0u, 0u);
                     nvme_kv_sync_offload_decode_pause_locked(engine, /*in_decode_step=*/false);
                 }
+                const bool pre_fwd_has_spec_snap = engine->tp4_runtime.has_any_spec_snapshot();
                 std::string ferr;
                 bool fwd_ok = false;
                 {
@@ -1344,7 +1347,9 @@ inline ds41_status_t step_worker_dispatch_locked(ds41_engine_t* engine, ds41::ph
                         slot_ids.data(),
                         positions.data(),
                         M,
-                        engine->tp4_runtime.effective_dspark_win_kv());
+                        engine->tp4_runtime.effective_dspark_win_kv(),
+                        pre_fwd_has_spec_snap,
+                        fout.engine_owns_packed_dspark_seed);
                     std::string werr;
                     const bool allow_defer = !fout.skip_lm_head && fout.lm_head_slice_tails_only;
                     if (!commit_batched_prefill_dspark_window_locked(
