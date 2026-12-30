@@ -1815,7 +1815,8 @@ inline int32_t max_short_prompts(const ds41_engine_t* engine) noexcept {
 }
 inline ds41::PrefillOrder prefill_order_of(const ds41_engine_t* engine) {
     ds41::PrefillOrder order = engine->prefill_order;
-    order.one_group = (engine->slice.share.on() && engine->slice.cfg.force_mask == 0u) || nvme_offload_active_locked(engine);
+    order.one_group = (engine->slice.share.on() && engine->slice.cfg.force_mask == 0u) ||
+                      nvme_offload_active_locked(engine) || engine->followup_shared;
     return order;
 }
 

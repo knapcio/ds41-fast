@@ -27,6 +27,66 @@ inline constexpr int kMaxChats = ds41::kMaxActiveRequests;
 // A batch of new prompts with at most so many rows leaves the record that lets their first follow-ups continue.
 inline constexpr int kRecordRows = kMaxRows;
 
+// Pause-bounded row limits when at least one other chat is actively mid-decode:
+//   - W <= 1 (1-node NVMe offload): 512 rows (matches decode_share::kWholeRows)
+//   - W == 2 (2-node NVMe offload): 639 rows (strictly below the 640-row SP / workspace-loan reclaim cliff)
+//   - W >= 3 (all experts resident): 1,024 rows (256 rows/rank at W=4)
+// When no chat is actively mid-decode (burst TTFT across 4..64 chats), the full configured cap
+// (up to kMaxRows = 2,048 rows) runs in one pass.
+inline constexpr int kBesideAnswerMaxRowsTp1      = 512;
+inline constexpr int kBesideAnswerMaxRowsTp2      = 639;
+inline constexpr int kBesideAnswerMaxRowsResident = 1024;
+
+inline constexpr int beside_answer_max_rows(int world_size) noexcept {
+    if (world_size <= 1) return kBesideAnswerMaxRowsTp1;
+    if (world_size == 2) return kBesideAnswerMaxRowsTp2;
+    return kBesideAnswerMaxRowsResident;
+}
+
+inline constexpr int effective_max_rows(
+    int configured_max_rows,
+    int world_size,
+    bool has_active_decoders
+) noexcept {
+    int cap = std::min(configured_max_rows, kMaxRows);
+    if (cap < 1) cap = 1;
+    if (has_active_decoders) {
+        cap = std::min(cap, beside_answer_max_rows(world_size));
+    }
+    return cap;
+}
+
+// Group-boundary yield decision in the prefill group loop (`12_step_tp4.cuh`):
+//   - Never yields before the first group of a step or when no live decoder currently exists
+//     (so an idle burst whose first group hits EOS/terminal still runs its second idle group).
+//   - When `share_on` (`DS41_DECODE_SHARE`) is on and live decoders exist, yields after group 0.
+//   - When `followup_shared` (`DS41_FOLLOWUP_SHARED`) is on and live decoders exist:
+//       * Yields after any executed follow-up group (`ran_followup_group`) before trailing
+//         follow-up or ordinary groups so live decoders get a decode opportunity before more prefill.
+//       * Yields before any subsequent follow-up group (`next_is_followup`) so it is replanned
+//         under the active-decoder cap on the next step.
+//       * If the step started idle (`!planned_for_active_decoders`) and the next group exceeds
+//         `beside_cap` now that live decoders exist, yields so the untouched suffix is replanned.
+inline constexpr bool should_yield_before_group(
+    bool share_on,
+    bool followup_shared,
+    bool is_first_group,
+    bool planned_for_active_decoders,
+    bool has_live_decoders_now,
+    bool ran_followup_group,
+    bool next_is_followup,
+    int  next_group_rows,
+    int  beside_cap
+) noexcept {
+    if (is_first_group || !has_live_decoders_now) return false;
+    if (share_on) return true;
+    if (!followup_shared) return false;
+    if (ran_followup_group) return true;
+    if (next_is_followup) return true;
+    if (!planned_for_active_decoders && next_group_rows > beside_cap) return true;
+    return false;
+}
+
 // DS41_FOLLOWUP_SHARED (default 0): only "1" turns it on.
 inline bool enabled_from_env() noexcept {
     const char* e = std::getenv("DS41_FOLLOWUP_SHARED");

@@ -1021,7 +1021,17 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         pf_order);
     const int eff_pf_batch_cap =
         ds41::decode_share::batch_rows(short_batch_rows(engine), resident_decoders > 0 && passes_beside_answers(engine));
-    const int followup_cap = std::min(eff_pf_batch_cap, engine->followup_max_rows);
+    const int followup_decoders = engine->followup_shared
+        ? (step_counts_answers(engine) ? resident_decoders : count_decoders().live_streams)
+        : 0;
+    const int followup_beside_cap = std::min(
+        eff_pf_batch_cap,
+        ds41::followup_pass::effective_max_rows(
+            engine->followup_max_rows, static_cast<int>(engine->cfg.world_size), /*has_active_decoders=*/true));
+    const int followup_cap = std::min(
+        eff_pf_batch_cap,
+        ds41::followup_pass::effective_max_rows(
+            engine->followup_max_rows, static_cast<int>(engine->cfg.world_size), followup_decoders > 0));
     const auto followup_rows = [&](uint64_t id) { return followup_rows_to_share(engine->reqs.at(id)); };
     const auto same_glp = [&](uint64_t a, uint64_t b) { return engine->reqs.at(a).glp_active == engine->reqs.at(b).glp_active; };
     if (engine->followup_shared && !pf_plan.empty()) {
@@ -1030,7 +1040,6 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             pf_plan, pf_q, engine->max_prefill_chunk, eff_pf_short_thresh, engine->prefill_fairness, pf_order, followup_cap,
             [&](uint64_t id) { return same_glp(leader, id) ? followup_rows(id) : 0; });
     }
-    for (const auto& sl : pf_plan) engine->reqs.at(sl.request_id).prefill_wait_turns = 0;
     // Dual-model GLP isolation: never pack stock (glp=0) and steered (glp=1) prefill slices into one batch.
     std::vector<uint8_t> pf_glp_class;
     ds41::dual_glp::partition_prefill_plan_by_glp(
@@ -1382,10 +1391,31 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         return advance_slice(/*start=*/true);
     };
 
+    bool ran_followup_group = false;
     for (const auto& grp : pf_groups) {
         if (!ds41::prefill_group_may_start(slice.active())) break;
-        // DS41_DECODE_SHARE: next to an answer one group per step. Only short prompts have more, and the others stay queued.
-        if (share_on && &grp != pf_groups.data() && count_decoders().live_streams > 0) break;
+        // DS41_DECODE_SHARE / DS41_FOLLOWUP_SHARED: beside live decoders yield after a bounded
+        // group so active decoders get a decode opportunity before more prefill, and re-check
+        // current live decoders after group 0 in case an idle burst just started streaming.
+        const bool is_first_group = (&grp == pf_groups.data());
+        const bool grp_is_followup =
+            engine->followup_shared && followup_rows(pf_plan[grp.start_idx].request_id) > 0;
+        const bool has_live_decoders_now =
+            (!is_first_group && (share_on || engine->followup_shared))
+                ? (count_decoders().live_streams > 0)
+                : false;
+        if (ds41::followup_pass::should_yield_before_group(
+                share_on,
+                engine->followup_shared,
+                is_first_group,
+                /*planned_for_active_decoders=*/followup_decoders > 0,
+                has_live_decoders_now,
+                ran_followup_group,
+                grp_is_followup,
+                grp.total_tokens,
+                followup_beside_cap)) {
+            break;
+        }
         // Tokens ready before this group runs (exact prefix hits, earlier groups' first tokens).
         publish_early_locked(engine, produced);
         note_lone_request();
@@ -1409,6 +1439,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
             const int chunk = chunk_sel;
             if (chunk <= 0) continue;
+            r.prefill_wait_turns = 0;
+            if (grp_is_followup) ran_followup_group = true;
             const bool is_cold_first_chunk = (r.prefill_done == 0);
             // DS41_PREFIX_MICRO_CONT: the rows before resume_first_chunk ends need the prefill kernels.
             const bool force_prefill_class = was_resume_first && r.resume_force_class;
@@ -2211,6 +2243,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         }
         const int total_M = static_cast<int>(token_ids.size());
         if (total_M <= 0) continue;
+        for (const auto& pm : packed) engine->reqs.at(pm.request_id).prefill_wait_turns = 0;
+        if (grp_is_followup) ran_followup_group = true;
 
         const bool batch_step_glp = engine->reqs.at(packed[0].request_id).glp_active;
         const uint32_t batch_glp_fwd_flag =
