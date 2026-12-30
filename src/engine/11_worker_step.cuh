@@ -58,11 +58,7 @@ inline bool exec_worker_truncate_locked(
                 win_pos.push_back(item.base_pos + r);
             }
         }
-        if (item.slot_id >= 0 && static_cast<size_t>(item.slot_id) < engine->slot_history.size() &&
-            item.new_len >= 0 &&
-            engine->slot_history[static_cast<size_t>(item.slot_id)].size() > static_cast<size_t>(item.new_len)) {
-            engine->slot_history[static_cast<size_t>(item.slot_id)].resize(static_cast<size_t>(item.new_len));
-        }
+        truncate_slot_history_locked(engine, item.slot_id, item.new_len);
     }
     if (!win_slots.empty() && engine->tp4_runtime.has_dspark()) {
         std::string werr;

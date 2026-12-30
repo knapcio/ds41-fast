@@ -316,6 +316,28 @@ inline void record_slot_history_locked(
     }
 }
 
+// Lockstep slot-history truncation executed identically on Rank 0 and Workers.
+// Also rewinds `DS41_DRAFT_VOCAB` history when a rejected speculative tail contained
+// an excluded token so rejected drafts never poison small-vocab drafting for 256 tokens.
+inline void truncate_slot_history_locked(
+    ds41_engine_t* engine,
+    int32_t slot_id,
+    int32_t new_len
+) noexcept {
+    if (!engine || slot_id < 0 ||
+        static_cast<size_t>(slot_id) >= engine->slot_history.size() ||
+        new_len < 0) {
+        return;
+    }
+    auto& sh = engine->slot_history[static_cast<size_t>(slot_id)];
+    if (sh.size() > static_cast<size_t>(new_len)) {
+        sh.resize(static_cast<size_t>(new_len));
+    }
+    if (engine->use_tp4_runtime) {
+        engine->tp4_runtime.rewind_draft_vocab(slot_id, sh);
+    }
+}
+
 // Shared lockstep prepare/finish fork helpers executed identically on Rank 0 & Ranks 1..3!
 inline bool exec_prepare_fork_locked(ds41_engine_t* engine, const WireForkCmd& fc, bool solo_prep = false) {
     if (!engine || fc.num_forks < 1 || fc.num_forks > kMaxWireForkBranches) return false;

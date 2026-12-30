@@ -154,8 +154,21 @@ public:
         if (last_.empty() || slots == nullptr || tokens == nullptr || positions == nullptr) return;
         for (int m = 0; m < rows; ++m) {
             if (kept(tokens[m]) || slots[m] < 0 || static_cast<size_t>(slots[m]) >= last_.size()) continue;
-            last_[static_cast<size_t>(slots[m])] = {epoch_of(slots[m]), positions[m], true};
+            const uint64_t ep = epoch_of(slots[m]);
+            Last& cur = last_[static_cast<size_t>(slots[m])];
+            if (!cur.any || cur.epoch != ep || positions[m] >= cur.position) {
+                cur = {ep, positions[m], true};
+            }
         }
+    }
+
+    // Rewind after speculative rollback/truncation to `new_len` committed tokens in `tokens[0..new_len)`.
+    // Zero-cost when no dropped token lies in the rolled-back tail `[new_len, ...)`.
+    void rewind(int32_t slot, const int32_t* tokens, size_t new_len, uint64_t epoch) noexcept {
+        if (slot < 0 || static_cast<size_t>(slot) >= last_.size()) return;
+        const Last& l = last_[static_cast<size_t>(slot)];
+        if (!l.any || l.epoch != epoch || static_cast<int64_t>(l.position) < static_cast<int64_t>(new_len)) return;
+        follow(slot, tokens, new_len, epoch);
     }
 
     // The text of a slot now is these tokens, for example from the prefix cache: nobody fed them in this slot.

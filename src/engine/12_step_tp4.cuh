@@ -7567,11 +7567,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                             win_pos.push_back(item.base_pos + r);
                         }
                     }
-                    if (item.slot_id >= 0 && static_cast<size_t>(item.slot_id) < engine->slot_history.size() &&
-                        item.new_len >= 0 &&
-                        engine->slot_history[static_cast<size_t>(item.slot_id)].size() > static_cast<size_t>(item.new_len)) {
-                        engine->slot_history[static_cast<size_t>(item.slot_id)].resize(static_cast<size_t>(item.new_len));
-                    }
+                    truncate_slot_history_locked(engine, item.slot_id, item.new_len);
                 }
                 if (!win_slots.empty() && engine->tp4_runtime.has_dspark()) {
                     std::string werr;

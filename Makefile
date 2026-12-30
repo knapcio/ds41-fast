@@ -808,6 +808,10 @@ $(BUILD)/test_draft_vocab_host: tests/test_draft_vocab_host.cpp $(DRAFT_VOCAB_HE
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_draft_vocab_host
+$(BUILD)/test_l2pin_draftvocab_fix_host: tests/test_l2pin_draftvocab_fix_host.cpp include/ds41_prefill_w2_l2reuse_plan.hpp $(DRAFT_VOCAB_HEADERS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_l2pin_draftvocab_fix_host
 TOKEN_FILTER_HEADERS := include/ds41_sampler.hpp include/ds41_grammar_mask.hpp include/ds41_token_list.hpp include/ds41_numeric_guard.hpp include/ds41_tp_layout.hpp include/ds41_config.h
 $(BUILD)/gen/decode_scratch.inc: src/engine/09_engine_state.cuh tests/extract_methods.py | $(BUILD)
 	@mkdir -p $(@D)
@@ -1623,6 +1627,7 @@ HOST_TESTS += ./$(BUILD)/test_dspark_lmhead_host
 HOST_TESTS += ./$(BUILD)/test_lmhead_g16_host
 HOST_TESTS += ./$(BUILD)/test_dspark_head_g16_host
 HOST_TESTS += ./$(BUILD)/test_draft_vocab_host
+HOST_TESTS += ./$(BUILD)/test_l2pin_draftvocab_fix_host
 HOST_TESTS += ./$(BUILD)/test_token_filter_host
 HOST_TESTS += ./$(BUILD)/test_token_list_host
 HOST_TESTS += ./$(BUILD)/test_checked_tokens_host
@@ -1968,6 +1973,9 @@ $(ASAN_BUILD)/test_dspark_head_g16_host: tests/test_dspark_head_g16_host.cpp inc
 $(ASAN_BUILD)/test_draft_vocab_host: tests/test_draft_vocab_host.cpp $(DRAFT_VOCAB_HEADERS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
+$(ASAN_BUILD)/test_l2pin_draftvocab_fix_host: tests/test_l2pin_draftvocab_fix_host.cpp include/ds41_prefill_w2_l2reuse_plan.hpp $(DRAFT_VOCAB_HEADERS) | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
+
 $(ASAN_BUILD)/test_token_filter_host: $(TOKEN_FILTER_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -I$(BUILD)/gen $< -o $@
 
@@ -2084,6 +2092,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_lmhead_g16_host \
 	$(ASAN_BUILD)/test_dspark_head_g16_host \
 	$(ASAN_BUILD)/test_draft_vocab_host \
+	$(ASAN_BUILD)/test_l2pin_draftvocab_fix_host \
 	$(ASAN_BUILD)/test_token_filter_host \
 	$(ASAN_BUILD)/test_sha256_host \
 	$(ASAN_BUILD)/test_kv_nvme_l2_host \

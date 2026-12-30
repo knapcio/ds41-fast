@@ -2819,6 +2819,9 @@ public:
     void follow_draft_vocab(int32_t slot, const std::vector<int32_t>& tokens) noexcept {
         if (draft_vocab_.rows > 0 && slot >= 0) draft_vocab_follow_.follow(slot, tokens.data(), tokens.size(), kv_pool_.slot_reset_epoch(slot));
     }
+    void rewind_draft_vocab(int32_t slot, const std::vector<int32_t>& tokens) noexcept {
+        if (draft_vocab_.rows > 0 && slot >= 0) draft_vocab_follow_.rewind(slot, tokens.data(), tokens.size(), kv_pool_.slot_reset_epoch(slot));
+    }
     void note_draft_vocab(const int32_t* slot_ids, const int32_t* token_ids, const int32_t* positions, int count) noexcept {
         if (draft_vocab_.rows > 0) draft_vocab_follow_.note(slot_ids, token_ids, positions, count, [&](int slot) { return kv_pool_.slot_reset_epoch(slot); });
     }

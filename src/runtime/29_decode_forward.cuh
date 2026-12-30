@@ -944,32 +944,26 @@ bool Ds41Tp4Runtime::forward_tokens(
     DecodeMetaSlabScopeGuard dec_meta_slab_guard{this, use_dec_meta_slab, csa2_grouped, may_cut_rows};
 
     // Ensure decode never inherits a persisting L2 reservation from a prior prefill,
-    // pre-arm persisting L2 ONCE before the layer loop for qualifying prefill (never inside per-layer W2!),
+    // pre-arm persisting L2 ONCE before the layer loop for qualifying prefill (never on decode,
+    // including M = 129..192, and never inside per-layer W2!),
     // and cleanly release any persisting L2 reservation after prefill finishes & syncs!
-    if (M <= kDecodeGraphMaxM && l2_persist_cur_bytes_ > 0u) {
+    if ((!gin.is_prefill || M <= kDecodeGraphMaxM) && l2_persist_cur_bytes_ > 0u) {
         reset_w2_l2_pin_limit();
-    } else if (M > 128 && l2_persist_max_bytes_ > 0u) {
-        size_t want_pin = 0u;
-        if (env_prefill_w2_l2pin() &&
-            (env_batch_invariant_exact() == 0 || M > 1024 || M >= 16384)) {
-            const size_t p15q_pin = (M >= 16384) ? std::min<size_t>(16u * 1024u * 1024u, l2_persist_max_bytes_)
-                                                 : l2_persist_max_bytes_;
-            const char* sp_e = std::getenv("DS41_SP_PREFILL");
-            const bool sp_on = (!sp_e || sp_e[0] == '\0' || std::atoi(sp_e) != 0);
-            // Pre-arm only when hardware L2 pinning will actually be used (M >= 16384 or SP banded overlap!)
-            if (M >= 16384 || (sp_world_ok() && sp_on)) {
-                want_pin = p15q_pin;
-            }
-        }
-        // Pre-arm Direct-MR-compatible 13 MiB persisting L2 cap once per prefill
-        // (reset to 0 by W2L2PinResetGuard after prefill sync so decode is 100% untouched!).
-        const size_t p24a_pin = ds41::prefill_p24a::prearm_p24a_l2_pin_bytes(
-            M, l2_persist_max_bytes_, l2_policy_max_win_bytes_,
+    }
+    if (gin.is_prefill && M > 128 && l2_persist_max_bytes_ > 0u) {
+        const char* sp_e = std::getenv("DS41_SP_PREFILL");
+        const bool sp_on = (!sp_e || sp_e[0] == '\0' || std::atoi(sp_e) != 0);
+        // Pre-arm once per qualifying prefill (reset to 0 by W2L2PinResetGuard after prefill sync
+        // so decode is 100% untouched!).
+        const auto pin_plan = ds41::prefill_p24a::plan_forward_w2_l2_pin(
+            gin.is_prefill, M, kDecodeGraphMaxM, /*cur_pin_bytes=*/0u,
+            l2_persist_max_bytes_, l2_policy_max_win_bytes_,
+            env_prefill_w2_l2pin(), env_batch_invariant_exact() != 0,
+            sp_world_ok() && sp_on,
             ds41::prefill_p24a::env_w2_p24a_enabled(),
             ds41::prefill_p24a::env_w2_p24a_l2pin_mb());
-        if (p24a_pin > want_pin) want_pin = p24a_pin;
-        if (want_pin > 0u) {
-            ensure_w2_l2_pin_limit(want_pin);
+        if (pin_plan.prearm_bytes > 0u) {
+            ensure_w2_l2_pin_limit(pin_plan.prearm_bytes);
         }
     }
     struct W2L2PinResetGuard {

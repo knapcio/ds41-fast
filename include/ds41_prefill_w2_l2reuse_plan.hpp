@@ -196,15 +196,60 @@ inline size_t prearm_p24a_l2_pin_bytes(
     size_t persisting_max_bytes,
     size_t max_win_bytes,
     bool p24a_enabled,
-    int cap_mb
+    int cap_mb,
+    bool is_prefill = true
 ) noexcept {
-    if (!p24a_enabled || M <= 128 || persisting_max_bytes == 0u || max_win_bytes == 0u || cap_mb <= 0) {
+    if (!is_prefill || !p24a_enabled || M <= 128 || persisting_max_bytes == 0u || max_win_bytes == 0u || cap_mb <= 0) {
         return 0u;
     }
     const size_t cap_bytes = static_cast<size_t>(cap_mb) << 20;
     size_t pin = (cap_bytes < persisting_max_bytes) ? cap_bytes : persisting_max_bytes;
     if (pin > max_win_bytes) pin = max_win_bytes;
     return pin;
+}
+
+// Decide whether `forward_tokens` should reset a stale persisting L2 limit and/or
+// pre-arm a prefill-only persisting L2 reservation. Decode passes (`!is_prefill`),
+// including `M = 129..192` high-concurrency / long-copy decode, must never arm
+// prefill-only L2 persistence.
+struct ForwardL2PinAction {
+    bool reset_stale = false;
+    size_t prearm_bytes = 0u;
+};
+
+inline ForwardL2PinAction plan_forward_w2_l2_pin(
+    bool is_prefill,
+    int M,
+    int decode_graph_max_m,
+    size_t cur_pin_bytes,
+    size_t persisting_max_bytes,
+    size_t max_win_bytes,
+    bool p15q_l2pin_enabled,
+    bool binv_exact,
+    bool sp_active,
+    bool p24a_enabled,
+    int p24a_cap_mb
+) noexcept {
+    ForwardL2PinAction a{};
+    if ((!is_prefill || M <= decode_graph_max_m) && cur_pin_bytes > 0u) {
+        a.reset_stale = true;
+    }
+    if (is_prefill && M > 128 && persisting_max_bytes > 0u) {
+        size_t want_pin = 0u;
+        if (p15q_l2pin_enabled && (!binv_exact || M > 1024 || M >= 16384)) {
+            const size_t p15q_pin = (M >= 16384)
+                ? ((16u * 1024u * 1024u < persisting_max_bytes) ? (16u * 1024u * 1024u) : persisting_max_bytes)
+                : persisting_max_bytes;
+            if (M >= 16384 || sp_active) {
+                want_pin = p15q_pin;
+            }
+        }
+        const size_t p24a_pin = prearm_p24a_l2_pin_bytes(
+            M, persisting_max_bytes, max_win_bytes, p24a_enabled, p24a_cap_mb, is_prefill);
+        if (p24a_pin > want_pin) want_pin = p24a_pin;
+        a.prearm_bytes = want_pin;
+    }
+    return a;
 }
 
 // ============================================================================
