@@ -949,12 +949,19 @@ $(BUILD)/test_phase_stats_host: tests/test_phase_stats_host.cpp include/ds41_pha
 
 test-host: $(BUILD)/test_phase_stats_host
 
-PREFILL_SRTF_HOST_DEPS := tests/test_prefill_srtf_host.cpp src/engine/12_step_tp4.cuh include/ds41_sched.hpp include/ds41_prefix_resume.hpp include/ds41_kv_layout.hpp include/ds41_prefill_slice.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_prefill_pingpong.hpp include/ds41_tp_layout.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_moe_w2_geom.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_config.h
+PREFILL_SRTF_HOST_DEPS := tests/test_prefill_srtf_host.cpp src/engine/12_step_tp4.cuh include/ds41_sched.hpp include/ds41_ultralong_isolation.hpp include/ds41_prefix_resume.hpp include/ds41_kv_layout.hpp include/ds41_prefill_slice.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_prefill_pingpong.hpp include/ds41_tp_layout.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_moe_w2_geom.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_config.h
 
 $(BUILD)/test_prefill_srtf_host: $(PREFILL_SRTF_HOST_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_prefill_srtf_host
+
+ULTRALONG_ISOLATION_HOST_DEPS := tests/test_ultralong_isolation_host.cpp include/ds41_ultralong_isolation.hpp include/ds41_sched.hpp include/ds41_prefill_paired_32k.hpp include/ds41_kv_layout.hpp include/ds41_config.h
+
+$(BUILD)/test_ultralong_isolation_host: $(ULTRALONG_ISOLATION_HOST_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_ultralong_isolation_host
 
 STAGGERED_C4_HOST_DEPS := tests/test_staggered_c4_host.cpp $(filter include/%,$(PREFILL_SRTF_HOST_DEPS))
 
@@ -1508,6 +1515,7 @@ HOST_TESTS += ./$(BUILD)/test_pre_think_ckpt_host
 HOST_TESTS += ./$(BUILD)/test_prefill_slice_host
 HOST_TESTS += ./$(BUILD)/test_phase_stats_host
 HOST_TESTS += ./$(BUILD)/test_prefill_srtf_host
+HOST_TESTS += ./$(BUILD)/test_ultralong_isolation_host
 HOST_TESTS += ./$(BUILD)/test_staggered_c4_host
 HOST_TESTS += ./$(BUILD)/test_engram_queue_lookahead_host
 HOST_TESTS += ./$(BUILD)/test_prefill_thresholds_host
@@ -1877,6 +1885,9 @@ $(ASAN_BUILD)/test_prefill_slice_host: $(PREFILL_SLICE_HOST_DEPS) | $(ASAN_BUILD
 $(ASAN_BUILD)/test_prefill_srtf_host: $(PREFILL_SRTF_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
+$(ASAN_BUILD)/test_ultralong_isolation_host: $(ULTRALONG_ISOLATION_HOST_DEPS) | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
+
 $(ASAN_BUILD)/test_engram_queue_lookahead_host: $(ENGRAM_QUEUE_LOOKAHEAD_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
@@ -2176,6 +2187,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_prefill_slice_host \
 	$(ASAN_BUILD)/test_engram_queue_lookahead_host \
 	$(ASAN_BUILD)/test_prefill_srtf_host \
+	$(ASAN_BUILD)/test_ultralong_isolation_host \
 	$(ASAN_BUILD)/test_paired_32k_w1w3_host \
 	$(ASAN_BUILD)/test_engram_p32k_double_buf_host \
 	$(ASAN_BUILD)/test_mhc_host \

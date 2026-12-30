@@ -34,6 +34,8 @@ struct MockReq {
     std::vector<int32_t> prompt;
     int32_t generated = 0;
     int32_t prefill_done = 0;
+    uint32_t prefill_wait_turns = 0;
+    uint64_t admit_serial = 0;
     bool cancelled = false;
     bool ignore_eos = false;
     bool glp_active = false;
@@ -80,6 +82,8 @@ struct ds41_engine_t {
     std::optional<uint64_t> work_ended_ns;
     uint32_t idle_began_ms = UINT32_MAX;
     std::unordered_map<uint64_t, MockReq> reqs;
+    ds41::PrefillFairness prefill_fairness{};
+    uint64_t next_admit_serial = 1ULL;
     ds41_metrics_t metrics{};
     // Mock prefix cache: per-namespace recent prompts stand in for parked slots (LCP reuse).
     std::deque<MockPrefixEntry> parked;
@@ -830,17 +834,20 @@ ds41_status_t ds41_engine_step_early(
     if (const ds41_status_t vst = mock_vision_quantum(engine); vst != DS41_OK) return vst;
     if (engine->reqs.empty()) return DS41_OK;
 
-    // 1. Interleaved short-prefill pass
+    // 1. Interleaved short-prefill pass (persisting per-request wait & fairness as in production)
     std::vector<ds41::PrefillQueueItem> pf_q;
-    for (const auto& [id, r] : engine->reqs) {
+    for (auto& [id, r] : engine->reqs) {
         if (!r.cancelled && r.prefill_done < static_cast<int32_t>(r.prompt.size())) {
+            if (r.admit_serial == 0ULL) r.admit_serial = engine->next_admit_serial++;
             pf_q.push_back({id, static_cast<int32_t>(r.prompt.size()) - r.prefill_done,
-                            static_cast<int32_t>(r.prompt.size())});
+                            static_cast<int32_t>(r.prompt.size()), r.prefill_wait_turns, 0, r.admit_serial});
+            r.prefill_wait_turns = ds41::ultralong::saturating_add_u32(r.prefill_wait_turns, 1u);
         }
     }
-    auto pf_plan = ds41::plan_interleaved_prefill(pf_q, 2048);
+    auto pf_plan = ds41::plan_interleaved_prefill(pf_q, 2048, 256, 4, &engine->prefill_fairness);
     for (const auto& sl : pf_plan) {
         auto& r = engine->reqs.at(sl.request_id);
+        r.prefill_wait_turns = 0u;
         r.stepped = true;
         for (int32_t i = 0; i < sl.chunk_tokens; ++i) {
             int32_t tok = r.prompt[r.prefill_done++];

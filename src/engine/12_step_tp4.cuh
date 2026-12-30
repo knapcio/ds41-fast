@@ -853,6 +853,21 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
     };
     const psl::DecoderCounts dec_counts = step_counts_answers(engine) ? count_decoders() : psl::DecoderCounts{};
     const int resident_decoders = dec_counts.live_streams;
+    // Count eligible decoders whenever >256K work or ultra-long decode debt exists, even when
+    // decode_share / slicing / pairing are disabled (without altering non->256K geometry gates).
+    const bool has_any_ultralong =
+        engine->ultralong_cadence.pending_decode_steps > 0 ||
+        std::any_of(engine->reqs.begin(), engine->reqs.end(), [](const auto& kv) {
+            const auto& r = kv.second;
+            return !r.cancelled && !r.faulted() &&
+                   ds41::ultralong::is_ultralong(static_cast<int32_t>(r.prompt.size()));
+        });
+    const int ul_step_eligible =
+        step_counts_answers(engine) ? dec_counts.step_eligible
+                                    : (has_any_ultralong ? count_decoders().step_eligible : 0);
+    // Zero-flag ultra-long (>256K) decode cadence: when an unsliced >256K pass ran beside eligible
+    // decoders, hold ONLY >256K prefills on this step so decoders (and <=256K chats) progress.
+    const bool ul_hold_for_decode = engine->ultralong_cadence.hold_ultralong_for_decode(ul_step_eligible);
     // The most rows of a chunk beside an answer. Decoders that are counted for DS41_DECODE_SHARE only must not change the chunks,
     // and DS41_PREFIX_RESUME=1 can only reuse full ones.
     const int32_t cap_beside_answer =
@@ -925,8 +940,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         return item;
     };
     // The long prefill chunk that would run next: the suspended one, else the planner's choice
-    // (round-robin: the longest waiting prompt's). rows = 0 when none is waiting, or when a short
-    // prompt goes first.
+    // (round-robin: the longest waiting prompt's), excluding >256K prompts while held for decode.
+    // rows = 0 when none is waiting, or when a short prompt goes first.
     auto next_chunk = [&]() -> psl::Chunk {
         if (slice.active()) {
             ensure_slice_ced();
@@ -936,7 +951,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         if (pf_order.srtf) {
             std::vector<ds41::PrefillQueueItem> q;
             for (const auto& [id, r] : engine->reqs) {
-                if (prefill_waiting(r)) q.push_back(prefill_queue_item(id, r));
+                if (!prefill_waiting(r)) continue;
+                if (ul_hold_for_decode && ds41::ultralong::is_ultralong(static_cast<int32_t>(r.prompt.size()))) continue;
+                q.push_back(prefill_queue_item(id, r));
             }
             ds41::PrefillFairness fairness = engine->prefill_fairness; // a look ahead, not a turn
             const auto plan = ds41::plan_interleaved_prefill(
@@ -955,6 +972,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             const int left = static_cast<int>(r.prompt.size()) - r.prefill_done;
             if (r.cancelled || r.faulted() || r.exact_prefix_hit_pending_sample || left <= 0) continue;
             if (r.inflight_hold.active()) continue; // not in the prefill queue
+            if (ul_hold_for_decode && ds41::ultralong::is_ultralong(static_cast<int32_t>(r.prompt.size()))) continue;
             if (static_cast<int>(r.prompt.size()) < slice.cfg.min_rows) return {};
             if (left > longest) { longest = left; first = r.prefill_done == 0; }
         }
@@ -967,6 +985,25 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         return slice.prompt_id == id
             ? std::chrono::duration<double, std::milli>(SliceClock::now() - slice.prompt_t0).count() : 0.0;
     };
+    auto next_chunk_is_ultralong = [&]() -> bool {
+        if (slice.active()) {
+            return std::any_of(slice.parts.begin(), slice.parts.end(), [](const auto& p) noexcept {
+                return ds41::ultralong::is_ultralong(static_cast<int32_t>(p.prompt_total_len));
+            });
+        }
+        std::vector<ds41::PrefillQueueItem> q;
+        for (const auto& [id, r] : engine->reqs) {
+            if (!prefill_waiting(r)) continue;
+            if (ul_hold_for_decode && ds41::ultralong::is_ultralong(static_cast<int32_t>(r.prompt.size()))) continue;
+            q.push_back(prefill_queue_item(id, r));
+        }
+        if (q.empty()) return false;
+        ds41::PrefillFairness fairness = engine->prefill_fairness;
+        const auto plan = ds41::plan_interleaved_prefill(
+            q, engine->max_prefill_chunk, eff_pf_short_thresh, pf_max_short, &fairness, pf_order);
+        if (plan.empty() || plan[0].is_short) return false;
+        return ds41::ultralong::is_ultralong(static_cast<int32_t>(engine->reqs.at(plan[0].request_id).prompt.size()));
+    };
     // DS41_DECODE_SHARE: the answers first get the time that the last prefill owes them.
     const bool share_hold = share_on && slice.share.hold(dec_counts.step_eligible);
     bool hold_prefill = share_hold; // this step only decodes
@@ -974,7 +1011,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         const psl::Chunk k = next_chunk();
         const int layer = slice.active() ? std::min(slice.layer, psl::kMaxCutLayer) : 0;
         const uint64_t slice_id = slice.active() ? slice.parts[0].request_id : 0u;
-        const bool grace = psl::in_grace(
+        const bool grace = !next_chunk_is_ultralong() && psl::in_grace(
             slice.cfg, slice.cost, slice.active() ? slice.grace : psl::GraceHold{}, slice_id, layer, k,
             slice.active() ? prompt_ms(slice_id) : 0.0);
         hold_prefill = k.rows >= slice.cfg.min_rows && !grace &&
@@ -1008,8 +1045,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         if (it == engine->reqs.end()) continue;
         auto& r = it->second;
         if (prefill_waiting(r)) {
+            if (ul_hold_for_decode && ds41::ultralong::is_ultralong(static_cast<int32_t>(r.prompt.size()))) {
+                continue;
+            }
             pf_q.push_back(prefill_queue_item(id, r));
-            ++r.prefill_wait_turns;
+            r.prefill_wait_turns = ds41::ultralong::saturating_add_u32(r.prefill_wait_turns, 1u);
         }
     }
     // Stage B W3: Packed Multi-Request Short Prefill (`B = 2..8`, total <= 4096 tokens -> 1 MoE sweep!).
@@ -1251,6 +1291,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 slice.cost.decode_ms, slice.cost.overhead_ms);
         }
         for (const auto& p : slice.parts) {
+            if (start) {
+                engine->ultralong_cadence.note_unsliced_ultralong_chunk(
+                    static_cast<int32_t>(p.prompt_total_len), ul_step_eligible);
+            }
             const ds41_status_t cst = complete_chunk(p.request_id, slice.token_ids.data() + p.first, p.rows,
                                                      p.prompt_total_len, p.cold_chunk, p.fout);
             if (cst != DS41_OK) return cst;
@@ -1269,8 +1313,16 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 return kv.first != id && prefill_unfinished(kv.second) &&
                        static_cast<int>(kv.second.prompt.size()) - kv.second.prefill_done >= slice.cfg.min_rows;
             });
-        uint32_t cut_mask = psl::next_cut(slice.cfg, slice.cost, slice.grace, id, layer, k, prompt_ms(id),
-                                          resident_decoders, slack, queued);
+        const bool is_ul_chunk =
+            ds41::ultralong::is_ultralong(static_cast<int32_t>(engine->reqs.at(id).prompt.size()));
+        uint32_t cut_mask = 0u;
+        if (is_ul_chunk) {
+            if (slice.cfg.force_mask == 0u && slice.cfg.max_gap_ms > 0) slice.grace = {id, false};
+            cut_mask = psl::plan_cut(slice.cfg, slice.cost, layer, k, resident_decoders, slack, queued);
+        } else {
+            cut_mask = psl::next_cut(slice.cfg, slice.cost, slice.grace, id, layer, k, prompt_ms(id),
+                                     resident_decoders, slack, queued);
+        }
         // Stage B W3 Dual-Regime Prefill Slicing:
         //   - active_decoders == 0 -> SoloMaxThroughput (0 cuts, full 16K/Paired-32K -> 8.6-9.2K cold!)
         //   - active_decoders >  0 -> ActiveDecodeInterleave ([2,5,8,11,14,17,20] Engram-safe yields -> C4 gap < 0.5 s!)
@@ -1350,7 +1402,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         }
         for (const auto& q : pf_q) { // the others wait for all of them
             if (std::none_of(chunks.begin(), chunks.end(), [&](const auto& c) { return c.request_id == q.request_id; })) {
-                engine->reqs.at(q.request_id).prefill_wait_turns += static_cast<int32_t>(chunks.size()) - 1;
+                auto& w = engine->reqs.at(q.request_id).prefill_wait_turns;
+                w = ds41::ultralong::saturating_add_u32(w, static_cast<uint32_t>(chunks.size() - 1u));
             }
         }
         slice.prompt_id = chunks[0].request_id;
@@ -1544,7 +1597,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 const int M_pair = M1 + M2;
                 // Two chunks ran while the others waited: count both towards their wait bound.
                 for (const auto& q : pf_q) {
-                    if (q.request_id != sl.request_id) ++engine->reqs.at(q.request_id).prefill_wait_turns;
+                    if (q.request_id != sl.request_id) {
+                        auto& w = engine->reqs.at(q.request_id).prefill_wait_turns;
+                        w = ds41::ultralong::saturating_add_u32(w, 1u);
+                    }
                 }
 
                 std::vector<int32_t> slot_ids(static_cast<size_t>(M_pair), r.slot_id);
@@ -1727,7 +1783,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 }
             }
 
-            if (group_ok && resident_decoders == 0) {
+            if (group_ok && resident_decoders == 0 &&
+                !(ds41::ultralong::is_ultralong(static_cast<int32_t>(r.prompt.size())) && ul_step_eligible > 0)) {
                 lm_group = ds41::tp1_lm::plan_group(rem_prompt_tokens, chunk, lm_subs, tail);
                 if (lm_group.two_tails()) {
                     std::vector<int> rows(static_cast<size_t>(lm_group.count), chunk);
@@ -1739,7 +1796,10 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             if (lm_group.count > 0) {
                 const int M = lm_group.rows();
                 for (const auto& q : pf_q) {
-                    if (q.request_id != sl.request_id) engine->reqs.at(q.request_id).prefill_wait_turns += lm_group.count - 1;
+                    if (q.request_id != sl.request_id) {
+                        auto& w = engine->reqs.at(q.request_id).prefill_wait_turns;
+                        w = ds41::ultralong::saturating_add_u32(w, static_cast<uint32_t>(lm_group.count - 1));
+                    }
                 }
                 const std::vector<int32_t> slot_ids(static_cast<size_t>(M), r.slot_id);
                 const std::vector<int32_t> token_ids(r.prompt.begin() + r.prefill_done, r.prompt.begin() + r.prefill_done + M);
@@ -2132,6 +2192,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             vis_tx_guard.disarm_all();
             pf_guard.mark_success_preserve_lookahead();
             engine->cluster.note_collective_sync();
+            engine->ultralong_cadence.note_unsliced_ultralong_chunk(
+                static_cast<int32_t>(r.prompt.size()), ul_step_eligible);
             prime_hfd_after_prefill_forward_locked(
                 engine, slot_ids.data(), positions.data(), chunk,
                 static_cast<uint32_t>(r.prompt.size()), fout);
@@ -2354,6 +2416,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                 note_chunk_provenance_locked(engine, r, pm.chunk, static_cast<int32_t>(r.prompt.size()));
             }
             note_prefix_outcome_locked(engine, r);
+            engine->ultralong_cadence.note_unsliced_ultralong_chunk(
+                static_cast<int32_t>(r.prompt.size()), ul_step_eligible);
             r.prefill_done += pm.chunk;
             r.next_pos = r.prefill_done;
             note_state_fault(pm.request_id, r); // as for a chunk alone
@@ -2459,7 +2523,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             }
         }
         const double slack = any_newly_active ? std::min(slack_ms(), double(slice.cfg.gap_ms)) : slack_ms();
-        if (k.rows >= slice.cfg.min_rows && psl::defer_decode(slice.cfg, slice.cost, layer, k, slack)) elig_ids.clear();
+        if (!next_chunk_is_ultralong() &&
+            engine->ultralong_cadence.pending_decode_steps == 0 &&
+            k.rows >= slice.cfg.min_rows && psl::defer_decode(slice.cfg, slice.cost, layer, k, slack)) {
+            elig_ids.clear();
+        }
     }
 
     const int pre_partition_elig_count = static_cast<int>(elig_ids.size());
@@ -7708,6 +7776,9 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         }
     }
 
+    if (active_decode > 0) {
+        engine->ultralong_cadence.note_decode_step();
+    }
     engine->metrics.steps_total++;
     refresh_slot_metrics_locked(engine);
     step_fail_guard.ok = true;

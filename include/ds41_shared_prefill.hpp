@@ -55,6 +55,7 @@ std::vector<uint64_t> pick_prompts(std::vector<PrefillQueueItem> queue, uint64_t
                                    int short_rows, PrefillFairness fairness, const PrefillOrder& order,
                                    CanShare&& can_share) {
     std::vector<uint64_t> picked;
+    bool picked_ultralong = false;
     // Short prompts take turns with the long ones, in a batch of their own.
     queue.erase(std::remove_if(queue.begin(), queue.end(), [&](const PrefillQueueItem& q) {
         return q.total_tokens <= short_rows;
@@ -62,6 +63,11 @@ std::vector<uint64_t> pick_prompts(std::vector<PrefillQueueItem> queue, uint64_t
     for (uint64_t id = leader;;) {
         const auto at = std::find_if(queue.begin(), queue.end(), [id](const auto& q) { return q.request_id == id; });
         if (at == queue.end() || at->remaining_tokens < kMinRows || !can_share(id)) break;
+        const bool is_ul = ultralong::is_ultralong(at->total_tokens);
+        // Preserve the 1-active->256K cap across shared-pass iterations: erasing the leader must not
+        // pull peer >256K prompts into the same shared pass.
+        if (is_ul && picked_ultralong) break;
+        if (is_ul) picked_ultralong = true;
         queue.erase(at);
         picked.push_back(id);
         if (static_cast<int>(picked.size()) >= max_parts) break;

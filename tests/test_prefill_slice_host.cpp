@@ -1244,11 +1244,11 @@ static ds41::PrefillQueueItem prefill_queue_item(uint64_t id, const Req& r) {
 static bool prefill_waiting(const Req&) { return true; }
 
 static psl::Chunk run(const Engine* engine, int32_t pf_short_thresh, int32_t eff_pf_short_thresh, int32_t pf_max_short,
-                      const ds41::PrefillOrder& pf_order) {
+                      const ds41::PrefillOrder& pf_order, bool ul_hold_for_decode = false) {
     NoSlice slice;
     const bool slice_ced_active = true, slice_ced_exact_trim = true;
     const auto ensure_slice_ced = [] {};
-    (void)pf_short_thresh, (void)eff_pf_short_thresh;
+    (void)pf_short_thresh, (void)eff_pf_short_thresh, (void)ul_hold_for_decode;
 #include "next_chunk_host.inc"
     return next_chunk();
 }
@@ -1268,6 +1268,17 @@ static void test() {
     const auto k = run(&e, few, offload, 16, order);
     CHECK(k.rows == 16384 && k.first && !k.last && k.next_rows == 40000 - 16384);
     CHECK(psl::hold_for_decode(psl::Config::from_env(2), psl::CostModel{}, 0, k, /*slack_ms=*/0.0, /*held=*/0, /*has_reserve=*/true));
+
+    // When >256K is held for decode cadence (`ul_hold_for_decode = true`), lookahead excludes >256K
+    // so global holds are computed strictly against runnable prompts.
+    {
+        Engine eu;
+        eu.reqs[1].prompt.resize(300000);
+        CHECK(run(&eu, few, few, 16, order, /*ul_hold_for_decode=*/false).rows == 16384);
+        CHECK(run(&eu, few, few, 16, order, /*ul_hold_for_decode=*/true).rows == 0);
+        eu.reqs[2].prompt.resize(8192);
+        CHECK(run(&eu, few, few, 16, order, /*ul_hold_for_decode=*/true).rows == 8192);
+    }
 
     uint32_t x = 1;
     const auto rnd = [&](uint32_t n) { return static_cast<int32_t>((x = x * 1664525u + 1013904223u) >> 8) % static_cast<int32_t>(n); };

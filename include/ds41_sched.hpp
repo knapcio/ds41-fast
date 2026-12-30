@@ -1,6 +1,7 @@
 #pragma once
 #include "ds41_config.h"
 #include "ds41_kv_layout.hpp"
+#include "ds41_ultralong_isolation.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -216,13 +217,14 @@ struct PrefillFairness {
 };
 
 // Order of the long prompts (rank 0 only; chunk sizes and boundaries never depend on it).
-//   srtf = false: longest wait first, i.e. round-robin over all waiting prompts.
+//   srtf = false: longest wait first, i.e. round-robin over waiting prompts within the same tier.
 //   srtf = true:  shortest remaining prompt first. A prompt that others wait for (unblock_tokens)
 //                 goes ahead of the ones nobody waits for, nearest release first: its chunks count
-//                 for all of them. A prompt passed over for max_wait_turns planning turns goes ahead
-//                 of all of these for one chunk, longest wait first, so with Q long prompts waiting
-//                 each one gets a chunk within max_wait_turns + 4 * Q turns (4: short prompts may
-//                 take three turns out of four).
+//                 for all of them. A prompt passed over for max_wait_turns planning turns (or
+//                 max(32, max_wait_turns) for >256K prompts isolated in tier 1/2 behind <=64K chats
+//                 or an active >256K prompt) promotes to tier 0 and goes ahead for one chunk,
+//                 longest wait first, so with Q long prompts waiting each one gets a chunk within
+//                 B + 4 * Q turns (4: short prompts may take three turns out of four).
 // Ties: longer wait, then smaller request id.
 //   tie_rows > 0 (srtf only): prompts within tie_rows rows of the shortest one count as equally long
 //                 and run in arrival order. An exact comparison lets a prompt that is one token
@@ -276,8 +278,13 @@ inline void note_prefill_hold(bool hold, bool suspended, int& held, PrefillOrder
 inline size_t first_long_prompt(const std::vector<PrefillQueueItem>& longs, const PrefillOrder& order) noexcept {
     size_t best = 0;
     if (!order.srtf || order.tie_rows <= 0 || longs.empty() || order.aged(longs[0]) || longs[0].unblock_tokens > 0) return best;
+    const bool ul0 = ultralong::is_ultralong(longs[0].total_tokens);
+    const bool inprog0 = ultralong::is_in_progress_ultralong(longs[0].total_tokens, longs[0].remaining_tokens);
     for (size_t i = 1; i < longs.size(); ++i) {
         if (longs[i].order_tokens() - longs[0].order_tokens() > order.tie_rows) break; // sorted by it
+        // Never swap across ultra-long isolation tiers (e.g. an unstarted >256K peer behind an in-progress >256K).
+        if (ul0 != ultralong::is_ultralong(longs[i].total_tokens)) break;
+        if (inprog0 && longs[i].remaining_tokens >= longs[i].total_tokens) break;
         if (longs[i].arrival < longs[best].arrival) best = i;
     }
     return best;
@@ -496,7 +503,20 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
     std::sort(shorts.begin(), shorts.end(), [&](const auto& a, const auto& b) {
         return by_arrival && a.arrival != b.arrival ? a.arrival < b.arrival : by_id(a, b);
     });
+    bool has_active_ul = false;
+    bool has_interactive_long = false;
+    for (const auto& q : longs) {
+        if (ultralong::is_in_progress_ultralong(q.total_tokens, q.remaining_tokens)) has_active_ul = true;
+        if (ultralong::is_interactive(q.total_tokens)) has_interactive_long = true;
+    }
+    auto tier_of = [&](const PrefillQueueItem& q) noexcept -> int {
+        return ultralong::priority_tier(
+            q.total_tokens, q.remaining_tokens, q.wait_turns, q.unblock_tokens,
+            has_active_ul, has_interactive_long, order.max_wait_turns);
+    };
     std::sort(longs.begin(), longs.end(), [&](const auto& a, const auto& b) {
+        const int ta = tier_of(a), tb = tier_of(b);
+        if (ta != tb) return ta < tb;
         if (order.srtf) {
             const bool aged_a = order.aged(a), aged_b = order.aged(b);
             if (aged_a != aged_b) return aged_a;
@@ -551,6 +571,13 @@ inline std::vector<PrefillSlicePlan> plan_interleaved_prefill(
 inline bool prefill_must_yield_after_chunk(const std::vector<PrefillQueueItem>& queue, uint64_t id,
                                            int32_t short_thresh, const PrefillOrder& order,
                                            int32_t chunk_tokens) noexcept {
+    bool id_is_ultralong = false;
+    for (const auto& q : queue) {
+        if (q.request_id == id && q.remaining_tokens > 0) {
+            id_is_ultralong = ultralong::is_ultralong(q.total_tokens);
+            break;
+        }
+    }
     for (const auto& q : queue) {
         if (q.remaining_tokens <= 0) continue;
         if (q.request_id == id) {
@@ -558,7 +585,9 @@ inline bool prefill_must_yield_after_chunk(const std::vector<PrefillQueueItem>& 
             if (q.unblock_tokens > 0 && q.unblock_tokens <= chunk_tokens) return true;
             continue;
         }
-        if (!order.srtf || q.total_tokens <= short_thresh || q.wait_turns + 1u >= order.max_wait_turns) return true;
+        if (id_is_ultralong && ultralong::is_interactive(q.total_tokens)) return true;
+        if (!order.srtf || q.total_tokens <= short_thresh ||
+            ultralong::saturating_add_u32(q.wait_turns, 1u) >= order.max_wait_turns) return true;
     }
     return false;
 }
