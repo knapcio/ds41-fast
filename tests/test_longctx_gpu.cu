@@ -209,7 +209,8 @@ struct Fixture {
                 case 1:  return i % 3;                    // no neighbours to share with
                 case 2:  return i / 6 % 3;                // four streams of six rows
                 case 3:  return i < 32 ? i / 8 % 3 : (i / 3 + i / 11) % 3;
-                default: return i % 16 < 9 ? 1 : i % 3;   // a run of nine, then single rows
+                case 4:  return i % 16 < 9 ? 1 : i % 3;   // a run of nine, then single rows
+                default: return i < 4 ? 0 : (i % 2 == 0 ? 1 : 2); // skewed long slot 0 + short slots 1 & 2
             }
         };
         for (int layer : {2, 8, 14, kCandidateSourceLayer}) {
@@ -231,12 +232,20 @@ struct Fixture {
                     });
                 };
                 auto exec = capture([&] { run(true); });
-                for (int layout = 0; layout < 5; ++layout) {
+                for (int layout = 0; layout < 6; ++layout) {
                     for (int i = 0; i < m; ++i) {
-                        ids[i] = (slot_of(layout, i) + layout) % 3;
-                        positions[i] = (i % 13 == 0 ? 511 : 16385 + 64 * layout + i) * ratio - 1;
+                        ids[i] = (slot_of(layout, i) + (layout < 5 ? layout : 0)) % 3;
+                        if (layout == 5) {
+                            // Extreme mixed-context skew: slot 0 at ~128K (or kMaxCtx), slot 1 at 4K, slot 2 at 511.
+                            const int c_long = std::min(131072 / ratio, kMaxCtx - 64);
+                            const int c_len  = (ids[i] == 0) ? (c_long - i) : ((ids[i] == 1) ? (4096 / ratio) : 511);
+                            positions[i] = c_len * ratio - 1;
+                        } else {
+                            positions[i] = (i % 13 == 0 ? 511 : 16385 + 64 * layout + i) * ratio - 1;
+                        }
                     }
-                    assert(ds41::runtime::pack_lctx_query_groups(ids, m, cap, groups, ds41::runtime::kLctxMaxTiles) ==
+                    assert(ds41::runtime::pack_lctx_query_groups(
+                               ids, m, cap, groups, ds41::runtime::kLctxMaxTiles, positions) ==
                            (m + cap - 1) / cap);
                     run(false);
                     CUDA(cudaStreamSynchronize(stream));
@@ -290,7 +299,7 @@ struct Fixture {
                 ids[i] = m == 24 ? i / 6 % 3 : i % 3;
                 positions[i] = 100000 + i;
             }
-            ds41::runtime::pack_lctx_query_groups(ids, m, cap, groups, ds41::runtime::kLctxMaxTiles);
+            ds41::runtime::pack_lctx_query_groups(ids, m, cap, groups, ds41::runtime::kLctxMaxTiles, positions);
             float ms[2]{};
             for (int grouped = 0; grouped < 2; ++grouped) {
                 auto exec = capture([&] {

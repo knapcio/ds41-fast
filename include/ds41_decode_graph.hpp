@@ -298,12 +298,123 @@ inline constexpr bool csa2_cert_layer(int layer) noexcept {
 // Row groups of one workspace tile. A group is up to `max_width` adjacent rows of one slot, scored
 // by the same CTAs from one read of every page. Rows count from the start of the tile. The host packs
 // the groups of every step next to slot_ids, and the score kernel reads them at replay.
+// When positions are supplied, the host also packs a compact 32-byte prefix-sum table `split_end`
+// (up to kMaxPropCtas CTAs) so mixed long+short context batches devote more CTAs to long groups
+// without changing the captured CUDA Graph grid or bloating DecodeMetaSlab (+384 B total).
 struct LctxQueryGroups {
-    static constexpr int max_rows  = 32; // largest tile of the radix workspace
-    static constexpr int max_width = 8;  // rows one CTA can score
+    static constexpr int max_rows     = 32; // largest tile of the radix workspace
+    static constexpr int max_width    = 8;  // rows one CTA can score
+    static constexpr int kMaxPropCtas = 96; // 2 CTAs/SM on 48 SMs
     uint8_t count;
-    uint8_t first[max_rows + 1]; // group g holds rows [first[g], first[g + 1])
+    uint8_t prop_ctas;            // 0 = fall back to uniform grid.splits(count)
+    uint8_t first[max_rows + 1];  // group g holds rows [first[g], first[g + 1])
+    uint8_t split_end[max_rows];  // inclusive prefix sum of CTAs assigned to groups [0..g]; split_end[count-1] == prop_ctas
+
+    // Map CTA `block` in [0, prop_ctas) to (group, split, splits) via <=5-step binary search on L1-resident split_end.
+    DS41_GRAPH_HD inline bool resolve_prop_cta(int block, int& group, int& split, int& splits) const noexcept {
+        if (count == 0 || prop_ctas == 0 || block < 0 || block >= static_cast<int>(prop_ctas)) return false;
+        int lo = 0, hi = static_cast<int>(count) - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (block < static_cast<int>(split_end[mid])) hi = mid;
+            else lo = mid + 1;
+        }
+        group = lo;
+        const int base = (lo > 0) ? static_cast<int>(split_end[lo - 1]) : 0;
+        splits = static_cast<int>(split_end[lo]) - base;
+        split  = block - base;
+        return splits > 0 && split >= 0 && split < splits;
+    }
 };
+
+// Proportional CTA planner for grouped CSA2 decode indexing.
+// Assigns at least min_splits[g] CTAs per group (preventing 16-bit shared-memory histogram overflow),
+// caps each group at max_splits[g] when provided (avoiding empty CTAs on short contexts), and
+// greedily assigns each remaining CTA to argmax_g (weights[g] / splits[g]) using exact integer
+// cross-multiplication (provably minimax-optimal for peak per-CTA work and identical to uniform
+// allocation on homogeneous batches whenever count divides total_ctas).
+// Writes prefix sums `split_end[0..count-1]` (if non-null) and optional flat per-CTA arrays
+// `(cta_group, cta_split, cta_nsplits)` (if all three non-null).
+// Returns the total assigned CTAs (<= total_ctas), or 0 on invalid input or sum(min_splits) > total_ctas.
+inline int plan_proportional_group_ctas(
+    int count,
+    const uint64_t* weights,
+    const int* min_splits,
+    const int* max_splits,
+    int total_ctas,
+    uint8_t* split_end,
+    uint8_t* cta_group = nullptr,
+    uint8_t* cta_split = nullptr,
+    uint8_t* cta_nsplits = nullptr
+) noexcept {
+    if (count <= 0 || count > LctxQueryGroups::max_rows ||
+        !weights || !min_splits ||
+        total_ctas <= 0 || total_ctas > LctxQueryGroups::kMaxPropCtas) {
+        return 0;
+    }
+    const bool want_flat = (cta_group != nullptr && cta_split != nullptr && cta_nsplits != nullptr);
+    if (!split_end && !want_flat) return 0;
+
+    int splits[LctxQueryGroups::max_rows]{};
+    int sum = 0;
+    for (int g = 0; g < count; ++g) {
+        const int lo = (min_splits[g] > 1) ? min_splits[g] : 1;
+        splits[g] = lo;
+        sum += lo;
+    }
+    if (sum > total_ctas) return 0;
+
+    while (sum < total_ctas) {
+        int best = -1;
+        uint64_t best_w = 0;
+        int best_s = 1;
+        for (int g = 0; g < count; ++g) {
+            if (max_splits != nullptr) {
+                const int hi = (max_splits[g] > splits[g]) ? max_splits[g] : splits[g];
+                if (splits[g] >= hi) continue;
+            }
+            const uint64_t w = (weights[g] > 0u) ? weights[g] : 1u;
+            const int s = splits[g];
+            if (best < 0) {
+                best = g;
+                best_w = w;
+                best_s = s;
+            } else {
+#if defined(__SIZEOF_INT128__)
+                const unsigned __int128 lhs =
+                    static_cast<unsigned __int128>(w) * static_cast<unsigned __int128>(best_s);
+                const unsigned __int128 rhs =
+                    static_cast<unsigned __int128>(best_w) * static_cast<unsigned __int128>(s);
+#else
+                const uint64_t lhs = w * static_cast<uint64_t>(best_s);
+                const uint64_t rhs = best_w * static_cast<uint64_t>(s);
+#endif
+                if (lhs > rhs || (lhs == rhs && s < best_s)) {
+                    best = g;
+                    best_w = w;
+                    best_s = s;
+                }
+            }
+        }
+        if (best < 0) break;
+        ++splits[best];
+        ++sum;
+    }
+
+    int b = 0;
+    for (int g = 0; g < count; ++g) {
+        if (want_flat) {
+            for (int sp = 0; sp < splits[g]; ++sp) {
+                cta_group[b + sp]   = static_cast<uint8_t>(g);
+                cta_split[b + sp]   = static_cast<uint8_t>(sp);
+                cta_nsplits[b + sp] = static_cast<uint8_t>(splits[g]);
+            }
+        }
+        b += splits[g];
+        if (split_end) split_end[g] = static_cast<uint8_t>(b);
+    }
+    return b;
+}
 
 // The workspace holds 16 or 32 rows, or a whole smaller batch.
 inline constexpr int kLctxMaxTiles = kDecodeGraphMaxM / 16;
@@ -325,8 +436,10 @@ inline int lctx_group_tiles(int rows, int capacity) noexcept {
 
 // A run of rows that crosses the edge of a tile is packed as two groups. Returns the number of
 // tiles, or 0 (nothing written) if there are none or more than `max_tiles`.
+// When `positions` is non-null, also computes the proportional 96-CTA dispatch table per tile.
 inline int pack_lctx_query_groups(const int32_t* slots, int rows, int capacity,
-                                  LctxQueryGroups* out, int max_tiles) noexcept {
+                                  LctxQueryGroups* out, int max_tiles,
+                                  const int32_t* positions = nullptr) noexcept {
     const int tiles = lctx_group_tiles(rows, capacity);
     if (!slots || !out || tiles > max_tiles) return 0;
     for_each_lctx_group_tile(rows, capacity, [&](int tile, int first, int n) {
@@ -336,6 +449,33 @@ inline int pack_lctx_query_groups(const int32_t* slots, int rows, int capacity,
                 groups.first[groups.count++] = static_cast<uint8_t>(start + i);
         });
         groups.first[groups.count] = static_cast<uint8_t>(n);
+        if (positions != nullptr && groups.count > 0) {
+            uint64_t weights[LctxQueryGroups::max_rows]{};
+            int min_splits[LctxQueryGroups::max_rows]{};
+            int max_splits[LctxQueryGroups::max_rows]{};
+            for (int g = 0; g < static_cast<int>(groups.count); ++g) {
+                const int lo = static_cast<int>(groups.first[g]);
+                const int hi = static_cast<int>(groups.first[g + 1]);
+                int32_t max_pos = 0;
+                for (int i = lo; i < hi; ++i) {
+                    const int32_t p = positions[first + i];
+                    if (p > max_pos) max_pos = p;
+                }
+                // Conservative ratio=1 page count guarantees 16-bit histogram safety on both
+                // ratio=1 (L20) and ratio=2 (L2/L8/L14) while preserving relative group weights.
+                const int max_pages = (max_pos + 64) / 64;
+                const int g_rows = hi - lo;
+                min_splits[g] = std::max(1, (max_pages + 1022) / 1023);
+                max_splits[g] = (max_pos + 1 <= kIndexTopK)
+                    ? 1
+                    : std::min(LctxQueryGroups::kMaxPropCtas, std::max(min_splits[g], max_pages));
+                weights[g] = static_cast<uint64_t>(std::max(1, max_pages)) *
+                             static_cast<uint64_t>(4 + g_rows);
+            }
+            groups.prop_ctas = static_cast<uint8_t>(plan_proportional_group_ctas(
+                static_cast<int>(groups.count), weights, min_splits, max_splits,
+                LctxQueryGroups::kMaxPropCtas, groups.split_end));
+        }
         out[tile] = groups;
     });
     return tiles;

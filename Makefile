@@ -679,6 +679,11 @@ $(BUILD)/test_csa2_groups_host: $(CSA2_GROUPS_HOST_DEPS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 test-host: $(BUILD)/test_csa2_groups_host
 
+PROP_IDX_CTA_HOST_DEPS := tests/test_prop_idx_cta_host.cpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_decode_attn_swa.hpp include/ds41_c1_decode.hpp include/ds41_longctx_decode.hpp include/ds41_kv_layout.hpp include/ds41_config.h
+$(BUILD)/test_prop_idx_cta_host: $(PROP_IDX_CTA_HOST_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+test-host: $(BUILD)/test_prop_idx_cta_host
+
 $(BUILD)/test_c4c16_draft_graph_host: tests/test_c4c16_draft_graph_host.cpp include/ds41_decode_graph.hpp include/ds41_tp_layout.hpp include/ds41_predraft_compact.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -1591,6 +1596,7 @@ HOST_TESTS += ./$(BUILD)/test_rescue_zerounpack_host
 HOST_TESTS += ./$(BUILD)/test_prefill_work_split_host
 HOST_TESTS += ./$(BUILD)/test_c4c16_draft_graph_host
 HOST_TESTS += ./$(BUILD)/test_csa2_groups_host
+HOST_TESTS += ./$(BUILD)/test_prop_idx_cta_host
 HOST_TESTS += ./$(BUILD)/test_dsbody_host
 HOST_TESTS += ./$(BUILD)/test_packed_only_kv_host
 HOST_TESTS += ./$(BUILD)/test_b2_adapter_host
@@ -1959,6 +1965,9 @@ $(ASAN_BUILD)/test_kv_vmm_host: $(KV_VMM_HOST_DEPS) | $(ASAN_BUILD)
 $(ASAN_BUILD)/test_csa2_groups_host: $(CSA2_GROUPS_HOST_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
+$(ASAN_BUILD)/test_prop_idx_cta_host: $(PROP_IDX_CTA_HOST_DEPS) | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
+
 $(ASAN_BUILD)/test_lmhead_g16_host: tests/test_lmhead_g16_host.cpp $(LMHEAD_G16_HEADERS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
@@ -2169,6 +2178,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_core \
 	$(ASAN_BUILD)/test_kv_vmm_host \
 	$(ASAN_BUILD)/test_csa2_groups_host \
+	$(ASAN_BUILD)/test_prop_idx_cta_host \
 	$(ASAN_BUILD)/test_csa2_indexer_host
 
 SERIAL_ASAN_NAMES := test_gpu_direct_ring_host test_tp2_w2_nvme_engram_host test_tp2_lookahead_host test_ring3_host test_ring4_opt_host test_prefill_ctrl_host test_startup_sockets_host

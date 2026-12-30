@@ -1279,7 +1279,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             h_slab->fork_meta.num_forks = 0;
         }
         if (csa2_grouped &&
-            pack_lctx_query_groups(slot_ids, M, lctx_ws_max_m_, h_slab->csa2_groups, kLctxMaxTiles) != csa2_tiles) {
+            pack_lctx_query_groups(slot_ids, M, lctx_ws_max_m_, h_slab->csa2_groups, kLctxMaxTiles, positions) != csa2_tiles) {
             if (err_out) *err_out = "CSA2 row groups do not match the indexer tiles";
             return false;
         }

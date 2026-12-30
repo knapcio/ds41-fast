@@ -5952,10 +5952,17 @@ void lctx_csa2_indexer_grouped_radix_score_kernel(
 ) {
     const int count = groups->count;
     if (count == 0) return;
-    const int splits = grid.splits(count);
     const int block = static_cast<int>(blockIdx.x);
-    const int group = block / splits;
-    if (group >= count) return;
+    int group, split, splits;
+    if (!seed_only && groups->prop_ctas > 0 &&
+        static_cast<int>(groups->prop_ctas) <= static_cast<int>(gridDim.x)) {
+        if (!groups->resolve_prop_cta(block, group, split, splits)) return;
+    } else {
+        splits = grid.splits(count);
+        group  = block / splits;
+        if (group >= count) return;
+        split  = block % splits;
+    }
     const int m0 = groups->first[group];
     const int row_end = groups->first[group + 1];
     const bool prunes = ds41::runtime::lctx_group_prunes(row_end - m0);
@@ -5966,7 +5973,7 @@ void lctx_csa2_indexer_grouped_radix_score_kernel(
         lctx_mq_radix_score_rows<Q_GRP, TOP_K, false, SCREEN && ds41::runtime::lctx_group_prunes(Q_GRP)>(
             iq_packed, iw, slot_ids, positions, page_tables, idx_k_packed_pool,
             d_ord_scores, d_hist0, out_topk, out_topk_n, cand_count,
-            m0, row_end, layer_id, src_idx, ratio, max_pages_per_slot, block % splits, splits, score_stride,
+            m0, row_end, layer_id, src_idx, ratio, max_pages_per_slot, split, splits, score_stride,
             0, 1, 0, seed_only, cutoffs);
     };
     switch (ds41::runtime::lctx_group_width(row_end - m0)) {
@@ -6713,7 +6720,10 @@ inline void launch_decode_indexer_mxf4_radix(
             using ds41::runtime::LctxGroupGrid;
             using ds41::runtime::LctxQueryGroups;
             // A captured launch also serves later, longer contexts: do not size it for this length.
-            const int budget = dyn_graph_tp1 ? 96 : target_ctas;
+            // On eager launches with >= 96 pages, use 96 CTAs so proportional group tables stay active.
+            const int budget = dyn_graph_tp1
+                ? LctxQueryGroups::kMaxPropCtas
+                : (rank_pages >= LctxQueryGroups::kMaxPropCtas ? LctxQueryGroups::kMaxPropCtas : target_ctas);
             const LctxGroupGrid scan{budget, min_splits,
                                      dyn_graph_tp1 ? std::max(budget, min_splits) : std::max(1, rank_pages)};
             // One seed page per block up to eight groups. With more groups the blocks take several.
