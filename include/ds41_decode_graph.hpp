@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ds41_config.h"
+#include "ds41_numeric_guard.hpp"
 #include "ds41_ptx_l2_hints.cuh"
 #include "ds41_tp_layout.hpp"
 #include "ds41_tp_policy.hpp"
@@ -817,11 +818,13 @@ inline void dspark_reduce4_argmax_pick(
     double s3, int32_t id3,
     double& best_s, int32_t& best_id
 ) noexcept {
-    best_s  = s0;
-    best_id = id0;
-    if (s1 > best_s || (s1 == best_s && id1 < best_id)) { best_s = s1; best_id = id1; }
-    if (s2 > best_s || (s2 == best_s && id2 < best_id)) { best_s = s2; best_id = id2; }
-    if (s3 > best_s || (s3 == best_s && id3 < best_id)) { best_s = s3; best_id = id3; }
+    struct Cand { double score; int32_t token_id; };
+    Cand best = ds41::numeric_guard::sanitize_argmax_cand(Cand{s0, id0});
+    best = ds41::numeric_guard::merge_argmax_cand(best, Cand{s1, id1});
+    best = ds41::numeric_guard::merge_argmax_cand(best, Cand{s2, id2});
+    best = ds41::numeric_guard::merge_argmax_cand(best, Cand{s3, id3});
+    best_s  = best.score;
+    best_id = best.token_id;
 }
 
 // Host twin of dspark_reduce4_argmax_pack_kernel<W>. `gathered` holds W rows of `bc` packets.
@@ -830,14 +833,24 @@ inline DsparkArgmaxPackHost dspark_reduce4_argmax_host(
     const DsparkArgmaxPackHost* gathered,
     int bc,
     int bi,
-    int self_rank
+    int self_rank,
+    int32_t vocab_size = 0
 ) noexcept {
     static_assert(W == 4 || W == 3 || W == 2);
-    const DsparkArgmaxPackHost& p0 = gathered[0 * bc + bi];
-    const DsparkArgmaxPackHost& p1 = gathered[1 * bc + bi];
+    auto load = [&](int r) noexcept -> DsparkArgmaxPackHost {
+        DsparkArgmaxPackHost p = gathered[r * bc + bi];
+        if (vocab_size > 0) {
+            const ds41::tp::Range rng = ds41::tp::split_blocks(vocab_size, ds41::tp::kScaleBlock, r, W);
+            return ds41::numeric_guard::sanitize_argmax_cand(
+                p, static_cast<int32_t>(rng.begin()), static_cast<int32_t>(rng.end()));
+        }
+        return ds41::numeric_guard::sanitize_argmax_cand(p);
+    };
+    const DsparkArgmaxPackHost p0 = load(0);
+    const DsparkArgmaxPackHost p1 = load(1);
     // Two/three ranks: repeating the last valid packet never wins, and unwritten rows are never read.
-    const DsparkArgmaxPackHost& p2 = gathered[(W >= 3 ? 2 : W - 1) * bc + bi];
-    const DsparkArgmaxPackHost& p3 = gathered[(W - 1) * bc + bi];
+    const DsparkArgmaxPackHost p2 = load(W >= 3 ? 2 : W - 1);
+    const DsparkArgmaxPackHost p3 = load(W - 1);
     DsparkArgmaxPackHost out{};
     dspark_reduce4_argmax_pick(
         p0.score, p0.token_id,

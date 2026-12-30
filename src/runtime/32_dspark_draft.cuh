@@ -1437,10 +1437,12 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                     if (step_err) *step_err = "TP4 allgather_decode_bytes failed during DSpark draft";
                     return false;
                 }
+                const int32_t arg_vocab = has_canonical_vocab_shards() ? kVocabSize : 0;
                 ds41::comm::ring_dispatch_world(weights_->world_size(), [&](auto w) {
                     dspark_int8::dspark_reduce4_argmax_pack_kernel<decltype(w)::value><<<bc, 32, 0, stream_>>>(
                         d_gather, d_out_all, dev_next_prev, bc, weights_->rank(), j * bc,
-                        stream_mb_publish && b0 == 0 && bc == 1 ? d_dspark_stream_mb_ : nullptr);
+                        stream_mb_publish && b0 == 0 && bc == 1 ? d_dspark_stream_mb_ : nullptr,
+                        arg_vocab);
                 });
                 if (stream_mb_publish && b0 == 0 && bc != 1) {
                     rt_dspark_publish_step_toks_host_kernel<<<1, 32, 0, stream_>>>(
@@ -2587,7 +2589,7 @@ bool Ds41Tp4Runtime::draft_dspark_block(
                     h_dspark_cands_[bi].token_id = h_pack[bi].token_id;
                 }
                 const uint32_t seq = comm_seq_++;
-                if (!comm_.allreduce_argmax || !comm_.allreduce_argmax(h_dspark_cands_.data(), bc, seq)) {
+                if (!reduce_lm_head_argmax(h_dspark_cands_.data(), bc, seq)) {
                     if (err_out) *err_out = "TP4 allreduce_argmax failed during DSpark draft";
                     return false;
                 }

@@ -19,6 +19,8 @@
 // ============================================================================
 
 #include "ds41_gpu_direct_ring.hpp"
+#include "ds41_numeric_guard.hpp"
+#include "ds41_tp_layout.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -362,26 +364,45 @@ bool ring3_chunked_reducescatter(
 }
 
 // Best (score, then lowest token_id) candidate per row over the three ranks.
+// Always fails closed on raw NaN. When `enforce_shards` is set with a valid `self_rank`
+// in 0..2, finite non-empty candidates are also validated against each rank's vocab shard;
+// otherwise arbitrary non-vocab payload IDs (such as block-verify row positions) pass through.
 template <typename LinkT, typename CandidateT, typename ExchangeFn = Ring3Exchange>
 bool ring3_host_argmax(
-    LinkT& next, LinkT& prev, CandidateT* cands, int rows, uint32_t seq, ExchangeFn exchange = {}
+    LinkT& next, LinkT& prev, CandidateT* cands, int rows, uint32_t seq, ExchangeFn exchange = {},
+    int self_rank = -1, bool enforce_shards = false
 ) {
     if (rows <= 0) return true;
     const size_t bytes = static_cast<size_t>(rows) * sizeof(CandidateT);
     if (bytes > next.direct_wire_capacity_bytes() || bytes > prev.direct_wire_capacity_bytes()) return false;
+
+    const bool shard_check = enforce_shards && self_rank >= 0 && self_rank < 3;
+    const auto bounds_for = [&](int r) noexcept -> ds41::tp::Range {
+        return shard_check ? ds41::tp::vocab_range(r, 3) : ds41::tp::Range{0, 0};
+    };
+    const ds41::tp::Range self_rng = bounds_for(self_rank);
+    const ds41::tp::Range next_rng = bounds_for((self_rank + 1) % 3);
+    const ds41::tp::Range prev_rng = bounds_for((self_rank + 2) % 3);
+
+    for (int m = 0; m < rows; ++m) {
+        cands[m] = ds41::numeric_guard::sanitize_argmax_cand(
+            cands[m], static_cast<int32_t>(self_rng.begin()), static_cast<int32_t>(self_rng.end()));
+    }
     std::memcpy(next.direct_wire_send_ptr(), cands, bytes);
     std::memcpy(prev.direct_wire_send_ptr(), cands, bytes);
     if (!exchange(next, prev, bytes, seq)) return false;
-    for (const uint8_t* wire : {static_cast<const uint8_t*>(next.direct_wire_recv_ptr()),
-                                static_cast<const uint8_t*>(prev.direct_wire_recv_ptr())}) {
+
+    const auto merge_peer = [&](const uint8_t* wire, const ds41::tp::Range& rng) {
         const auto* rem = reinterpret_cast<const CandidateT*>(wire);
+        const int32_t lo = static_cast<int32_t>(rng.begin());
+        const int32_t hi = static_cast<int32_t>(rng.end());
         for (int m = 0; m < rows; ++m) {
-            if (rem[m].score > cands[m].score ||
-                (rem[m].score == cands[m].score && rem[m].token_id < cands[m].token_id)) {
-                cands[m] = rem[m];
-            }
+            const CandidateT peer = ds41::numeric_guard::sanitize_argmax_cand(rem[m], lo, hi);
+            cands[m] = ds41::numeric_guard::merge_argmax_cand(cands[m], peer);
         }
-    }
+    };
+    merge_peer(static_cast<const uint8_t*>(next.direct_wire_recv_ptr()), next_rng);
+    merge_peer(static_cast<const uint8_t*>(prev.direct_wire_recv_ptr()), prev_rng);
     return true;
 }
 

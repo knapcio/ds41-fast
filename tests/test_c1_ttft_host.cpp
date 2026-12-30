@@ -207,25 +207,28 @@ static void argmax() {
     for (double a : values) for (double b : values) for (double c : values) for (double d : values) {
         const Candidate input[] = {{a, 4}, {b, 3}, {c, 1}, {d, 2}};
         std::array<Candidate, 4> ranks;
-        std::copy_n(input, 4, ranks.begin());
+        for (int r = 0; r < 4; ++r) ranks[r] = ds41::numeric_guard::sanitize_argmax_cand(input[r]);
         for (int hop : {1, 2}) {
             auto before = ranks;
             for (int r = 0; r < 4; ++r) {
-                const auto other = before[r ^ hop];
-                if (other.score > ranks[r].score ||
-                    (other.score == ranks[r].score && other.token_id < ranks[r].token_id)) ranks[r] = other;
+                ranks[r] = ds41::numeric_guard::merge_argmax_cand(ranks[r], before[r ^ hop]);
             }
         }
+        const bool any_nan = std::isnan(a) || std::isnan(b) || std::isnan(c) || std::isnan(d);
         for (int r = 0; r < 4; ++r) {
             auto got = p36a::prompt_winner(input, r);
             assert(got.token_id == ranks[r].token_id);
             assert(!std::memcmp(&got.score, &ranks[r].score, sizeof(double)));
+            if (any_nan) {
+                assert(std::isinf(got.score) && got.score > 0.0);
+                assert(got.token_id == 0);
+            }
         }
-        // Three ranks: every rank finds the same winner, also with NaN, and nobody reads a fourth candidate.
+        // Three ranks: every rank finds the same winner, including fail-closed NaN, and nobody reads a fourth candidate.
         const Candidate poisoned[] = {input[0], input[1], input[2], {INFINITY, -1}};
-        Candidate want = input[0];
+        Candidate want = ds41::numeric_guard::sanitize_argmax_cand(input[0]);
         for (int r = 1; r < 3; ++r)
-            if (input[r].score > want.score || (input[r].score == want.score && input[r].token_id < want.token_id)) want = input[r];
+            want = ds41::numeric_guard::merge_argmax_cand(want, input[r]);
         for (int r = 0; r < 3; ++r) {
             const auto got = p36a::prompt_winner(poisoned, r, 3);
             assert(got.token_id == want.token_id && !std::memcmp(&got.score, &want.score, sizeof(double)));

@@ -68,4 +68,56 @@ DS41_NG_HD bool score_faulted(double s) noexcept {
     return !(s > -1e299 && s < 1e300);
 }
 
+DS41_NG_HD bool is_nan_f64(double x) noexcept {
+#if defined(__CUDA_ARCH__)
+    return isnan(x);
+#else
+    return std::isnan(x);
+#endif
+}
+
+// Empty-shard / zero-eligible-token sentinel (-1e300 or -inf from masked or empty shards).
+// Passes through reductions untouched so another rank's valid candidate wins, and an
+// all-empty reduction remains <= -1e299 (classified as kGrammar when a grammar mask is active).
+DS41_NG_HD bool is_empty_shard_score(double s) noexcept {
+    return !is_nan_f64(s) && s <= -1e299;
+}
+
+DS41_NG_HD bool token_id_in_range(int32_t token_id, int32_t lo, int32_t hi) noexcept {
+    return token_id >= lo && token_id < hi;
+}
+
+// Validate a distributed argmax candidate before merging:
+//   - Raw NaN score -> promoted to {fault_score() (+inf), 0} so NaN never silently loses to a
+//     finite score or causes rank-dependent merge order.
+//   - Empty-shard sentinel (<= -1e299) or already-faulted score (>= 1e300) -> preserved verbatim
+//     (keeping fault-witness metadata and valid empty-shard sentinels intact).
+//   - Finite non-empty candidate when [lo, hi) is specified (hi > lo): token_id must lie in
+//     [lo, hi); otherwise promoted fail-closed to {fault_score() (+inf), 0}.
+template <typename CandidateT>
+DS41_NG_HD CandidateT sanitize_argmax_cand(CandidateT cand, int32_t lo = 0, int32_t hi = 0) noexcept {
+    if (is_nan_f64(cand.score)) {
+        cand.score = fault_score();
+        cand.token_id = 0;
+        return cand;
+    }
+    if (is_empty_shard_score(cand.score) || cand.score >= 1e300) {
+        return cand;
+    }
+    if (hi > lo && !token_id_in_range(cand.token_id, lo, hi)) {
+        cand.score = fault_score();
+        cand.token_id = 0;
+    }
+    return cand;
+}
+
+// NaN-safe associative, commutative argmax merge: raw NaN on either side becomes fault_score(),
+// higher score wins, and exact score ties break to smaller token_id.
+template <typename CandidateT>
+DS41_NG_HD CandidateT merge_argmax_cand(CandidateT a, CandidateT b) noexcept {
+    a = sanitize_argmax_cand(a);
+    b = sanitize_argmax_cand(b);
+    return (b.score > a.score || (b.score == a.score && b.token_id < a.token_id)) ? b : a;
+}
+
 } // namespace ds41::numeric_guard

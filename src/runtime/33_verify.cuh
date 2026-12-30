@@ -1001,7 +1001,7 @@ bool Ds41Tp4Runtime::compute_chunk_prompt_logprobs(
             DistributedArgmaxCandidate cand{h_score, h_id, 0};
             if (W > 1) {
                 const uint32_t seq = comm_seq_++;
-                if (!comm_.allreduce_argmax(&cand, 1, seq)) {
+                if (!reduce_lm_head_argmax(&cand, 1, seq)) {
                     try { if (err_out) *err_out = "TP4 allreduce_argmax failed in compute_chunk_prompt_logprobs"; } catch (...) {}
                     return false;
                 }

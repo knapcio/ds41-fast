@@ -5,8 +5,10 @@
 #include "ds41_config.h"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_gpu_direct_ring.hpp"
+#include "ds41_numeric_guard.hpp"
 #include "ds41_sparknet_config.hpp"
 #include "ds41_tp4_runtime.hpp"
+#include "ds41_tp_layout.hpp"
 
 #include <sparknet_roce_mesh.h>
 #include <sparknet_roce_proxy.h>
@@ -490,7 +492,11 @@ public:
         return true;
     }
 
-    bool host_allreduce_argmax(ds41::runtime::DistributedArgmaxCandidate* cands, int M) {
+    bool host_allreduce_argmax(
+        ds41::runtime::DistributedArgmaxCandidate* cands,
+        int M,
+        bool enforce_shards = false
+    ) {
         if (M <= 0) return true;
         const size_t nbytes = static_cast<size_t>(M) * sizeof(ds41::runtime::DistributedArgmaxCandidate);
         ds41::runtime::DistributedArgmaxCandidate stack_all[kWorld * 64];
@@ -501,14 +507,22 @@ public:
             all = heap_all.data();
         }
         if (!host_allgather_bytes(cands, all, nbytes)) return false;
+        const auto bounds_for = [&](int r) noexcept -> ds41::tp::Range {
+            return enforce_shards ? ds41::tp::vocab_range(r, kWorld) : ds41::tp::Range{0, 0};
+        };
+        const ds41::tp::Range r0_rng = bounds_for(0);
         for (int m = 0; m < M; ++m) {
-            auto best = all[static_cast<size_t>(m)];
+            auto best = ds41::numeric_guard::sanitize_argmax_cand(
+                all[static_cast<size_t>(m)],
+                static_cast<int32_t>(r0_rng.begin()),
+                static_cast<int32_t>(r0_rng.end()));
             for (int r = 1; r < kWorld; ++r) {
-                const auto& cand = all[static_cast<size_t>(r * M + m)];
-                if (cand.score > best.score ||
-                    (cand.score == best.score && cand.token_id < best.token_id)) {
-                    best = cand;
-                }
+                const ds41::tp::Range rr = bounds_for(r);
+                const auto cand = ds41::numeric_guard::sanitize_argmax_cand(
+                    all[static_cast<size_t>(r * M + m)],
+                    static_cast<int32_t>(rr.begin()),
+                    static_cast<int32_t>(rr.end()));
+                best = ds41::numeric_guard::merge_argmax_cand(best, cand);
             }
             cands[m] = best;
         }

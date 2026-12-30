@@ -1013,6 +1013,12 @@ $(BUILD)/test_numeric_guard_host: $(NUMERIC_GUARD_DEPS) | $(BUILD)
 
 test-host: $(BUILD)/test_numeric_guard_host
 
+WINNER_GUARD_DEPS := tests/test_winner_guard_host.cpp include/ds41_config.h include/ds41_numeric_guard.hpp include/ds41_tp_layout.hpp include/ds41_decode_stage_telemetry.hpp include/ds41_decode_graph.hpp include/ds41_mesh3.hpp include/ds41_gpu_direct_ring.hpp include/ds41_c1_decode.hpp
+$(BUILD)/test_winner_guard_host: $(WINNER_GUARD_DEPS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_winner_guard_host
+
 MAX_SLOTS_128_DEPS := tests/test_max_slots_128_host.cpp include/ds41_config.h include/ds41_fast.h include/ds41_router_guard.cuh include/ds41_kv_layout.hpp include/ds41_multislot_sync.hpp include/ds41_engram_stall_log.hpp include/ds41_tage_ras.hpp include/ds41_conc_unify.hpp include/ds41_hfd_fastweights.hpp include/ds41_startup_agree.hpp
 $(BUILD)/test_max_slots_128_host: $(MAX_SLOTS_128_DEPS) $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_max_slots_128_host.cpp $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o -o $@
@@ -1698,6 +1704,7 @@ HOST_TESTS += ./$(BUILD)/test_tree_budget_120_host
 HOST_TESTS += ./$(BUILD)/test_moe_cut_host
 HOST_TESTS += ./$(BUILD)/test_gpu_pipeline_host
 HOST_TESTS += ./$(BUILD)/test_numeric_guard_host
+HOST_TESTS += ./$(BUILD)/test_winner_guard_host
 HOST_TESTS += ./$(BUILD)/test_max_slots_128_host
 HOST_TESTS += ./$(BUILD)/test_cold_ctrl_pp_host
 HOST_TESTS += ./$(BUILD)/test_packed_ag_autoseed_host
@@ -1900,6 +1907,9 @@ $(ASAN_BUILD)/test_spec_and_park: tests/test_spec_and_park.cpp include/ds41_bloc
 	$(CXX) $(ASAN_FLAGS) tests/test_spec_and_park.cpp -o $@
 
 $(ASAN_BUILD)/test_numeric_guard_host: $(NUMERIC_GUARD_DEPS) | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
+
+$(ASAN_BUILD)/test_winner_guard_host: $(WINNER_GUARD_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
 $(ASAN_BUILD)/test_max_slots_128_host: $(MAX_SLOTS_128_DEPS) $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_glp.o | $(ASAN_BUILD)
@@ -2226,6 +2236,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_first_token_host \
 	$(ASAN_BUILD)/test_cached_ttft_fastpath_host \
 	$(ASAN_BUILD)/test_numeric_guard_host \
+	$(ASAN_BUILD)/test_winner_guard_host \
 	$(ASAN_BUILD)/test_max_slots_128_host \
 	$(ASAN_BUILD)/test_cold_ctrl_pp_host \
 	$(ASAN_BUILD)/test_packed_ag_autoseed_host \

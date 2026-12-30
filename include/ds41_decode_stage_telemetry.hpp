@@ -1,6 +1,8 @@
 #pragma once
 
 #include "ds41_c1_decode.hpp"
+#include "ds41_numeric_guard.hpp"
+#include "ds41_tp_layout.hpp"
 #include <array>
 #include <cstdlib>
 #include <cstring>
@@ -86,20 +88,27 @@ inline constexpr bool prefer_prompt_lpt_pair(bool extended, bool lpt_ready, bool
     return extended && lpt_ready && opt_in;
 }
 
-// Match both host hypercube hops, even for unordered scores and signed
-// zeros. The second peer supplies its own first-hop winner. Three ranks have no hypercube: they
-// compare in rank order, like rt_lm_head_reduce4_argmax_kernel<3>.
+// Match both host hypercube hops with NaN-safe fail-closed merging and optional per-rank
+// vocab shard enforcement (`vocab_size > 0`). Raw NaN or an out-of-shard finite token_id is
+// promoted to fault_score() (+inf) so all ranks agree fail-closed regardless of merge order.
+// Three ranks have no hypercube: they compare in rank order, like rt_lm_head_reduce4_argmax_kernel<3>.
 template<class Candidate>
-inline Candidate prompt_winner(const Candidate* gathered, int rank, int world = 4) noexcept {
-    auto pick = [](Candidate local, Candidate remote) {
-        return remote.score > local.score ||
-               (remote.score == local.score && remote.token_id < local.token_id)
-            ? remote : local;
+inline Candidate prompt_winner(const Candidate* gathered, int rank, int world = 4, int32_t vocab_size = 0) noexcept {
+    auto load = [&](int r) noexcept -> Candidate {
+        if (vocab_size > 0) {
+            const ds41::tp::Range rng = ds41::tp::split_blocks(vocab_size, ds41::tp::kScaleBlock, r, world);
+            return ds41::numeric_guard::sanitize_argmax_cand(
+                gathered[r], static_cast<int32_t>(rng.begin()), static_cast<int32_t>(rng.end()));
+        }
+        return ds41::numeric_guard::sanitize_argmax_cand(gathered[r]);
     };
-    if (world == 2) return pick(gathered[0], gathered[1]);
-    if (world == 3) return pick(pick(gathered[0], gathered[1]), gathered[2]);
-    return pick(pick(gathered[rank], gathered[rank ^ 1]),
-                pick(gathered[rank ^ 2], gathered[rank ^ 3]));
+    auto pick = [](Candidate local, Candidate remote) noexcept -> Candidate {
+        return ds41::numeric_guard::merge_argmax_cand(local, remote);
+    };
+    if (world == 2) return pick(load(0), load(1));
+    if (world == 3) return pick(pick(load(0), load(1)), load(2));
+    return pick(pick(load(rank), load(rank ^ 1)),
+                pick(load(rank ^ 2), load(rank ^ 3)));
 }
 
 inline constexpr bool compact_mtp2(bool pruned, int batch) noexcept {

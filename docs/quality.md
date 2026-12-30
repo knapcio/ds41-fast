@@ -64,6 +64,8 @@ The reference is DeepSeek's official `inference/model.py` and `inference/kernel.
 
 **Whole-model reference** — `tools/golden_teacher_1214.py` runs an independent 40-layer forward pass of the official math in plain PyTorch on one Spark. It supplies reference logits and routing traces. It follows the official math, except that it ranks index scores in FP32 (see above). See [tools/README.md](../tools/README.md).
 
+**Upstream checkpoint short-prefix collapse** — The base `DeepSeek-V4.1-Flash-1214` checkpoint can enter a short-prefix collapse mode on very short prompts without a system prompt when `thinking` is off (for example, around opening boundaries such as `How can`, `What can I`, or `I don`). See [karminski/deepseek-v4.1-flash-1214-issue-pov](https://github.com/karminski/deepseek-v4.1-flash-1214-issue-pov) for an independent write-up and reproduction. `ds41-fast` runs the original checkpoint weights losslessly (`K=5` speculative decoding and `K=0` plain decoding agree bit-for-bit on the same seed in the default `gumbel` verify mode) and does not alter activations by default; in that write-up's tests, a short one-line system prompt was not enough, while a sufficiently long prompt (around 270 tokens or more) avoided the collapse.
+
 **End-to-end task scores** — RealMark and `qeval` ([below](#release-qualification)) catch quality regressions, but they do not prove numerical parity.
 
 The operator results are small floating-point errors, not a `0-ULP` claim against `model.py`. `0-ULP` on this page refers to internal determinism, or to comparison with stock `ds41-fast` output.

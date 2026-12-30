@@ -344,9 +344,10 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
                     (void)rejoin_aux_stream("run_decode_graph_segment argmax error aux join");
                     return false;
                 }
+                const int32_t arg_vocab = has_canonical_vocab_shards() ? kVocabSize : 0;
                 ds41::comm::ring_dispatch_world(weights_->world_size(), [&](auto w) {
                     rt_lm_head_reduce4_argmax_kernel<decltype(w)::value><<<blk_m, 32, 0, stream_>>>(
-                        d_lm_arg_gather_, d_lm_arg_local_, M);
+                        d_lm_arg_gather_, d_lm_arg_local_, M, arg_vocab);
                 });
             } else if (did_local_argmax && d_lm_arg_local_ != nullptr && M <= kDecodeGraphMaxM) {
                 const int blk_m = (M + 31) / 32;
@@ -1983,11 +1984,11 @@ bool Ds41Tp4Runtime::forward_tokens(
                 }
                 if (weights_->world_size() > 1 && !use_graph_ring_argmax) {
                     const uint32_t seq = comm_seq_++;
-                    if (!comm_.allreduce_argmax) {
+                    if (!comm_.allreduce_argmax && !comm_.allreduce_argmax_vocab) {
                         if (err_out) *err_out = "TP4 world_size > 1 requires comm_.allreduce_argmax (use make_roce_comm_hooks)";
                         return false;
                     }
-                    if (!comm_.allreduce_argmax(h_lm_arg_out_, M, seq)) {
+                    if (!reduce_lm_head_argmax(h_lm_arg_out_, M, seq)) {
                         if (err_out) *err_out = "TP4 allreduce_argmax callback failed";
                         return false;
                     }
@@ -4461,7 +4462,8 @@ bool Ds41Tp4Runtime::forward_tokens(
 
         auto* cands = h_lm_arg_out_;
         if (ring_prompt) {
-            cands[0] = p36a::prompt_winner(cands, weights_->rank(), weights_->world_size());
+            const int32_t arg_vocab = has_canonical_vocab_shards() ? kVocabSize : 0;
+            cands[0] = p36a::prompt_winner(cands, weights_->rank(), weights_->world_size(), arg_vocab);
         } else if (!packed) {
             for (int i = 0; i < M_head; ++i) cands[i] = {h_scores[i], h_ids[i], 0};
         }
@@ -4477,11 +4479,11 @@ bool Ds41Tp4Runtime::forward_tokens(
         // Distributed Top-1 / Philox4x32 Gumbel-Max argmax reduction across 4 ranks (16 B/token!)
         if (weights_->world_size() > 1 && !ring_prompt) {
             const uint32_t seq = comm_seq_++;
-            if (!comm_.allreduce_argmax) {
+            if (!comm_.allreduce_argmax && !comm_.allreduce_argmax_vocab) {
                 if (err_out) *err_out = "TP4 world_size > 1 requires comm_.allreduce_argmax (use make_roce_comm_hooks)";
                 return false;
             }
-            if (!comm_.allreduce_argmax(cands, M_head, seq)) {
+            if (!reduce_lm_head_argmax(cands, M_head, seq)) {
                 if (err_out) *err_out = "TP4 allreduce_argmax callback failed";
                 return false;
             }

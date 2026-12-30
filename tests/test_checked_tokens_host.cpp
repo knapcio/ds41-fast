@@ -198,6 +198,9 @@ public:
 
     bool masked_draws_ready() const { return true; }
     bool row_logits_ready() const { return logits_ready; }
+    bool reduce_lm_head_argmax(DistributedArgmaxCandidate* cands, int M, uint32_t seq) {
+        return comm_.allreduce_argmax && comm_.allreduce_argmax(cands, M, seq);
+    }
     bool quarantined = false;
     bool teardown_quarantined() const { return quarantined; }
     void mark_teardown_quarantined() { quarantined = true; }

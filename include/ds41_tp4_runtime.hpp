@@ -2158,7 +2158,9 @@ struct Tp4CommHooks {
 
     // Reduce distributed argmax candidates across all ranks (length `M` on host).
     // Returns global winner per row (max score; tie-break: smaller token_id).
+    // `allreduce_argmax_vocab` additionally enforces each rank's canonical vocab shard bounds.
     std::function<bool(DistributedArgmaxCandidate* candidates, int M, uint32_t seq)> allreduce_argmax;
+    std::function<bool(DistributedArgmaxCandidate* candidates, int M, uint32_t seq)> allreduce_argmax_vocab;
 
     // AllGather tiny per-rank host buffers (`local_in[0..bytes_per_rank)` ->
     // `out_all[0..world_size * bytes_per_rank)` in canonical rank order `0..world_size-1`).
@@ -2452,30 +2454,43 @@ inline Tp4CommHooks make_roce_comm_hooks(
         return cudaMemcpyAsync(d_buf, accum.data(), nbytes, cudaMemcpyHostToDevice, stream) == cudaSuccess;
     };
 
-    hooks.allreduce_argmax = [self_rank, world_size, peers](
-        DistributedArgmaxCandidate* cands, int M, uint32_t seq
-    ) -> bool {
-        const size_t nbytes = static_cast<size_t>(M) * sizeof(DistributedArgmaxCandidate);
-        for (int p = 0; p < world_size; ++p) {
-            if (p == self_rank) continue;
-            auto* link = peers[p];
-            if (!link || nbytes > link->direct_wire_capacity_bytes()) return false;
-            std::memcpy(link->direct_wire_send_ptr(), cands, nbytes);
-            if (!link->exchange_full_duplex(nbytes, seq)) return false;
-        }
-        for (int p = 0; p < world_size; ++p) {
-            if (p == self_rank) continue;
-            const auto* rem = reinterpret_cast<const DistributedArgmaxCandidate*>(
-                peers[p]->direct_wire_recv_ptr());
+    auto make_argmax_hook = [self_rank, world_size, peers](bool enforce_shards) {
+        return [self_rank, world_size, peers, enforce_shards](
+            DistributedArgmaxCandidate* cands, int M, uint32_t seq
+        ) -> bool {
+            const size_t nbytes = static_cast<size_t>(M) * sizeof(DistributedArgmaxCandidate);
+            const auto bounds_for = [&](int r) noexcept -> ds41::tp::Range {
+                return enforce_shards ? ds41::tp::vocab_range(r, world_size) : ds41::tp::Range{0, 0};
+            };
+            const ds41::tp::Range self_rng = bounds_for(self_rank);
             for (int m = 0; m < M; ++m) {
-                if (rem[m].score > cands[m].score ||
-                    (rem[m].score == cands[m].score && rem[m].token_id < cands[m].token_id)) {
-                    cands[m] = rem[m];
+                cands[m] = numeric_guard::sanitize_argmax_cand(
+                    cands[m], static_cast<int32_t>(self_rng.begin()), static_cast<int32_t>(self_rng.end()));
+            }
+            for (int p = 0; p < world_size; ++p) {
+                if (p == self_rank) continue;
+                auto* link = peers[p];
+                if (!link || nbytes > link->direct_wire_capacity_bytes()) return false;
+                std::memcpy(link->direct_wire_send_ptr(), cands, nbytes);
+                if (!link->exchange_full_duplex(nbytes, seq)) return false;
+            }
+            for (int p = 0; p < world_size; ++p) {
+                if (p == self_rank) continue;
+                const ds41::tp::Range peer_rng = bounds_for(p);
+                const int32_t lo = static_cast<int32_t>(peer_rng.begin());
+                const int32_t hi = static_cast<int32_t>(peer_rng.end());
+                const auto* rem = reinterpret_cast<const DistributedArgmaxCandidate*>(
+                    peers[p]->direct_wire_recv_ptr());
+                for (int m = 0; m < M; ++m) {
+                    const auto cand = numeric_guard::sanitize_argmax_cand(rem[m], lo, hi);
+                    cands[m] = numeric_guard::merge_argmax_cand(cands[m], cand);
                 }
             }
-        }
-        return true;
+            return true;
+        };
     };
+    hooks.allreduce_argmax = make_argmax_hook(/*enforce_shards=*/false);
+    hooks.allreduce_argmax_vocab = make_argmax_hook(/*enforce_shards=*/true);
 
     hooks.allgather_host_small = [self_rank, world_size, peers](
         const void* local_in, void* out_all, size_t bytes_per_rank, uint32_t seq
@@ -2615,7 +2630,10 @@ struct TokenSampleOutput {
     double  best_score  = 0.0;
 
     // Numerical quarantine: this row has no exact target sample (see ds41_numeric_guard.hpp).
-    bool faulted() const noexcept { return numeric_guard::score_faulted(best_score); }
+    bool faulted() const noexcept {
+        return numeric_guard::score_faulted(best_score) ||
+               !numeric_guard::token_id_in_range(token_id, 0, kVocabSize);
+    }
 };
 
 // Exact per-slot checkpoint for 0-ULP parked-slot prefix reuse (Task D).
@@ -2819,6 +2837,19 @@ public:
         const int W = weights_->world_size();
         return ds41::tp::head_shard_is_complete(weights_->head_weight().rows, weights_->head_vocab_offset(), weights_->rank(), W) &&
                (W == 1 || (comm_.allgather_bytes && comm_.allgather_bytes_behind));
+    }
+    bool has_canonical_vocab_shards() const noexcept {
+        return weights_ != nullptr &&
+               ds41::tp::head_shard_is_complete(
+                   weights_->head_weight().rows, weights_->head_vocab_offset(),
+                   weights_->rank(), weights_->world_size());
+    }
+    bool reduce_lm_head_argmax(DistributedArgmaxCandidate* cands, int M, uint32_t seq) {
+        if (comm_.allreduce_argmax_vocab && has_canonical_vocab_shards()) {
+            return comm_.allreduce_argmax_vocab(cands, M, seq);
+        }
+        if (!comm_.allreduce_argmax) return false;
+        return comm_.allreduce_argmax(cands, M, seq);
     }
     // The best tokens of row `batch_row` of the last pass, if it was asked for them (ds41::token_list::kWanted). Rank 0 only.
     ds41::token_list::View token_lists(int batch_row) const noexcept {

@@ -1310,7 +1310,10 @@ public:
                                                      ds41::comm::RingArSite::Attention);
             };
             hooks.allreduce_argmax = [this](ds41::runtime::DistributedArgmaxCandidate* cands, int M, uint32_t seq) -> bool {
-                return this->hypercube_allreduce_argmax(cands, M, seq);
+                return this->hypercube_allreduce_argmax(cands, M, seq, /*enforce_shards=*/false);
+            };
+            hooks.allreduce_argmax_vocab = [this](ds41::runtime::DistributedArgmaxCandidate* cands, int M, uint32_t seq) -> bool {
+                return this->hypercube_allreduce_argmax(cands, M, seq, /*enforce_shards=*/true);
             };
             hooks.allgather_host_small = [this](const void* local_in, void* out_all, size_t bytes_per_rank, uint32_t seq) -> bool {
                 return this->hypercube_allgather_host_small(local_in, out_all, bytes_per_rank, seq, false, false);
@@ -10648,14 +10651,15 @@ private:
     bool hypercube_allreduce_argmax(
         ds41::runtime::DistributedArgmaxCandidate* cands,
         int M,
-        uint32_t seq
+        uint32_t seq,
+        bool enforce_shards = false
     ) {
         if (world_size_ <= 1 || M <= 0) return true;
         if (poisoned_) return false;
         if (!drain_legacy_qp_gpu_reads()) return false;
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
         if (sparknet_.active()) {
-            if (!sparknet_.host_allreduce_argmax(cands, M)) {
+            if (!sparknet_.host_allreduce_argmax(cands, M, enforce_shards)) {
                 poisoned_ = true;
                 return false;
             }
@@ -10666,7 +10670,8 @@ private:
         if (world_size_ == 3) {
             const auto [next, prev] = ring3_links();
             const auto exchange = [this](auto& a, auto& b, size_t n, uint32_t s) { return ring3_exchange(a, b, n, s); };
-            if (!next || !prev || !ds41::comm::ring3_host_argmax(*next, *prev, cands, M, seq * 4u, exchange)) {
+            if (!next || !prev ||
+                !ds41::comm::ring3_host_argmax(*next, *prev, cands, M, seq * 4u, exchange, rank_, enforce_shards)) {
                 poisoned_ = true;
                 return false;
             }
@@ -10676,6 +10681,14 @@ private:
         StepProfileStats* prof = (prof_ && prof_->enabled) ? prof_ : nullptr;
         const int hops = (world_size_ == 4) ? 2 : 1;
         const size_t nbytes = static_cast<size_t>(M) * sizeof(ds41::runtime::DistributedArgmaxCandidate);
+
+        const ds41::tp::Range self_rng = enforce_shards
+            ? ds41::tp::vocab_range(rank_, world_size_)
+            : ds41::tp::Range{0, 0};
+        for (int m = 0; m < M; ++m) {
+            cands[m] = ds41::numeric_guard::sanitize_argmax_cand(
+                cands[m], static_cast<int32_t>(self_rng.begin()), static_cast<int32_t>(self_rng.end()));
+        }
 
         for (int hop = 0; hop < hops; ++hop) {
             const int peer = rank_ ^ (1 << hop);
@@ -10691,13 +10704,26 @@ private:
                 return false;
             }
             if (prof) prof->allreduce_roce_ms += StepProfileStats::ms_since(tr);
+            ds41::tp::Range peer_rng{0, 0};
+            if (enforce_shards) {
+                if (hop == 0) {
+                    peer_rng = ds41::tp::vocab_range(peer, world_size_);
+                } else {
+                    const int r_lo = std::min(peer, peer ^ 1);
+                    const int r_hi = std::max(peer, peer ^ 1);
+                    peer_rng = ds41::tp::Range{
+                        ds41::tp::vocab_range(r_lo, world_size_).begin(),
+                        ds41::tp::vocab_range(r_hi, world_size_).end()
+                    };
+                }
+            }
+            const int32_t lo = static_cast<int32_t>(peer_rng.begin());
+            const int32_t hi = static_cast<int32_t>(peer_rng.end());
             const auto* rem = reinterpret_cast<const ds41::runtime::DistributedArgmaxCandidate*>(
                 link->direct_wire_recv_ptr());
             for (int m = 0; m < M; ++m) {
-                if (rem[m].score > cands[m].score ||
-                    (rem[m].score == cands[m].score && rem[m].token_id < cands[m].token_id)) {
-                    cands[m] = rem[m];
-                }
+                const auto cand = ds41::numeric_guard::sanitize_argmax_cand(rem[m], lo, hi);
+                cands[m] = ds41::numeric_guard::merge_argmax_cand(cands[m], cand);
             }
         }
         return true;

@@ -1089,7 +1089,7 @@ bool Ds41Tp4Runtime::sample_from_slot_last_hidden(
     DistributedArgmaxCandidate cand{h_score, h_id, 0};
     if (weights_->world_size() > 1) {
         const uint32_t seq = comm_seq_++;
-        if (!comm_.allreduce_argmax || !comm_.allreduce_argmax(&cand, 1, seq)) {
+        if (!reduce_lm_head_argmax(&cand, 1, seq)) {
             if (err_out) *err_out = "TP4 allreduce_argmax failed in sample_from_slot_last_hidden";
             return false;
         }
@@ -1334,7 +1334,7 @@ bool Ds41Tp4Runtime::sample_from_slots_last_hidden_batch(
         }
         if (weights_->world_size() > 1) {
             const uint32_t seq = comm_seq_++;
-            if (!comm_.allreduce_argmax || !comm_.allreduce_argmax(h_lm_arg_out_, B, seq)) {
+            if (!reduce_lm_head_argmax(h_lm_arg_out_, B, seq)) {
                 if (err_out) *err_out = "TP4 allreduce_argmax failed in sample_from_slots_last_hidden_batch";
                 return false;
             }
@@ -1477,7 +1477,7 @@ bool Ds41Tp4Runtime::sample_rows_masked(
     }
     if (weights_->world_size() > 1) {
         const uint32_t seq = comm_seq_++;
-        if (!comm_.allreduce_argmax || !comm_.allreduce_argmax(best, n, seq)) return fail("allreduce_argmax failed");
+        if (!reduce_lm_head_argmax(best, n, seq)) return fail("allreduce_argmax failed");
     }
     for (int i = 0; i < n; ++i) {
         out[i].token_id   = best[i].token_id;
