@@ -12,6 +12,7 @@ mod encoding1214;
 mod ffi;
 mod json_schema;
 mod limits;
+mod memory_observer;
 mod pace;
 mod response_store;
 mod responses;
@@ -2720,6 +2721,18 @@ impl LatencyHistogramSnapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubmitOrigin {
+    Client,
+    Probe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompletionCause {
+    Other,
+    FinalSubmitOom,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct FrontendMetricsSnapshot {
     prompt_tokens_total: u64,
@@ -2728,17 +2741,63 @@ struct FrontendMetricsSnapshot {
     completed_error: u64,
     ttft: LatencyHistogramSnapshot,
     duration: LatencyHistogramSnapshot,
+    memory: memory_observer::MemoryObservation,
 }
 
-#[derive(Default)]
 struct FrontendMetrics {
     // One short lock per request lifecycle event (never per token) guarantees
     // every scrape snapshot sees internally consistent cumulative buckets, +Inf,
-    // _count, and completion outcome totals; Prometheus formatting runs after unlock.
+    // _count, completion outcome totals, and rank-0 memory observation;
+    // Prometheus formatting runs after unlock.
     state: Mutex<FrontendMetricsSnapshot>,
+    observer_wake: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Default for FrontendMetrics {
+    fn default() -> Self {
+        Self::new(vision_cache::min_free_bytes())
+    }
+}
+
+impl Drop for FrontendMetrics {
+    fn drop(&mut self) {
+        self.stop_memory_observer();
+    }
 }
 
 impl FrontendMetrics {
+    fn new(floor_bytes: u64) -> Self {
+        let state = FrontendMetricsSnapshot {
+            memory: memory_observer::MemoryObservation::new(floor_bytes),
+            ..FrontendMetricsSnapshot::default()
+        };
+        Self {
+            state: Mutex::new(state),
+            observer_wake: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn observer_wake(&self) -> Arc<(Mutex<bool>, Condvar)> {
+        Arc::clone(&self.observer_wake)
+    }
+
+    fn stop_memory_observer(&self) {
+        let mut stopped = self.observer_wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = true;
+        self.observer_wake.1.notify_all();
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn record_memory_sample(
+        &self,
+        available_bytes: Option<u64>,
+        now: std::time::SystemTime,
+    ) -> Option<memory_observer::BandTransition> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.memory.apply_sample(available_bytes, now)
+    }
+
     fn record_admitted(&self, prompt_tokens: u64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.prompt_tokens_total = state.prompt_tokens_total.saturating_add(prompt_tokens);
@@ -2750,11 +2809,24 @@ impl FrontendMetrics {
     }
 
     fn record_completed(&self, outcome: RequestOutcome, d: Duration) {
+        self.record_completed_with_cause(outcome, CompletionCause::Other, d);
+    }
+
+    fn record_completed_with_cause(
+        &self,
+        outcome: RequestOutcome,
+        cause: CompletionCause,
+        d: Duration,
+    ) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match outcome {
             RequestOutcome::Ok => state.completed_ok += 1,
             RequestOutcome::Cancelled => state.completed_cancelled += 1,
             RequestOutcome::Error => state.completed_error += 1,
+        }
+        if matches!(cause, CompletionCause::FinalSubmitOom) {
+            debug_assert!(matches!(outcome, RequestOutcome::Error));
+            state.memory.note_oom_refused();
         }
         state.duration.observe(d);
     }
@@ -3061,7 +3133,7 @@ impl EngineDriver {
         }
     }
 
-    /// A request of a client, with its place in the counters.
+    /// A request of a client (or health probe), with its place in the counters.
     #[allow(clippy::too_many_arguments)]
     fn submit_counted<'a>(
         &'a self,
@@ -3073,6 +3145,7 @@ impl EngineDriver {
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
         may_wait: bool,
+        origin: SubmitOrigin,
     ) -> Result<StepRecv<'a>, GenerationError> {
         let submitted_at = Instant::now();
         let prompt_len = prompt_ids.len() as u64;
@@ -3097,8 +3170,15 @@ impl EngineDriver {
                     | GenerationError::NumericalFault(_)
                     | GenerationError::GrammarFault => RequestOutcome::Error,
                 };
+                let cause = if origin == SubmitOrigin::Client
+                    && matches!(err, GenerationError::EngineError(ffi::DS41_ERR_OOM_FLOOR))
+                {
+                    CompletionCause::FinalSubmitOom
+                } else {
+                    CompletionCause::Other
+                };
                 self.frontend_metrics
-                    .record_completed(outcome, submitted_at.elapsed());
+                    .record_completed_with_cause(outcome, cause, submitted_at.elapsed());
                 return Err(err);
             }
         };
@@ -3334,6 +3414,7 @@ impl EngineDriver {
     }
 
     fn shutdown(&self) {
+        self.frontend_metrics.stop_memory_observer();
         {
             let queue = &self.inbox;
             let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -4623,7 +4704,7 @@ impl EngineBackend for EngineDriver {
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
     ) -> Result<StepRecv<'a>, GenerationError> {
-        self.submit_counted(params, prompt_ids, Vec::new(), opts, None, timeout, disconnected, true)
+        self.submit_counted(params, prompt_ids, Vec::new(), opts, None, timeout, disconnected, true, SubmitOrigin::Client)
     }
 
     fn submit_probe<'a>(
@@ -4634,7 +4715,7 @@ impl EngineBackend for EngineDriver {
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
     ) -> Result<StepRecv<'a>, GenerationError> {
-        self.submit_counted(params, prompt_ids, Vec::new(), opts, None, timeout, disconnected, false)
+        self.submit_counted(params, prompt_ids, Vec::new(), opts, None, timeout, disconnected, false, SubmitOrigin::Probe)
     }
 
     fn eval_prompt_logprobs(
@@ -4715,7 +4796,7 @@ impl EngineBackend for EngineDriver {
         timeout: Duration,
         disconnected: &dyn Fn() -> bool,
     ) -> Result<StepRecv<'a>, GenerationError> {
-        self.submit_counted(params, prompt_ids, images, opts, grammar, timeout, disconnected, true)
+        self.submit_counted(params, prompt_ids, images, opts, grammar, timeout, disconnected, true, SubmitOrigin::Client)
     }
 
     fn metrics_snapshot(&self) -> ffi::Ds41Metrics {
@@ -6648,7 +6729,7 @@ fn append_histogram_prometheus(
 
 /// Frontend request counters and latency histograms (`ds41-serve` pre-queue submit -> frontend token receipt).
 fn format_frontend_prometheus(m: &FrontendMetricsSnapshot) -> String {
-    let mut out = String::with_capacity(1800);
+    let mut out = String::with_capacity(2800);
     let _ = writeln!(
         out,
         "# HELP ds41_prompt_tokens_total Total prompt tokens admitted to the inference engine across HTTP API requests.\n\
@@ -6676,6 +6757,7 @@ fn format_frontend_prometheus(m: &FrontendMetricsSnapshot) -> String {
         "Time from before queueing until the frontend receives the final token or terminates the request (includes queue wait; excludes delivery to the client).",
         &m.duration,
     );
+    out.push_str(&memory_observer::format_prometheus(&m.memory));
     out
 }
 
@@ -9633,6 +9715,7 @@ fn main() {
     let listener = TcpListener::bind(&cli.bind_addr).expect("bind TCP listener");
     let _ = listener.set_nonblocking(true);
     let driver = Arc::new(EngineDriver::new_with_catalog(Arc::clone(&engine), model_catalog));
+    let _memory_observer = memory_observer::start(&driver.frontend_metrics);
     if usage::enabled(std::env::var("DS41_USAGE_LOG").ok().as_deref()) {
         usage::start(&driver).expect("start usage reporter");
     }
@@ -20110,6 +20193,267 @@ sys.stdout.buffer.write(out.tobytes())
         assert_eq!(
             final_snap.completed_ok + final_snap.completed_cancelled + final_snap.completed_error,
             expected
+        );
+    }
+
+    #[test]
+    fn frontend_metrics_oom_floor_counts_only_final_client_refusals() {
+        let (engine, driver) = vision_async_driver(ffi::MockVision { avail_mib: 0, ..Default::default() });
+        let tok = tokenizer1214::BpeTokenizer1214::builtin_fallback();
+
+        let make_img_prompt = |tag: &str| {
+            let raw = vision::parse_data_image_url(&tagged_png_url(tag)).unwrap();
+            let mut img = vision::resolve_image(raw, vision_cache::global()).unwrap();
+            img.span_start = 2;
+            let mut prompt = vec![0, 10];
+            prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, img.span_tokens as usize));
+            prompt.extend([20, 30]);
+            (prompt, vec![img])
+        };
+
+        // 1. Final client OOM floor (after IMAGE_DATA retry into async vision encode with avail_mib=0) -> +1
+        let (prompt, imgs) = make_img_prompt("mem-metrics-oom-1");
+        let res = driver.submit_request_full_cancellable(
+            &short_req(101, 3),
+            prompt,
+            imgs,
+            ffi::Ds41SubmitOpts::default(),
+            None,
+            LONG,
+            &|| false,
+        );
+        assert!(matches!(res, Err(GenerationError::EngineError(ffi::DS41_ERR_OOM_FLOOR))));
+        let snap = driver.frontend_metrics_snapshot().unwrap();
+        assert_eq!(snap.completed_error, 1, "{snap:?}");
+        assert_eq!(snap.memory.oom_refused, 1, "{snap:?}");
+
+        // 2. Same OOM floor through SubmitOrigin::Probe -> completed_error increments, oom_refused stays 1!
+        let (prompt, imgs) = make_img_prompt("mem-metrics-probe-2");
+        let res = driver.submit_counted(
+            &short_req(102, 3),
+            prompt,
+            imgs,
+            ffi::Ds41SubmitOpts::default(),
+            None,
+            LONG,
+            &|| false,
+            false,
+            SubmitOrigin::Probe,
+        );
+        assert!(matches!(res, Err(GenerationError::EngineError(ffi::DS41_ERR_OOM_FLOOR))));
+        let snap = driver.frontend_metrics_snapshot().unwrap();
+        assert_eq!(snap.completed_error, 2, "{snap:?}");
+        assert_eq!(snap.memory.oom_refused, 1, "{snap:?}");
+
+        // 3. Non-OOM engine failure (DS41_ERR_INTERNAL) -> completed_error increments, oom_refused stays 1!
+        assert_eq!(
+            engine.mock_vision_async(&ffi::MockVision { fail_unit: 7, ..Default::default() }),
+            ffi::DS41_OK
+        );
+        let (prompt, imgs) = make_img_prompt("mem-metrics-internal-3");
+        let res = driver.submit_request_full_cancellable(
+            &short_req(103, 3),
+            prompt,
+            imgs,
+            ffi::Ds41SubmitOpts::default(),
+            None,
+            LONG,
+            &|| false,
+        );
+        assert!(matches!(res, Err(GenerationError::EngineError(ffi::DS41_ERR_INTERNAL))));
+        let snap = driver.frontend_metrics_snapshot().unwrap();
+        assert_eq!(snap.completed_error, 3, "{snap:?}");
+        assert_eq!(snap.memory.oom_refused, 1, "{snap:?}");
+
+        // 4. Timeout and disconnect errors -> oom_refused stays 1!
+        let res_to = driver.submit_request_ex_cancellable(
+            &short_req(104, 3),
+            vec![0, 42],
+            ffi::Ds41SubmitOpts::default(),
+            Duration::ZERO,
+            &|| false,
+        );
+        assert!(matches!(res_to, Err(GenerationError::TimedOut)));
+        let res_dc = driver.submit_request_ex_cancellable(
+            &short_req(105, 3),
+            vec![0, 42],
+            ffi::Ds41SubmitOpts::default(),
+            LONG,
+            &|| true,
+        );
+        assert!(matches!(res_dc, Err(GenerationError::Disconnected)));
+        let snap = driver.frontend_metrics_snapshot().unwrap();
+        assert_eq!(snap.completed_error, 4, "{snap:?}");
+        assert_eq!(snap.completed_cancelled, 1, "{snap:?}");
+        assert_eq!(snap.memory.oom_refused, 1, "{snap:?}");
+
+        // 5. Intermediate IMAGE_DATA retry that succeeds -> completed_ok +1, oom_refused stays 1!
+        assert_eq!(engine.mock_vision_async(&ffi::MockVision::default()), ffi::DS41_OK);
+        let (prompt, imgs) = make_img_prompt("mem-metrics-retry-ok-4");
+        let mut stream = driver
+            .submit_request_full_cancellable(
+                &short_req(106, 2),
+                prompt,
+                imgs,
+                ffi::Ds41SubmitOpts::default(),
+                None,
+                LONG,
+                &|| false,
+            )
+            .expect("retry-success request");
+        let mut wait = GenerationWait::new(LONG, &|| false);
+        loop {
+            let batch = stream.recv_next(&mut wait).unwrap();
+            if batch.iter().any(|t| t.is_finished != 0) {
+                break;
+            }
+        }
+        let snap = driver.frontend_metrics_snapshot().unwrap();
+        assert_eq!(snap.completed_ok, 1, "{snap:?}");
+        assert_eq!(snap.memory.oom_refused, 1, "{snap:?}");
+
+        // 6. /metrics exposes all 5 rank-0 memory metrics cleanly and repeated scrapes never mutate state.
+        let m1 = handle_http_with_driver(&driver, &tok, "GET /metrics HTTP/1.1\r\n\r\n");
+        let m2 = handle_http_with_driver(&driver, &tok, "GET /metrics HTTP/1.1\r\n\r\n");
+        assert!(m1.starts_with("HTTP/1.1 200 OK"), "{m1}");
+        for name in [
+            "ds41_rank0_memory_available_bytes",
+            "ds41_rank0_memory_floor_bytes",
+            "ds41_rank0_memory_below_floor",
+            "ds41_rank0_memory_sample_timestamp_seconds",
+            "ds41_client_submit_oom_floor_total",
+        ] {
+            assert!(m1.contains(name), "missing {name} in:\n{m1}");
+        }
+        assert!(m1.contains("ds41_client_submit_oom_floor_total 1\n"), "{m1}");
+        assert_eq!(driver.frontend_metrics_snapshot().unwrap(), snap);
+        assert!(m2.contains("ds41_client_submit_oom_floor_total 1\n"), "{m2}");
+        driver.shutdown();
+    }
+
+    #[test]
+    fn frontend_metrics_concurrent_memory_samples_and_oom_scrapes_are_consistent() {
+        let floor = 8192u64 * 1024 * 1024;
+        let fm = Arc::new(FrontendMetrics::new(floor));
+        let writers = 4usize;
+        let per_writer = 2_000usize;
+        let done = AtomicBool::new(false);
+
+        std::thread::scope(|s| {
+            let mut writer_handles = Vec::with_capacity(writers + 1);
+            for t in 0..writers {
+                let fm = Arc::clone(&fm);
+                writer_handles.push(s.spawn(move || {
+                    for i in 0..per_writer {
+                        let d = Duration::from_millis(5);
+                        match (i + t) % 4 {
+                            0 => fm.record_completed_with_cause(
+                                RequestOutcome::Error,
+                                CompletionCause::FinalSubmitOom,
+                                d,
+                            ),
+                            1 => fm.record_completed(RequestOutcome::Error, d),
+                            2 => fm.record_completed(RequestOutcome::Ok, d),
+                            _ => fm.record_completed(RequestOutcome::Cancelled, d),
+                        }
+                    }
+                }));
+            }
+            {
+                let fm = Arc::clone(&fm);
+                writer_handles.push(s.spawn(move || {
+                    let samples = [
+                        Some(floor + (1 << 20)),
+                        Some(floor),
+                        Some(floor - (1 << 20)),
+                        None,
+                    ];
+                    for i in 0..per_writer {
+                        let t = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + i as u64);
+                        let _ = fm.record_memory_sample(samples[i % samples.len()], t);
+                    }
+                }));
+            }
+
+            let fm_ref = Arc::clone(&fm);
+            let done_ref = &done;
+            let reader = s.spawn(move || {
+                let mut prev_oom = 0u64;
+                let mut checks = 0usize;
+                while !done_ref.load(Ordering::Acquire) || checks < 64 {
+                    let snap = fm_ref.snapshot();
+                    assert!(
+                        snap.memory.oom_refused <= snap.completed_error,
+                        "oom_refused exceeded completed_error: {snap:?}"
+                    );
+                    assert!(
+                        snap.memory.oom_refused >= prev_oom,
+                        "oom_refused decreased: {prev_oom} -> {}",
+                        snap.memory.oom_refused
+                    );
+                    assert_eq!(
+                        snap.completed_ok + snap.completed_cancelled + snap.completed_error,
+                        snap.duration.count,
+                        "outcome sum disagreed with duration count: {snap:?}"
+                    );
+                    let prom = format_frontend_prometheus(&snap);
+                    assert!(prom.contains("ds41_client_submit_oom_floor_total "));
+                    prev_oom = snap.memory.oom_refused;
+                    checks += 1;
+                    std::thread::yield_now();
+                }
+                checks
+            });
+
+            for h in writer_handles {
+                h.join().unwrap();
+            }
+            done.store(true, Ordering::Release);
+            assert!(reader.join().unwrap() >= 64);
+        });
+
+        let final_snap = fm.snapshot();
+        let expected_total = (writers * per_writer) as u64;
+        assert_eq!(final_snap.duration.count, expected_total);
+        assert_eq!(final_snap.memory.oom_refused, expected_total / 4);
+        assert_eq!(final_snap.completed_error, expected_total / 2);
+    }
+
+    #[test]
+    fn engine_driver_drop_wakes_and_exits_memory_observer_immediately() {
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).expect("load mock lib"));
+        let driver = EngineDriver::with_coalesce_us(eng, 0);
+        let first_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let first_done_bg = Arc::clone(&first_done);
+
+        let handle = memory_observer::start_with(
+            &driver.frontend_metrics,
+            Duration::from_secs(60),
+            || Some(16u64 * 1024 * 1024 * 1024),
+            || std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_555),
+            move |_| {
+                let mut done = first_done_bg.0.lock().unwrap();
+                *done = true;
+                first_done_bg.1.notify_all();
+            },
+        );
+
+        {
+            let done = first_done.0.lock().unwrap();
+            let (g, _) = first_done
+                .1
+                .wait_timeout_while(done, Duration::from_secs(2), |d| !*d)
+                .unwrap();
+            assert!(*g, "observer never recorded initial sample");
+        }
+
+        let t0 = Instant::now();
+        drop(driver);
+        handle.join_without_stop();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "observer did not wake immediately on EngineDriver drop: {:?}",
+            t0.elapsed()
         );
     }
 
