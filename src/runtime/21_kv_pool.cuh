@@ -806,11 +806,18 @@ bool Ds41KvPool::reset_slot(int slot_id, cudaStream_t stream) {
     if (cudaMemsetAsync(d_carry_pos_ + slot_id * 3, 0xFF, 3 * sizeof(int32_t), s) != cudaSuccess) ok = false;
     if (cudaMemsetAsync(d_snap_carry_pos_ + slot_id * 3, 0xFF, 3 * sizeof(int32_t), s) != cudaSuccess) ok = false;
     if (cudaMemsetAsync(d_slot_snap_base_ + slot_id, 0xFF, sizeof(int32_t), s) != cudaSuccess) ok = false;
-    if (h_slot_swa_src_ != nullptr && d_slot_swa_src_ != nullptr) {
-        h_slot_swa_src_[slot_id] = static_cast<int32_t>(slot_id);
-        if (cudaMemcpyAsync(d_slot_swa_src_ + slot_id, h_slot_swa_src_ + slot_id,
-                            sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) {
-            ok = false;
+    if (d_slot_swa_src_ != nullptr) {
+        if (h_slot_swa_src_ != nullptr) {
+            h_slot_swa_src_[slot_id] = static_cast<int32_t>(slot_id);
+        }
+        // Stream-ordered by-value update: avoids racing a pinned H2D copy against an immediate
+        // `prepare_fork_slots` mutation of `h_slot_swa_src_[slot_id]` on no-vote/non-VMM paths.
+        const auto swa_upd = ds41::fork_tail::make_swa_src_reset_update(static_cast<int32_t>(slot_id), max_slots_);
+        if (swa_upd.count > 0) {
+            rt_kv_update_slot_swa_src_kernel<<<1, 4, 0, s>>>(d_slot_swa_src_, swa_upd);
+            if (cudaGetLastError() != cudaSuccess) {
+                ok = false;
+            }
         }
     }
     if (cudaMemsetAsync(d_spec_even_pos_ + static_cast<size_t>(slot_id) * 3 * kMaxSpecEvenSlots,
@@ -1564,13 +1571,18 @@ bool Ds41KvPool::prepare_fork_slots(
             slot_seq_len_[fork_slot] = pos_s;
         }
 
-    // Part 2: Publish 1-int per-slot SWA read-source mapping (e.g. 64 B async H2D vs 10 MiB D2D!)
-    if (h_slot_swa_src_ != nullptr && d_slot_swa_src_ != nullptr) {
-        ds41::p17g::apply_fork_slot_swa_src(h_slot_swa_src_, max_slots_, src_slot, num_forks, fork_slots);
-        if (cudaMemcpyAsync(d_slot_swa_src_, h_slot_swa_src_,
-                            static_cast<size_t>(max_slots_) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-            return fail_cuda_fork();
+    // Part 2: Publish 1-int per-slot SWA read-source mapping via stream-ordered by-value kernel
+    // (zero pinned H2D DMA race against prior reset_slot or finish_fork_slots, zero CPU sync!).
+    if (d_slot_swa_src_ != nullptr) {
+        if (h_slot_swa_src_ != nullptr) {
+            ds41::p17g::apply_fork_slot_swa_src(h_slot_swa_src_, max_slots_, src_slot, num_forks, fork_slots);
+        }
+        const auto swa_upd = ds41::fork_tail::make_swa_src_fork_update(max_slots_, src_slot, num_forks, fork_slots);
+        if (swa_upd.count > 0) {
+            rt_kv_update_slot_swa_src_kernel<<<1, 4, 0, stream>>>(d_slot_swa_src_, swa_upd);
+            if (cudaGetLastError() != cudaSuccess) {
+                return fail_cuda_fork();
+            }
         }
     }
 
@@ -1704,13 +1716,17 @@ bool Ds41KvPool::finish_fork_slots(int src_slot, int winner_idx, cudaStream_t st
         }
     }
 
-    if (h_slot_swa_src_ != nullptr && d_slot_swa_src_ != nullptr && clear_nf > 0) {
+    if (d_slot_swa_src_ != nullptr && clear_nf > 0) {
         if (cleanup_cuda_ok) {
-            ds41::p17g::clear_fork_slot_swa_src(h_slot_swa_src_, max_slots_, clear_nf, clear_fork_slots);
-            if (cudaMemcpyAsync(d_slot_swa_src_, h_slot_swa_src_,
-                                static_cast<size_t>(max_slots_) * sizeof(int32_t),
-                                cudaMemcpyHostToDevice, stream) != cudaSuccess) {
-                cleanup_cuda_ok = false;
+            if (h_slot_swa_src_ != nullptr) {
+                ds41::p17g::clear_fork_slot_swa_src(h_slot_swa_src_, max_slots_, clear_nf, clear_fork_slots);
+            }
+            const auto swa_upd = ds41::fork_tail::make_swa_src_clear_update(max_slots_, clear_nf, clear_fork_slots);
+            if (swa_upd.count > 0) {
+                rt_kv_update_slot_swa_src_kernel<<<1, 4, 0, stream>>>(d_slot_swa_src_, swa_upd);
+                if (cudaGetLastError() != cudaSuccess) {
+                    cleanup_cuda_ok = false;
+                }
             }
         }
     }

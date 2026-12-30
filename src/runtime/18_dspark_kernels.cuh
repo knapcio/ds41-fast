@@ -345,6 +345,17 @@ __global__ void rt_kv_spec_snapshot_batch_kernel(
     }
 }
 
+// Stream-ordered by-value update of `d_slot_swa_src_` (1..4 slots, zero pinned H2D DMA race).
+__global__ void rt_kv_update_slot_swa_src_kernel(
+    int32_t* __restrict__ d_slot_swa_src,
+    ds41::fork_tail::SwaSrcUpdate4 upd
+) {
+    const int i = static_cast<int>(threadIdx.x);
+    if (i < upd.count) {
+        d_slot_swa_src[upd.slot[i]] = upd.val[i];
+    }
+}
+
 // All destinations are private until the next kernel on the same stream.
 __global__ void rt_kv_fork_copy_kernel(
     const __grid_constant__ ds41::multislot_sync::ForkCopies copies, int32_t* snap_base, int32_t* even_pos,

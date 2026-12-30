@@ -52,6 +52,7 @@
 #include "ds41_staged_swa.hpp"
 #include "ds41_ced_tail_rows.hpp"
 #include "ds41_packed_sp_gather.hpp"
+#include "ds41_fork_slot_reserve.hpp"
 
 #include <algorithm>
 #include <array>

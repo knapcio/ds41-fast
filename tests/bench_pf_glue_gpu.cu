@@ -2,6 +2,7 @@
 // 16K ping-pong shapes (A: 2,336 local rows, B: 1,760), same TU sources as the runtime.
 // DRAM-cold L2 before every sample. Usage: bench_pf_glue_gpu [filter]
 #include "ds41_tp4_runtime.hpp"
+#include "ds41_fork_slot_reserve.hpp"
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_prefill_attn_opt.cuh"
 #include "ds41_prefill_cqsp64_enc.cuh"

@@ -3402,6 +3402,20 @@ public:
         return select_lru_evict_slot_if([exclude_slot_id](int32_t slot) { return slot != exclude_slot_id; });
     }
 
+    // Read-only count of parked slots satisfying `may_go(slot)`, capped at `max_count`.
+    // Used to budget speculative fork capacity without evicting any donor up front.
+    template <typename MayGo>
+    int32_t count_evictable_slots_if(int32_t max_count, MayGo&& may_go) const {
+        if (max_count <= 0) return 0;
+        int32_t count = 0;
+        for (const auto& kv : parked_) {
+            if (may_go(kv.first)) {
+                if (++count >= max_count) break;
+            }
+        }
+        return count;
+    }
+
     // The same among the slots for which `may_go(slot)` is true.
     template <typename MayGo>
     int32_t select_lru_evict_slot_if(MayGo&& may_go) const {

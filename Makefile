@@ -1086,6 +1086,11 @@ $(BUILD)/test_c1_opt_tree_host: tests/test_c1_opt_tree_host.cpp include/ds41_c1_
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_c1_opt_tree_host
+
+$(BUILD)/test_fork_evict_tailnorm_host: tests/test_fork_evict_tailnorm_host.cpp include/ds41_fork_slot_reserve.hpp include/ds41_spec.hpp include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_fork_evict_tailnorm_host
 $(BUILD)/test_sparknet_config_host: tests/test_sparknet_config_host.cpp include/ds41_config.h include/ds41_sparknet_config.hpp include/ds41_rdma.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -1702,6 +1707,7 @@ HOST_TESTS += ./$(BUILD)/test_default_flags_parity_host
 HOST_TESTS += ./$(BUILD)/test_w4_wpr_dualconf_host
 HOST_TESTS += ./$(BUILD)/test_c2t_calibrator_host
 HOST_TESTS += ./$(BUILD)/test_c1_opt_tree_host
+HOST_TESTS += ./$(BUILD)/test_fork_evict_tailnorm_host
 HOST_TESTS += ./$(BUILD)/test_shipped_defaults_host
 HOST_TESTS += ./$(BUILD)/test_w4_swa_boundary_host
 HOST_TESTS += ./$(BUILD)/test_wfet_gumbel_host
@@ -2002,6 +2008,9 @@ $(ASAN_BUILD)/test_c2t_calibrator_host: tests/test_c2t_calibrator_host.cpp inclu
 $(ASAN_BUILD)/test_c1_opt_tree_host: tests/test_c1_opt_tree_host.cpp include/ds41_c1_opt_tree.hpp include/ds41_c1_adaptive_depth.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_c1_decode.hpp include/ds41_prompt_lookup.hpp include/ds41_block_verify.hpp include/ds41_spec.hpp include/ds41_spec_fork_exact.hpp include/ds41_startup_agree.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
+$(ASAN_BUILD)/test_fork_evict_tailnorm_host: tests/test_fork_evict_tailnorm_host.cpp include/ds41_fork_slot_reserve.hpp include/ds41_spec.hpp include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) $< -o $@
+
 $(ASAN_BUILD)/test_prefill_dense_persist_host: tests/test_prefill_dense_persist_host.cpp $(PREFILL_DENSE_PERSIST_HDRS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) $< -o $@
 
@@ -2231,6 +2240,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_dspark_m3_pdl_host \
 	$(ASAN_BUILD)/test_c2t_calibrator_host \
 	$(ASAN_BUILD)/test_c1_opt_tree_host \
+	$(ASAN_BUILD)/test_fork_evict_tailnorm_host \
 	$(ASAN_BUILD)/test_dspark_k7_protect_host \
 	$(ASAN_BUILD)/test_w1w3_engram_host \
 	$(ASAN_BUILD)/test_w4_swa_boundary_host \
@@ -2848,8 +2858,14 @@ FPF_SP_ARGS = sp:255,256,257,258,259,270,300,319,320,383,384,385,448,508,509,510
 FPF_TURN_ARGS = micro:300,556 micro:300,570,840,1110 micro:16384,16640 micro:17100,17355,17611 micro:24097,24367,24637,25661 \
 	micro:32500,32868,33138 micro:32500,32820
 test-micro-ttft-fast-gpu: test-micro-ttft-fast-kernels-gpu test-micro-ttft-fast-layers-gpu
-.PHONY: test-prefill-mhc-rows-gpu
+.PHONY: test-prefill-mhc-rows-gpu test-fork-tailnorm-gpu
 test-prefill-mhc-rows-gpu: $(BUILD)/test_micro_ttft_fast_gpu
+	./$<
+
+$(BUILD)/test_fork_tailnorm_gpu: tests/test_fork_tailnorm_gpu.cu src/runtime/01_device_primitives.cuh src/runtime/03_device_mem_mma.cuh src/runtime/05_embed_mhc.cuh src/runtime/18_dspark_kernels.cuh $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) tests/test_fork_tailnorm_gpu.cu -o $@
+
+test-fork-tailnorm-gpu: $(BUILD)/test_fork_tailnorm_gpu
 	./$<
 
 test-micro-ttft-fast-kernels-gpu: $(BUILD)/test_csa2_indexer_gpu $(BUILD)/test_micro_ttft_fast_gpu

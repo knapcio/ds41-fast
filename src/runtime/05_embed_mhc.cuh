@@ -1828,35 +1828,29 @@ inline void launch_prefill_mhc_windows(const __nv_bfloat16* h4, const float* rsq
     });
 }
 
-// Collapse 4 streams via `pre_mix` -> BF16 -> RMSNorm -> BF16 (vectorized uint4!)
-// Optionally fuses exact block-32 MXFP8 activation quantization directly into `act_fp8_out`/`act_sc_out`!
-template <bool USE_PDL = false>
-__global__ void rt_mhc_pre_mix_rmsnorm_kernel(
-    const __nv_bfloat16* __restrict__ h4,      // [M, 4, H]
-    const float* __restrict__ pre_mix,         // [M, 4]
+// Shared per-row body: collapse 4 streams via `pre_mix[src_m]` -> BF16 -> RMSNorm -> BF16 at `dst_m`.
+// Exact same FP32/FP64/BF16 arithmetic for both contiguous (`src_m == dst_m`) and indexed tail gather.
+template <bool USE_PDL>
+__device__ __forceinline__ void rt_mhc_pre_mix_rmsnorm_row_body(
+    const __nv_bfloat16* __restrict__ h4,      // [M_src, 4, H]
+    const float* __restrict__ pre_mix,         // [M_src, 4]
     const void* __restrict__ norm_w,           // [H] (nullptr => skip norm, just collapse!)
     uint32_t norm_dtype,
-    __nv_bfloat16* __restrict__ x_out,         // [M, H]
-    int M, int H, float eps,
-    uint8_t* __restrict__ act_fp8_out = nullptr,
-    uint8_t* __restrict__ act_sc_out  = nullptr,
-    __nv_bfloat16* __restrict__ x_pre_out = nullptr
+    __nv_bfloat16* __restrict__ x_out,         // [M_dst, H]
+    int src_m, int dst_m, int H, float eps,
+    uint8_t* __restrict__ act_fp8_out,
+    uint8_t* __restrict__ act_sc_out,
+    __nv_bfloat16* __restrict__ x_pre_out
 ) {
-    const int m = static_cast<int>(blockIdx.x);
-    if (m >= M) {
-        ds41::prim::pdl_wait<USE_PDL>();
-        ds41::prim::pdl_launch_dependents<USE_PDL>();
-        return;
-    }
     const int tid = static_cast<int>(threadIdx.x);
     ds41::prim::pdl_wait<USE_PDL>();
-    const size_t base = static_cast<size_t>(m) * 4 * H;
-    const float w0 = pre_mix[m * 4 + 0];
-    const float w1 = pre_mix[m * 4 + 1];
-    const float w2 = pre_mix[m * 4 + 2];
-    const float w3 = pre_mix[m * 4 + 3];
+    const size_t base = static_cast<size_t>(src_m) * 4 * H;
+    const float w0 = pre_mix[src_m * 4 + 0];
+    const float w1 = pre_mix[src_m * 4 + 1];
+    const float w2 = pre_mix[src_m * 4 + 2];
+    const float w3 = pre_mix[src_m * 4 + 3];
 
-    __shared__ __nv_bfloat16 sm_x[kHiddenSize];
+    __shared__ alignas(16) __nv_bfloat16 sm_x[kHiddenSize];
     __shared__ double sm_w[8];
     __shared__ float sm_inv_rms;
 
@@ -1896,12 +1890,12 @@ __global__ void rt_mhc_pre_mix_rmsnorm_kernel(
     }
 
     if (x_pre_out != nullptr) {
-        uint4* pre4 = reinterpret_cast<uint4*>(x_pre_out + static_cast<size_t>(m) * H);
+        uint4* pre4 = reinterpret_cast<uint4*>(x_pre_out + static_cast<size_t>(dst_m) * H);
         for (int i = tid; i < n8; i += blockDim.x) pre4[i] = sm4[i];
     }
 
     if (norm_w == nullptr) {
-        uint4* dst4 = reinterpret_cast<uint4*>(x_out + static_cast<size_t>(m) * H);
+        uint4* dst4 = reinterpret_cast<uint4*>(x_out + static_cast<size_t>(dst_m) * H);
         for (int i = tid; i < n8; i += blockDim.x) dst4[i] = sm4[i];
         ds41::prim::pdl_launch_dependents<USE_PDL>();
         return;
@@ -1921,10 +1915,10 @@ __global__ void rt_mhc_pre_mix_rmsnorm_kernel(
 
     if (norm_dtype == ds41::pack::DTYPE_BF16 && act_fp8_out != nullptr && act_sc_out != nullptr && ((H & 31) == 0)) {
         const __nv_bfloat16* nw = static_cast<const __nv_bfloat16*>(norm_w);
-        __nv_bfloat16* dst = x_out + static_cast<size_t>(m) * H;
+        __nv_bfloat16* dst = x_out + static_cast<size_t>(dst_m) * H;
         const int n_blks = H >> 5;
-        uint8_t* fp8_row = act_fp8_out + static_cast<size_t>(m) * H;
-        uint8_t* sc_row  = act_sc_out  + static_cast<size_t>(m) * n_blks;
+        uint8_t* fp8_row = act_fp8_out + static_cast<size_t>(dst_m) * H;
+        uint8_t* sc_row  = act_sc_out  + static_cast<size_t>(dst_m) * n_blks;
         const int warp_id = tid >> 5;
         const int lane    = tid & 31;
         for (int b = warp_id; b < n_blks; b += 8) {
@@ -1945,7 +1939,7 @@ __global__ void rt_mhc_pre_mix_rmsnorm_kernel(
             if (lane == 0) sc_row[b] = s;
         }
     } else if (norm_dtype == ds41::pack::DTYPE_BF16) {
-        uint4* dst4 = reinterpret_cast<uint4*>(x_out + static_cast<size_t>(m) * H);
+        uint4* dst4 = reinterpret_cast<uint4*>(x_out + static_cast<size_t>(dst_m) * H);
         const uint4* nw4 = reinterpret_cast<const uint4*>(norm_w);
         for (int i = tid; i < n8; i += blockDim.x) {
             const uint4 xv = sm4[i];
@@ -1963,13 +1957,57 @@ __global__ void rt_mhc_pre_mix_rmsnorm_kernel(
             dst4[i] = make_uint4(oa[0], oa[1], oa[2], oa[3]);
         }
     } else {
-        __nv_bfloat16* dst = x_out + static_cast<size_t>(m) * H;
+        __nv_bfloat16* dst = x_out + static_cast<size_t>(dst_m) * H;
         for (int d = tid; d < H; d += blockDim.x) {
             float nw = dev_load_dense_elem(norm_w, norm_dtype, d);
             dst[d] = __float2bfloat16(nw * (__bfloat162float(sm_x[d]) * inv_rms));
         }
     }
     ds41::prim::pdl_launch_dependents<USE_PDL>();
+}
+
+// Collapse 4 streams via `pre_mix` -> BF16 -> RMSNorm -> BF16 (vectorized uint4!)
+// Optionally fuses exact block-32 MXFP8 activation quantization directly into `act_fp8_out`/`act_sc_out`!
+template <bool USE_PDL = false>
+__global__ void rt_mhc_pre_mix_rmsnorm_kernel(
+    const __nv_bfloat16* __restrict__ h4,      // [M, 4, H]
+    const float* __restrict__ pre_mix,         // [M, 4]
+    const void* __restrict__ norm_w,           // [H] (nullptr => skip norm, just collapse!)
+    uint32_t norm_dtype,
+    __nv_bfloat16* __restrict__ x_out,         // [M, H]
+    int M, int H, float eps,
+    uint8_t* __restrict__ act_fp8_out = nullptr,
+    uint8_t* __restrict__ act_sc_out  = nullptr,
+    __nv_bfloat16* __restrict__ x_pre_out = nullptr
+) {
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) {
+        ds41::prim::pdl_wait<USE_PDL>();
+        ds41::prim::pdl_launch_dependents<USE_PDL>();
+        return;
+    }
+    rt_mhc_pre_mix_rmsnorm_row_body<USE_PDL>(
+        h4, pre_mix, norm_w, norm_dtype, x_out, m, m, H, eps,
+        act_fp8_out, act_sc_out, x_pre_out);
+}
+
+// Batched prefill tail gather + collapse + RMSNorm: processes up to 64 arbitrary tail rows
+// in ONE launch with 0-ULP bit-identical per-row arithmetic vs per-row `rt_mhc_pre_mix_rmsnorm_kernel`.
+__global__ void rt_mhc_pre_mix_rmsnorm_tail_gather_kernel(
+    const __nv_bfloat16* __restrict__ h4,      // [M_src, 4, H]
+    const float* __restrict__ pre_mix,         // [M_src, 4]
+    const void* __restrict__ norm_w,           // [H]
+    uint32_t norm_dtype,
+    __nv_bfloat16* __restrict__ x_out,         // [M_out, H]
+    ds41::fork_tail::TailRowMap row_map,
+    int M_out, int H, float eps
+) {
+    const int dst_m = static_cast<int>(blockIdx.x);
+    if (dst_m >= M_out || dst_m >= ds41::fork_tail::TailRowMap::kMaxRows) return;
+    const int src_m = row_map.src_row[dst_m];
+    rt_mhc_pre_mix_rmsnorm_row_body<false>(
+        h4, pre_mix, norm_w, norm_dtype, x_out, src_m, dst_m, H, eps,
+        nullptr, nullptr, nullptr);
 }
 
 // Post-sublayer 4-stream update (vectorized uint4: 8 BF16s per thread = 128-bit coalesced!)

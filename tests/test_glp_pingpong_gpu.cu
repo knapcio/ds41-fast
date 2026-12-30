@@ -11,6 +11,7 @@
 //                the bits of the same row computed alone in another batch.
 // `bench` prints the cost per layer at the 16K split. Kernels come from the production sources.
 #include "ds41_tp4_runtime.hpp"
+#include "ds41_fork_slot_reserve.hpp"
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_block_verify_cuda.cuh"
 #include "ds41_csa2_longctx.cuh"

@@ -4189,14 +4189,9 @@ bool Ds41Tp4Runtime::forward_tokens(
 
     if (do_head) {
         const bool last_only = last_only_head;
-        std::vector<int> head_rows;
+        std::vector<int32_t> head_rows;
         if (slice_tails_head) {
-            head_rows.reserve(64u);
-            for (int m = 0; m < M; ++m) {
-                if (m == M - 1 || slot_ids[m + 1] != slot_ids[m]) {
-                    head_rows.push_back(m);
-                }
-            }
+            ds41::fork_tail::collect_slice_tail_rows(slot_ids, M, head_rows);
         }
         const bool use_slice_tails =
             slice_tails_head && !head_rows.empty() && static_cast<int>(head_rows.size()) < M;
@@ -4204,14 +4199,14 @@ bool Ds41Tp4Runtime::forward_tokens(
         const int M_head = last_only ? 1 : (use_slice_tails ? static_cast<int>(head_rows.size()) : M);
 
         if (use_slice_tails) {
-            for (int i = 0; i < M_head; ++i) {
-                const int src_m = head_rows[static_cast<size_t>(i)];
-                rt_mhc_pre_mix_rmsnorm_kernel<<<1, 256, 0, stream_>>>(
-                    d_h4_a_ + static_cast<size_t>(src_m) * kHcMult * kHiddenSize,
-                    d_pre_mix_a_ + static_cast<size_t>(src_m) * kHcMult,
-                    fnw.data, fnw.dtype,
-                    d_x_norm_ + static_cast<size_t>(i) * kHiddenSize,
-                    1, kHiddenSize, kRmsNormEps);
+            for (int base = 0; base < M_head; base += ds41::fork_tail::TailRowMap::kMaxRows) {
+                ds41::fork_tail::TailRowMap row_map{};
+                const int chunk = ds41::fork_tail::pack_tail_row_chunk(
+                    head_rows.data(), M_head, base, row_map);
+                rt_mhc_pre_mix_rmsnorm_tail_gather_kernel<<<chunk, 256, 0, stream_>>>(
+                    d_h4_a_, d_pre_mix_a_, fnw.data, fnw.dtype,
+                    d_x_norm_ + static_cast<size_t>(base) * kHiddenSize,
+                    row_map, chunk, kHiddenSize, kRmsNormEps);
             }
         } else {
             rt_mhc_pre_mix_rmsnorm_kernel<<<M_head, 256, 0, stream_>>>(

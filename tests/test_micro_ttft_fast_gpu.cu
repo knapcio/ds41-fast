@@ -14,6 +14,7 @@
 // projection that can run while the AllReduce waits. Exit code 1: a bit differs.
 // Run: make test-prefill-mhc-rows-gpu
 #include "ds41_tp4_runtime.hpp"
+#include "ds41_fork_slot_reserve.hpp"
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_glp.hpp"
 #include "ds41_mhc_behind_ar.hpp"

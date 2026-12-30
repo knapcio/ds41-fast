@@ -9,6 +9,7 @@
 // Uses the same include preamble as src/ds41_tp4_runtime.cu so the kernels compile
 // from the very same source files.
 #include "ds41_tp4_runtime.hpp"
+#include "ds41_fork_slot_reserve.hpp"
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_block_verify_cuda.cuh"
 #include "ds41_csa2_longctx.cuh"

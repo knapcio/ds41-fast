@@ -4031,12 +4031,19 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             int64_t tree_v2_kv_delta_us = 0;
             ds41::c1::LongDraft long_draft{}; // DS41_GREEDY_LONG_DRAFTS: rows to add behind a full plan
 
-            // Match the requested C1 fork budget so MAX_FORKS=1 does not evict a second parked prefix.
+            // Match the requested C1 fork budget; defer parked prefix donor eviction until
+            // the tree planner actually commits to needing more fork slots than truly free ones.
             const int32_t scratch_limit = c1_bayes_tree_active && use_gumbel_top8_step
                 ? std::clamp<int32_t>(engine->c1_tree_max_forks, 1, kMaxWireForkBranches) : 2;
-            int32_t free_fork_slots[kMaxWireForkBranches] = {-1, -1, -1, -1};
+            ds41::fork_tail::ForkSlotBudget fork_slot_budget{};
             int32_t num_free_fork_slots = 0;
             bool fork_evict_fatal = false;
+            const auto is_active_req_slot = [&](int32_t slot) -> bool {
+                for (const auto& kv : engine->reqs) {
+                    if (kv.second.slot_id == slot) return true;
+                }
+                return false;
+            };
             const bool can_try_spec_fork = [&]() -> bool {
                 if (!engine->spec_fork_enabled || !use_spec_dspark || use_spec_eagle3) return false;
                 if (dec_slots.size() != 1u || neural_slot_ids.size() != 1u) return false;
@@ -4072,39 +4079,20 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         }
                     }
                 }
-                for (int i = static_cast<int>(engine->slot_in_use.size()) - 1;
-                     i >= 0 && num_free_fork_slots < scratch_limit; --i) {
-                    if (!engine->slot_in_use[static_cast<size_t>(i)] && i != dec_slots[0].slot_id) {
-                        free_fork_slots[num_free_fork_slots++] = i;
-                    }
-                }
                 // On tail drain (active_reqs <= 2, e.g. C16 last 1-2 requests),
-                // reclaim oldest inactive parked slot(s) in cross-rank lockstep so F=1/2 forks
-                // remain active instead of being starved by 15 parked slots!
-                while (num_free_fork_slots < scratch_limit &&
-                       engine->reqs.size() <= 2u &&
-                       engine->parked_mgr.parked_count() > 0u) {
-                    const int32_t victim = engine->parked_mgr.select_lru_evict_slot(dec_slots[0].slot_id);
-                    if (victim < 0 || victim == dec_slots[0].slot_id) break;
-                    bool victim_active = false;
-                    for (const auto& kv : engine->reqs) {
-                        if (kv.second.slot_id == victim) {
-                            victim_active = true;
-                            break;
-                        }
-                    }
-                    if (victim_active) break;
-                    const bool more_follow = num_free_fork_slots + 1 < scratch_limit && engine->parked_mgr.parked_count() > 1u;
-                    if (!evict_parked_slot_lockstep_locked(engine, victim, more_follow)) {
-                        if (engine->kv_vmm_enabled || kv_vmm_is_faulted(engine)) {
-                            latch_kv_vmm_fatal_locked(engine, "fork slot eviction failed");
-                        }
-                        fork_evict_fatal = true;
-                        return false;
-                    }
-                    free_fork_slots[num_free_fork_slots++] = victim;
-                }
-                if (fork_evict_fatal) return false;
+                // count reclaimable parked prefix donors without evicting any yet;
+                // actual eviction is deferred until the planner commits to fc.num_forks > num_truly_free.
+                const bool allow_parked_evict =
+                    (engine->reqs.size() <= 2u) && (engine->parked_mgr.parked_count() > 0u);
+                const int32_t src_slot_id = dec_slots[0].slot_id;
+                const int32_t evictable_parked = allow_parked_evict
+                    ? engine->parked_mgr.count_evictable_slots_if(
+                          scratch_limit,
+                          [&](int32_t s) { return s != src_slot_id && !is_active_req_slot(s); })
+                    : 0;
+                fork_slot_budget = ds41::fork_tail::plan_fork_slot_budget(
+                    engine->slot_in_use, src_slot_id, scratch_limit, allow_parked_evict, evictable_parked);
+                num_free_fork_slots = fork_slot_budget.total_available();
                 return num_free_fork_slots > 0;
             }();
             if (fork_evict_fatal || engine->fatal_faulted || engine->terminal_fault ||
@@ -6214,7 +6202,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     flen = std::min(flen, r0.params.max_tokens - r0.generated - fd - 1);
                     if (flen <= 0) continue;
                     const int32_t fi = fc.num_forks++;
-                    fc.fork_slot[fi] = free_fork_slots[fi];
+                    fc.fork_slot[fi] = (fi < fork_slot_budget.num_truly_free) ? fork_slot_budget.truly_free[fi] : -1;
                     fc.j_star[fi]    = fd;
                     fc.alt_tok[fi]   = alt;
                     fc.fork_len[fi]  = flen;
@@ -6223,6 +6211,43 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                         fc.cont_tok[1] = (flen >= 3) ? planned_fork0_cont_toks[1] : -1;
                     }
                     used_fork_rows += flen;
+                }
+
+                // Materialize physical fork slots only now that the tree plan committed to fc.num_forks > 0.
+                // Truly free slots are used first; parked prefix donors are evicted ONLY for the exact
+                // shortfall `max(0, fc.num_forks - num_truly_free)`.
+                if (fc.num_forks > 0) {
+                    const int32_t src_slot_id = fc.src_slot;
+                    int32_t mat_slots[kMaxWireForkBranches] = {-1, -1, -1, -1};
+                    const int32_t got_slots = ds41::fork_tail::materialize_fork_slots(
+                        fork_slot_budget,
+                        fc.num_forks,
+                        mat_slots,
+                        [&]() -> int32_t {
+                            if (engine->parked_mgr.parked_count() == 0u) return -1;
+                            const int32_t victim = engine->parked_mgr.select_lru_evict_slot_if(
+                                [&](int32_t s) { return s != src_slot_id && !is_active_req_slot(s); });
+                            return (victim >= 0 && victim != src_slot_id) ? victim : -1;
+                        },
+                        [&](int32_t victim, bool more_follow) -> bool {
+                            const bool batch_more = more_follow && engine->parked_mgr.parked_count() > 1u;
+                            if (!evict_parked_slot_lockstep_locked(engine, victim, batch_more)) {
+                                if (engine->kv_vmm_enabled || kv_vmm_is_faulted(engine)) {
+                                    latch_kv_vmm_fatal_locked(engine, "fork slot eviction failed");
+                                }
+                                return false;
+                            }
+                            return true;
+                        },
+                        &fork_evict_fatal);
+                    if (fork_evict_fatal || engine->fatal_faulted || engine->terminal_fault ||
+                        kv_vmm_is_faulted(engine)) {
+                        return DS41_ERR_INTERNAL;
+                    }
+                    fc.num_forks = got_slots;
+                    for (int32_t fi = 0; fi < fc.num_forks; ++fi) {
+                        fc.fork_slot[fi] = mat_slots[fi];
+                    }
                 }
 
                 if (fc.num_forks > 0) {
