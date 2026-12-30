@@ -1569,6 +1569,11 @@ bool Ds41Tp4Runtime::forward_single_layer_impl(
         if (want_pdl_ffn_to_next) {
             ds41::mhc_behind_ar::ArOverlapArmGuard<cudaStream_t> ffn_ar_guard(
                 &comm_.set_next_ar_overlap_fn, ffn_mhc_task.make_callback());
+            ds41::mhc_behind_ar::FusedMhcTapArmGuard ffn_tap_guard(
+                &comm_.set_next_fused_mhc_tap,
+                (!sp_active && next_layer_tap_target_.active())
+                    ? next_layer_tap_target_
+                    : ds41::mhc_behind_ar::FusedMhcTapTarget{});
             if (moe_wh_2w_armed) {
                 if (!comm_.wormhole_2wave_finish_fused_mhc_epilogue(
                         d_h4_b_, d_hc_post_, d_hc_comb_,

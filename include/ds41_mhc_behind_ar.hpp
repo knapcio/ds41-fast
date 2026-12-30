@@ -566,6 +566,88 @@ private:
     bool armed_;
 };
 
+// ============================================================================
+// Fused DSpark 4-Stream mHC Mean Tap Capture (0-ULP Bit-Exact)
+//
+// Fuses L37/L38/L39 DSpark tap capture (`0.25f * (((s0 + s1) + s2) + s3)`) from
+// the already-rounded BF16 `h4_out` registers directly inside the preceding
+// layer's fused Ring-mHC epilogue, eliminating 3 separate kernel launches and
+// 3 full H4 reads (122.9 KB/row) per decode step.
+// ============================================================================
+struct FusedMhcTapTarget {
+    const int32_t* slot_dst     = nullptr; // [M]: >= 0 => also write slot_taps[dst]
+    void*          batch_taps   = nullptr; // __nv_bfloat16* [max_tap_rows, num_taps, H] (nullable)
+    void*          slot_taps    = nullptr; // __nv_bfloat16* [max_slots, num_taps, H] (nullable)
+    int            max_tap_rows = 0;
+    int            num_taps     = 0;
+    int            tap_idx      = -1;
+    bool*          consumed_out = nullptr; // set true ONLY when fused epilogue launched cleanly
+
+    constexpr bool active() const noexcept {
+        return tap_idx >= 0 && num_taps > 0 && (batch_taps != nullptr || slot_taps != nullptr);
+    }
+};
+
+// RAII scope guard guaranteeing one-shot tap capture state is always cleared on
+// exit (even on error or fallback to standalone `rt_capture_mhc_mean_tap_kernel`).
+class FusedMhcTapArmGuard {
+public:
+    FusedMhcTapArmGuard(
+        const std::function<void(FusedMhcTapTarget)>* setter,
+        FusedMhcTapTarget target
+    ) noexcept
+        : setter_(setter), armed_(false) {
+        if (setter_ && *setter_ && target.active()) {
+            (*setter_)(target);
+            armed_ = true;
+        }
+    }
+
+    ~FusedMhcTapArmGuard() noexcept {
+        if (armed_ && setter_ && *setter_) {
+            (*setter_)(FusedMhcTapTarget{});
+        }
+    }
+
+    FusedMhcTapArmGuard(const FusedMhcTapArmGuard&) = delete;
+    FusedMhcTapArmGuard& operator=(const FusedMhcTapArmGuard&) = delete;
+
+private:
+    const std::function<void(FusedMhcTapTarget)>* setter_;
+    bool armed_;
+};
+
+// Pure host reference matching `rt_capture_mhc_mean_tap_kernel` and fused
+// `mhc_mean4_bf16_pair` bit-for-bit (0-ULP, IEEE-754 RNE).
+inline uint16_t bf16_rne_from_f32_bits(float v) noexcept {
+    uint32_t u = 0u;
+    std::memcpy(&u, &v, sizeof(u));
+    if ((u & 0x7F800000u) == 0x7F800000u) {
+        // Inf or NaN: preserve sign/exp; quietize NaN payload if non-zero.
+        if ((u & 0x007FFFFFu) != 0u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+        return static_cast<uint16_t>(u >> 16);
+    }
+    const uint32_t lsb = (u >> 16) & 1u;
+    const uint32_t rounded = u + 0x7FFFu + lsb;
+    return static_cast<uint16_t>(rounded >> 16);
+}
+
+inline float f32_from_bf16_bits(uint16_t b) noexcept {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline uint16_t mhc_mean4_bf16_bits(uint16_t b0, uint16_t b1, uint16_t b2, uint16_t b3) noexcept {
+    const float s0 = f32_from_bf16_bits(b0);
+    const float s1 = f32_from_bf16_bits(b1);
+    const float s2 = f32_from_bf16_bits(b2);
+    const float s3 = f32_from_bf16_bits(b3);
+    const float avg = 0.25f * (((s0 + s1) + s2) + s3);
+    return bf16_rne_from_f32_bits(avg);
+}
+
 } // namespace ds41::mhc_behind_ar
 
 #endif // DS41_MHC_BEHIND_AR_HPP

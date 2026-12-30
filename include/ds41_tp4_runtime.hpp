@@ -2206,6 +2206,9 @@ struct Tp4CommHooks {
     // is already in flight) and BEFORE Ring `wait` + L2PF + reduce/fused mHC epilogue (0-ULP, Graph-safe!).
     std::function<void(std::function<bool(cudaStream_t)>)> set_next_ar_overlap_fn;
     bool ar_overlap_supported = false;
+    // One-shot fused DSpark tap capture hook: arms L+1's 4-stream BF16 mean tap inside the
+    // fused Ring-mHC epilogue writing L+1's input h4 (0-ULP, Graph-safe, fail-closed!).
+    std::function<void(ds41::mhc_behind_ar::FusedMhcTapTarget)> set_next_fused_mhc_tap;
 
     // Optional TP4 Sharded Replicated Reads 1-Hop BF16 AllGather (0-ULP exact, W=4):
     //   Assembles rank r's `d_in_local[0 .. elems_per_rank)` BF16 into rank-major
@@ -5476,6 +5479,8 @@ private:
     ds41::draft_vocab::Follow     draft_vocab_follow_;
     ds41::draft_vocab::Mode       draft_vocab_mode_ = ds41::draft_vocab::Mode::Off;
     struct { uint64_t drafts = 0, small = 0, choices = 0; } draft_vocab_count_;
+    // Armed transiently around layer L's forward when L+1 is a DSpark tap layer.
+    ds41::mhc_behind_ar::FusedMhcTapTarget next_layer_tap_target_{};
     // Opt 1: L2-resident per-row symmetric INT8 Markov-256 head (~8.4 MB/rank)
     int8_t*          d_dspark_mk_i8_w_      = nullptr; // [V_local, D_mk]
     float*           d_dspark_mk_i8_sc_     = nullptr; // [V_local]

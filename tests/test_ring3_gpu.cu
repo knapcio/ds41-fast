@@ -936,7 +936,9 @@ void test_epilogues(Ring3& g) {
                     if (which == 0 && M == 1 && !rsag) { // one row: the wait is inside the epilogue
                         GPU(pdl::launch_pdl_kernel<true>(dim3(1u), dim3(256u), 0u, g.s[r], pdl::ds41_ring_wait_reduce4_f32_fused_mhc_1cta_kernel<true, false, W>,
                                                          g.ctrl(r), g.ds(r), 0ull, static_cast<const float*>(nullptr), m.h4.p, m.post.p, m.comb.p, m.mix_in.p, m.norm.p,
-                                                         m.h4_out.p, m.rsqrt.p, m.x.p, m.fp8.p, m.sc.p, H, 1e-6f, kSpins));
+                                                         m.h4_out.p, m.rsqrt.p, m.x.p, m.fp8.p, m.sc.p, H, 1e-6f, kSpins,
+                                                         static_cast<const int32_t*>(nullptr), static_cast<BF*>(nullptr), static_cast<BF*>(nullptr),
+                                                         0, 0, 0));
                         continue;
                     }
                     if (rsag) wait_rsag(g, r, n);

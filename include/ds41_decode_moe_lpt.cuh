@@ -3929,10 +3929,19 @@ void rt_moe_decode_w2_lpt_redasync_kernel(
     bool shared_ready   = true;
     int last_ready_ei   = -1;
 
+    int first_iter = 1;
     while (!cta_faulted && tot_tasks > 0) {
-        if (tid == 0) meta.sm_task = static_cast<int>(atomicAdd(w2_ctr, 1u));
-        __syncthreads();
-        const int task = meta.sm_task;
+        int task;
+        if (first_iter) {
+            task = static_cast<int>(blockIdx.x);
+            first_iter = 0;
+        } else {
+            if (tid == 0) {
+                meta.sm_task = static_cast<int>(gridDim.x) + static_cast<int>(atomicAdd(w2_ctr, 1u));
+            }
+            __syncthreads();
+            task = meta.sm_task;
+        }
         if (task >= tot_tasks) break;
 
         LptW2Task tile{task / ntiles, 0, 0, 0};

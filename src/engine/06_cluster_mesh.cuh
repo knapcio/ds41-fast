@@ -1555,6 +1555,11 @@ public:
                         this->next_ar_overlap_fn_ = std::move(fn);
                     };
                 }
+                if (tp_policy_.fused_mhc_epilogue && pdl_epilogue_enabled_) {
+                    hooks.set_next_fused_mhc_tap = [this](ds41::mhc_behind_ar::FusedMhcTapTarget target) {
+                        this->next_fused_mhc_tap_ = target;
+                    };
+                }
             }
             hooks.check_queued_fault = [this]() { return this->check_ring_fault(); };
             hooks.check_fault = [this]() -> bool {
@@ -6699,6 +6704,9 @@ private:
         }
 
         // 2. Wait + Fused Ring-mHC Epilogue (PDL strictly M<=16; USE_PDL=false for M=17..192; ZERO `[M, 5120]` `d_sub_out` round-trip!)
+        const ds41::mhc_behind_ar::FusedMhcTapTarget fused_tap = next_fused_mhc_tap_;
+        next_fused_mhc_tap_ = {};
+        const ds41::mhc_behind_ar::FusedMhcTapTarget* tap_ptr = fused_tap.active() ? &fused_tap : nullptr;
         const bool allow_pdl = ds41::pdl_epilogue::pdl_enabled_for_m(M);
         cudaError_t ep_err = cudaSuccess;
         if (use_rsag) {
@@ -6711,9 +6719,15 @@ private:
                 allow_pdl, d_ctrl, d_ds, 0ull,
                 d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
                 d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
-                d_pdl_scratch, M, H, eps, stream, false, false, false, world_size_);
+                d_pdl_scratch, M, H, eps, stream, false, false, false, world_size_, false, tap_ptr);
         } else if (M == 1 && !attach_pf) {
             // Single-CTA fused wait + prefetch(h4_in, next_norm_w) + reduce4 + mHC + RMSNorm + MXFP8 Quant!
+            const int32_t* tap_sd = tap_ptr ? tap_ptr->slot_dst : nullptr;
+            auto* tap_bd = tap_ptr ? static_cast<__nv_bfloat16*>(tap_ptr->batch_taps) : nullptr;
+            auto* tap_sb = tap_ptr ? static_cast<__nv_bfloat16*>(tap_ptr->slot_taps) : nullptr;
+            const int tap_mr = tap_ptr ? tap_ptr->max_tap_rows : 0;
+            const int tap_nt = tap_ptr ? tap_ptr->num_taps : 0;
+            const int tap_ti = tap_ptr ? tap_ptr->tap_idx : 0;
             ep_err = ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
                 return ds41::pdl_epilogue::launch_pdl_kernel<true>(
                     dim3(1u), dim3(256u), 0u, stream,
@@ -6721,7 +6735,7 @@ private:
                     d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
                     d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
                     d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
-                    H, eps, 40000000u);
+                    H, eps, 40000000u, tap_sd, tap_bd, tap_sb, tap_mr, tap_nt, tap_ti);
             });
         } else {
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
@@ -6738,11 +6752,14 @@ private:
                 allow_pdl, d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
                 d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
                 d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
-                d_pdl_scratch, M, H, eps, stream, false, world_size_);
+                d_pdl_scratch, M, H, eps, stream, false, world_size_, tap_ptr);
         }
         if (ep_err != cudaSuccess || cudaGetLastError() != cudaSuccess) {
             mark_poisoned();
             return false;
+        }
+        if (tap_ptr != nullptr && tap_ptr->consumed_out != nullptr) {
+            *tap_ptr->consumed_out = true;
         }
 
         record_ring_pending_stream(stream);
@@ -7057,6 +7074,9 @@ private:
             }
         }
 
+        const ds41::mhc_behind_ar::FusedMhcTapTarget fused_tap = next_fused_mhc_tap_;
+        next_fused_mhc_tap_ = {};
+        const ds41::mhc_behind_ar::FusedMhcTapTarget* tap_ptr = fused_tap.active() ? &fused_tap : nullptr;
         const bool use_pdl = ds41::pdl_epilogue::pdl_enabled_for_m(M);
         cudaError_t ep_err = cudaSuccess;
         if (high_m_rsag) {
@@ -7081,16 +7101,22 @@ private:
                 d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
                 d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
                 d_pdl_scratch, M, H, eps, stream, /*wormhole_subq=*/true, /*wormhole_2wave=*/false,
-                /*stripe_tail=*/false, /*world=*/4, /*pre_start=*/ds41::decode_fused::router_pre_start(M));
+                /*stripe_tail=*/false, /*world=*/4, /*pre_start=*/ds41::decode_fused::router_pre_start(M), tap_ptr);
         } else if (M == 1 && !attach_pf) {
             // Single-CTA fused 4-wave wait + prefetch(h4_in, next_norm_w) + reduce4 + mHC + RMSNorm + MXFP8!
+            const int32_t* tap_sd = tap_ptr ? tap_ptr->slot_dst : nullptr;
+            auto* tap_bd = tap_ptr ? static_cast<__nv_bfloat16*>(tap_ptr->batch_taps) : nullptr;
+            auto* tap_sb = tap_ptr ? static_cast<__nv_bfloat16*>(tap_ptr->slot_taps) : nullptr;
+            const int tap_mr = tap_ptr ? tap_ptr->max_tap_rows : 0;
+            const int tap_nt = tap_ptr ? tap_ptr->num_taps : 0;
+            const int tap_ti = tap_ptr ? tap_ptr->tap_idx : 0;
             ep_err = ds41::pdl_epilogue::launch_pdl_kernel<true>(
                 dim3(1u), dim3(256u), 0u, stream,
                 ds41::pdl_epilogue::ds41_ring_wait_reduce4_f32_fused_mhc_1cta_kernel<true, true>,
                 d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
                 d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
                 d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
-                H, eps, 40000000u);
+                H, eps, 40000000u, tap_sd, tap_bd, tap_sb, tap_mr, tap_nt, tap_ti);
         } else {
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
             cudaError_t werr = cudaSuccess;
@@ -7111,12 +7137,15 @@ private:
                 use_pdl, d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
                 d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
                 d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
-                d_pdl_scratch, M, H, eps, stream, /*wormhole_wave_major=*/true);
+                d_pdl_scratch, M, H, eps, stream, /*wormhole_wave_major=*/true, /*world=*/4, tap_ptr);
         }
         record_ring_pending_stream(stream);
         if ((ep_err != cudaSuccess) || (cudaGetLastError() != cudaSuccess)) {
             mark_poisoned();
             return false;
+        }
+        if (tap_ptr != nullptr && tap_ptr->consumed_out != nullptr) {
+            *tap_ptr->consumed_out = true;
         }
         return true;
     }
@@ -7325,6 +7354,9 @@ private:
             }
         }
 
+        const ds41::mhc_behind_ar::FusedMhcTapTarget fused_tap = next_fused_mhc_tap_;
+        next_fused_mhc_tap_ = {};
+        const ds41::mhc_behind_ar::FusedMhcTapTarget* tap_ptr = fused_tap.active() ? &fused_tap : nullptr;
         const size_t num_elems = static_cast<size_t>(M) * static_cast<size_t>(H);
         const bool allow_pdl = ds41::pdl_epilogue::pdl_enabled_for_m(M);
         cudaError_t ep_err = cudaSuccess;
@@ -7338,8 +7370,14 @@ private:
                 allow_pdl, d_ctrl, d_ds, 0ull,
                 d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
                 d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
-                d_pdl_scratch, M, H, eps, stream, false, false, false, world_size_);
+                d_pdl_scratch, M, H, eps, stream, false, false, false, world_size_, false, tap_ptr);
         } else if (M == 1 && !attach_pf) {
+            const int32_t* tap_sd = tap_ptr ? tap_ptr->slot_dst : nullptr;
+            auto* tap_bd = tap_ptr ? static_cast<__nv_bfloat16*>(tap_ptr->batch_taps) : nullptr;
+            auto* tap_sb = tap_ptr ? static_cast<__nv_bfloat16*>(tap_ptr->slot_taps) : nullptr;
+            const int tap_mr = tap_ptr ? tap_ptr->max_tap_rows : 0;
+            const int tap_nt = tap_ptr ? tap_ptr->num_taps : 0;
+            const int tap_ti = tap_ptr ? tap_ptr->tap_idx : 0;
             ep_err = ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
                 return ds41::pdl_epilogue::launch_pdl_kernel<true>(
                     dim3(1u), dim3(256u), 0u, stream,
@@ -7347,7 +7385,7 @@ private:
                     d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
                     d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
                     d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
-                    H, eps, 40000000u);
+                    H, eps, 40000000u, tap_sd, tap_bd, tap_sb, tap_mr, tap_nt, tap_ti);
             });
         } else {
             const unsigned int wait_thr = attach_pf ? 256u : 32u;
@@ -7364,11 +7402,14 @@ private:
                 allow_pdl, d_ctrl, d_ds, 0ull, static_cast<const float*>(nullptr),
                 d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
                 d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
-                d_pdl_scratch, M, H, eps, stream, /*wormhole_wave_major=*/mesh3_2wave, world_size_);
+                d_pdl_scratch, M, H, eps, stream, /*wormhole_wave_major=*/mesh3_2wave, world_size_, tap_ptr);
         }
         if (ep_err != cudaSuccess || cudaGetLastError() != cudaSuccess) {
             mark_poisoned();
             return false;
+        }
+        if (tap_ptr != nullptr && tap_ptr->consumed_out != nullptr) {
+            *tap_ptr->consumed_out = true;
         }
         record_ring_pending_stream(stream);
         return true;
@@ -7541,15 +7582,22 @@ private:
             mark_poisoned();
             return false;
         }
+        const ds41::mhc_behind_ar::FusedMhcTapTarget fused_tap = next_fused_mhc_tap_;
+        next_fused_mhc_tap_ = {};
+        const ds41::mhc_behind_ar::FusedMhcTapTarget* tap_ptr = fused_tap.active() ? &fused_tap : nullptr;
         const cudaError_t ep_err = ds41::pdl_epilogue::launch_ring_unpack_bf16ag_fused_mhc_epilogue(
             use_pdl, d_ctrl, d_ds, 0ull,
             d_h4_in, d_hc_post, d_hc_comb, d_next_pre_mix, d_next_norm_w,
             d_h4_out, d_out_rsqrt, d_x_out, d_act_fp8_out, d_act_sc_out,
-            d_pdl_scratch, M, H, eps, stream, /*wormhole_subq=*/false, /*wormhole_2wave=*/true, stripe);
+            d_pdl_scratch, M, H, eps, stream, /*wormhole_subq=*/false, /*wormhole_2wave=*/true, stripe,
+            /*world=*/4, /*pre_start=*/false, tap_ptr);
         record_ring_pending_stream(stream);
         if (ep_err != cudaSuccess || cudaGetLastError() != cudaSuccess) {
             mark_poisoned();
             return false;
+        }
+        if (tap_ptr != nullptr && tap_ptr->consumed_out != nullptr) {
+            *tap_ptr->consumed_out = true;
         }
         return true;
     }
@@ -10180,6 +10228,7 @@ private:
         // Non-ring fallback does not run GPU overlap -> clear without invoking so
         // the caller's `ensure_ran()` executes deferred mHC cleanly before post-update.
         next_ar_overlap_fn_ = nullptr;
+        next_fused_mhc_tap_ = {};
 
         // Before host-sync fallback paths touch peer_links_, ensure any prior async ring ops
         // (including warm CUDA graph replays on main_stream_) finished!
@@ -11028,7 +11077,8 @@ private:
     cudaEvent_t                        ev_l2_post_join_         = nullptr;
     ds41::l2pf_windows::PostCursor*    d_l2_post_cursor_        = nullptr;
     bool                               l2_post_pending_         = false;
-    std::function<bool(cudaStream_t)>  next_ar_overlap_fn_{};
+    std::function<bool(cudaStream_t)>         next_ar_overlap_fn_{};
+    ds41::mhc_behind_ar::FusedMhcTapTarget    next_fused_mhc_tap_{};
     cudaStream_t                       main_stream_             = nullptr;
     bool                               sp_prefill_enabled_      = true;
     bool                               sp_w2_overlap_enabled_   = true;

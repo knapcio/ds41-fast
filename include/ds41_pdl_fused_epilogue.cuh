@@ -40,6 +40,7 @@
 #include "ds41_config.h"
 #include "ds41_cuda_primitives.cuh"
 #include "ds41_gpu_direct_ring.hpp"
+#include "ds41_mhc_behind_ar.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -772,6 +773,51 @@ __device__ __forceinline__ void rmsnorm_and_mxfp8_quant_vec8(
     rmsnorm_and_mxfp8_quant_vec8_preloaded(xv, wv, i, lane, inv_rms, x_row, fp8_row, sc_row);
 }
 
+// 0-ULP bit-exact 4-stream BF16 mean matching `rt_capture_mhc_mean_tap_kernel`:
+// computes `0.25f * (((s0 + s1) + s2) + s3)` from the already-rounded BF16 `h4_out` pairs.
+__device__ __forceinline__ uint32_t mhc_mean4_bf16_pair(
+    uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3
+) noexcept {
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w0));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w1));
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w2));
+    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w3));
+    const float a0 = __fmul_rn(0.25f, __fadd_rn(__fadd_rn(__fadd_rn(f0.x, f1.x), f2.x), f3.x));
+    const float a1 = __fmul_rn(0.25f, __fadd_rn(__fadd_rn(__fadd_rn(f0.y, f1.y), f2.y), f3.y));
+    const __nv_bfloat162 bv = __floats2bfloat162_rn(a0, a1);
+    return *reinterpret_cast<const uint32_t*>(&bv);
+}
+
+__device__ __forceinline__ void store_fused_mhc_tap_vec8(
+    uint4 o0, uint4 o1, uint4 o2, uint4 o3,
+    int m, int vec8_idx, int H,
+    const int32_t* __restrict__ tap_slot_dst,
+    __nv_bfloat16* __restrict__ tap_batch_dst,
+    __nv_bfloat16* __restrict__ tap_slot_buf,
+    int tap_max_rows, int tap_num_taps, int tap_idx
+) noexcept {
+    if (tap_batch_dst == nullptr && tap_slot_buf == nullptr) return;
+    uint4 tv;
+    tv.x = mhc_mean4_bf16_pair(o0.x, o1.x, o2.x, o3.x);
+    tv.y = mhc_mean4_bf16_pair(o0.y, o1.y, o2.y, o3.y);
+    tv.z = mhc_mean4_bf16_pair(o0.z, o1.z, o2.z, o3.z);
+    tv.w = mhc_mean4_bf16_pair(o0.w, o1.w, o2.w, o3.w);
+    const size_t n8 = static_cast<size_t>(H >> 3);
+    if (tap_batch_dst != nullptr && m < tap_max_rows) {
+        reinterpret_cast<uint4*>(tap_batch_dst)[
+            (static_cast<size_t>(m) * static_cast<size_t>(tap_num_taps) + static_cast<size_t>(tap_idx)) * n8 +
+            static_cast<size_t>(vec8_idx)] = tv;
+    }
+    if (tap_slot_buf != nullptr && tap_slot_dst != nullptr) {
+        const int dst_slot = __ldg(tap_slot_dst + m);
+        if (dst_slot >= 0) {
+            reinterpret_cast<uint4*>(tap_slot_buf)[
+                (static_cast<size_t>(dst_slot) * static_cast<size_t>(tap_num_taps) + static_cast<size_t>(tap_idx)) * n8 +
+                static_cast<size_t>(vec8_idx)] = tv;
+        }
+    }
+}
+
 } // namespace detail
 
 // ============================================================================
@@ -800,7 +846,13 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_reduce4_f32_fused_mhc_epilog
     uint8_t* __restrict__ act_sc_out,              // [M, H/32]
     int M,
     int H,
-    float eps
+    float eps,
+    const int32_t* __restrict__ tap_slot_dst = nullptr,
+    __nv_bfloat16* __restrict__ tap_batch_dst = nullptr,
+    __nv_bfloat16* __restrict__ tap_slot_buf = nullptr,
+    int tap_max_rows = 0,
+    int tap_num_taps = 0,
+    int tap_idx = 0
 ) {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
@@ -891,6 +943,9 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_reduce4_f32_fused_mhc_epilog
             out1[i] = o1;
             out2[i] = o2;
             out3[i] = o3;
+            detail::store_fused_mhc_tap_vec8(
+                o0, o1, o2, o3, m, i, H,
+                tap_slot_dst, tap_batch_dst, tap_slot_buf, tap_max_rows, tap_num_taps, tap_idx);
             if (it == 0) ox0 = ox;
             else if (it == 1) ox1 = ox;
             else ox2 = ox;
@@ -969,7 +1024,13 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_reduce4_f32_f
     PdlEpilogueScratch* __restrict__ scratch,
     int M,
     int H,
-    float eps
+    float eps,
+    const int32_t* __restrict__ tap_slot_dst = nullptr,
+    __nv_bfloat16* __restrict__ tap_batch_dst = nullptr,
+    __nv_bfloat16* __restrict__ tap_slot_buf = nullptr,
+    int tap_max_rows = 0,
+    int tap_num_taps = 0,
+    int tap_idx = 0
 ) {
     static_assert(CTAS_PER_ROW == 5 || CTAS_PER_ROW == 10 || CTAS_PER_ROW == 20,
                   "CTAS_PER_ROW must be 5, 10, or 20 for H == 5120");
@@ -1052,6 +1113,9 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_reduce4_f32_f
     reinterpret_cast<uint4*>(h4_out + base + 1 * H)[gtid] = o1;
     reinterpret_cast<uint4*>(h4_out + base + 2 * H)[gtid] = o2;
     reinterpret_cast<uint4*>(h4_out + base + 3 * H)[gtid] = o3;
+    detail::store_fused_mhc_tap_vec8(
+        o0, o1, o2, o3, m, gtid, H,
+        tap_slot_dst, tap_batch_dst, tap_slot_buf, tap_max_rows, tap_num_taps, tap_idx);
 
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -1133,7 +1197,13 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_unpack_bf16ag_fused_mhc_epil
     uint8_t* __restrict__ act_sc_out,
     int M,
     int H,
-    float eps
+    float eps,
+    const int32_t* __restrict__ tap_slot_dst = nullptr,
+    __nv_bfloat16* __restrict__ tap_batch_dst = nullptr,
+    __nv_bfloat16* __restrict__ tap_slot_buf = nullptr,
+    int tap_max_rows = 0,
+    int tap_num_taps = 0,
+    int tap_idx = 0
 ) {
     const int m = static_cast<int>(blockIdx.x);
     if (m >= M) return;
@@ -1239,6 +1309,9 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_unpack_bf16ag_fused_mhc_epil
             out1[i] = o1;
             out2[i] = o2;
             out3[i] = o3;
+            detail::store_fused_mhc_tap_vec8(
+                o0, o1, o2, o3, m, i, H,
+                tap_slot_dst, tap_batch_dst, tap_slot_buf, tap_max_rows, tap_num_taps, tap_idx);
             if (it == 0) ox0 = ox;
             else if (it == 1) ox1 = ox;
             else ox2 = ox;
@@ -1301,7 +1374,13 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_unpack_bf16ag
     PdlEpilogueScratch* __restrict__ scratch,
     int M,
     int H,
-    float eps
+    float eps,
+    const int32_t* __restrict__ tap_slot_dst = nullptr,
+    __nv_bfloat16* __restrict__ tap_batch_dst = nullptr,
+    __nv_bfloat16* __restrict__ tap_slot_buf = nullptr,
+    int tap_max_rows = 0,
+    int tap_num_taps = 0,
+    int tap_idx = 0
 ) {
     static_assert(CTAS_PER_ROW == 5 || CTAS_PER_ROW == 10 || CTAS_PER_ROW == 20,
                   "CTAS_PER_ROW must be 5, 10, or 20 for H == 5120");
@@ -1399,6 +1478,9 @@ __global__ __launch_bounds__(640 / CTAS_PER_ROW, 4) void ds41_ring_unpack_bf16ag
     reinterpret_cast<uint4*>(h4_out + base + 1 * H)[gtid] = o1;
     reinterpret_cast<uint4*>(h4_out + base + 2 * H)[gtid] = o2;
     reinterpret_cast<uint4*>(h4_out + base + 3 * H)[gtid] = o3;
+    detail::store_fused_mhc_tap_vec8(
+        o0, o1, o2, o3, m, gtid, H,
+        tap_slot_dst, tap_batch_dst, tap_slot_buf, tap_max_rows, tap_num_taps, tap_idx);
 
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -1480,7 +1562,13 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wait_reduce4_f32_fused_mhc_1
     uint8_t* __restrict__ act_sc_out,
     int H,
     float eps,
-    uint32_t max_spin_iters = 40000000u
+    uint32_t max_spin_iters = 40000000u,
+    const int32_t* __restrict__ tap_slot_dst = nullptr,
+    __nv_bfloat16* __restrict__ tap_batch_dst = nullptr,
+    __nv_bfloat16* __restrict__ tap_slot_buf = nullptr,
+    int tap_max_rows = 0,
+    int tap_num_taps = 0,
+    int tap_idx = 0
 ) {
     static_assert(W == 4 || !WORMHOLE_WAVES, "the wormhole waves need four ranks");
     if (blockIdx.x != 0) return;
@@ -1657,6 +1745,9 @@ __global__ __launch_bounds__(256, 2) void ds41_ring_wait_reduce4_f32_fused_mhc_1
             out1[i] = o1;
             out2[i] = o2;
             out3[i] = o3;
+            detail::store_fused_mhc_tap_vec8(
+                o0, o1, o2, o3, 0, i, H,
+                tap_slot_dst, tap_batch_dst, tap_slot_buf, tap_max_rows, tap_num_taps, tap_idx);
             if (it == 0) ox0 = ox;
             else if (it == 1) ox1 = ox;
             else ox2 = ox;
@@ -1716,28 +1807,39 @@ inline cudaError_t launch_ring_reduce4_f32_fused_mhc_epilogue_impl(
     int M,
     int H,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const ds41::mhc_behind_ar::FusedMhcTapTarget* tap = nullptr
 ) {
     if (M <= 0 || H <= 0 || (H & 31) != 0 || H > 6144) return cudaErrorInvalidValue;
+    const bool has_tap = (tap != nullptr && tap->active());
+    const int32_t* tap_sd = has_tap ? tap->slot_dst : nullptr;
+    auto* tap_bd = has_tap ? static_cast<__nv_bfloat16*>(tap->batch_taps) : nullptr;
+    auto* tap_sb = has_tap ? static_cast<__nv_bfloat16*>(tap->slot_taps) : nullptr;
+    const int tap_mr = has_tap ? tap->max_tap_rows : 0;
+    const int tap_nt = has_tap ? tap->num_taps : 0;
+    const int tap_ti = has_tap ? tap->tap_idx : 0;
     if (scratch != nullptr && M <= kFusedEpilogueMctaMaxM && H == ds41::kHiddenSize) {
         if (M <= 12) {
             return launch_pdl_kernel<USE_PDL>(
                 dim3(10u, static_cast<unsigned int>(M)), dim3(64u), 0u, stream,
                 ds41_ring_reduce4_f32_fused_mhc_epilogue_mcta_kernel<USE_PDL, 10, WORMHOLE_WAVE_MAJOR, W>,
                 ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps);
+                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps,
+                tap_sd, tap_bd, tap_sb, tap_mr, tap_nt, tap_ti);
         }
         return launch_pdl_kernel<USE_PDL>(
             dim3(5u, static_cast<unsigned int>(M)), dim3(128u), 0u, stream,
             ds41_ring_reduce4_f32_fused_mhc_epilogue_mcta_kernel<USE_PDL, 5, WORMHOLE_WAVE_MAJOR, W>,
             ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps);
+            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps,
+            tap_sd, tap_bd, tap_sb, tap_mr, tap_nt, tap_ti);
     }
     return launch_pdl_kernel<USE_PDL>(
         dim3(static_cast<unsigned int>(M)), dim3(256u), 0u, stream,
         ds41_ring_reduce4_f32_fused_mhc_epilogue_kernel<USE_PDL, WORMHOLE_WAVE_MAJOR, W>,
         ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-        h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, M, H, eps);
+        h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, M, H, eps,
+        tap_sd, tap_bd, tap_sb, tap_mr, tap_nt, tap_ti);
 }
 
 inline cudaError_t launch_ring_reduce4_f32_fused_mhc_epilogue(
@@ -1762,7 +1864,8 @@ inline cudaError_t launch_ring_reduce4_f32_fused_mhc_epilogue(
     float eps,
     cudaStream_t stream,
     bool wormhole_wave_major = false,
-    int world = 4
+    int world = 4,
+    const ds41::mhc_behind_ar::FusedMhcTapTarget* tap = nullptr
 ) {
     if (world != 4 && world != 3 && world != 2) return cudaErrorInvalidValue;
     if (wormhole_wave_major && world == 2) return cudaErrorInvalidValue;
@@ -1770,28 +1873,28 @@ inline cudaError_t launch_ring_reduce4_f32_fused_mhc_epilogue(
         // DS41_TP3_MOE_2WAVE_AR: all three operands in the same [4][M][1280] order. It starts at 17 rows, above PDL.
         return launch_ring_reduce4_f32_fused_mhc_epilogue_impl<false, true, 3>(
             ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream, tap);
     }
     if (wormhole_wave_major) {
         if (allow_pdl && pdl_enabled_for_m(M)) {
             return launch_ring_reduce4_f32_fused_mhc_epilogue_impl<true, true>(
                 ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream, tap);
         }
         return launch_ring_reduce4_f32_fused_mhc_epilogue_impl<false, true>(
             ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream, tap);
     }
     return ds41::comm::ring_dispatch_world(world, [&](auto w) -> cudaError_t {
         constexpr int W = decltype(w)::value;
         if (allow_pdl && pdl_enabled_for_m(M)) {
             return launch_ring_reduce4_f32_fused_mhc_epilogue_impl<true, false, W>(
                 ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream, tap);
         }
         return launch_ring_reduce4_f32_fused_mhc_epilogue_impl<false, false, W>(
             ctrl, ds, seq_lag, self_f32, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream, tap);
     });
 }
 
@@ -1814,28 +1917,39 @@ inline cudaError_t launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl(
     int M,
     int H,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const ds41::mhc_behind_ar::FusedMhcTapTarget* tap = nullptr
 ) {
     if (M <= 0 || H <= 0 || (H & 31) != 0 || H > 6144) return cudaErrorInvalidValue;
+    const bool has_tap = (tap != nullptr && tap->active());
+    const int32_t* tap_sd = has_tap ? tap->slot_dst : nullptr;
+    auto* tap_bd = has_tap ? static_cast<__nv_bfloat16*>(tap->batch_taps) : nullptr;
+    auto* tap_sb = has_tap ? static_cast<__nv_bfloat16*>(tap->slot_taps) : nullptr;
+    const int tap_mr = has_tap ? tap->max_tap_rows : 0;
+    const int tap_nt = has_tap ? tap->num_taps : 0;
+    const int tap_ti = has_tap ? tap->tap_idx : 0;
     if (scratch != nullptr && M <= kFusedEpilogueMctaMaxM && H == ds41::kHiddenSize) {
         if (M <= 12) {
             return launch_pdl_kernel<USE_PDL>(
                 dim3(10u, static_cast<unsigned int>(M)), dim3(64u), 0u, stream,
                 ds41_ring_unpack_bf16ag_fused_mhc_epilogue_mcta_kernel<USE_PDL, 10, WORMHOLE_SUBQ, WORMHOLE_2WAVE, STRIPE_TAIL, W>,
                 ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps);
+                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps,
+                tap_sd, tap_bd, tap_sb, tap_mr, tap_nt, tap_ti);
         }
         return launch_pdl_kernel<USE_PDL>(
             dim3(5u, static_cast<unsigned int>(M)), dim3(128u), 0u, stream,
             ds41_ring_unpack_bf16ag_fused_mhc_epilogue_mcta_kernel<USE_PDL, 5, WORMHOLE_SUBQ, WORMHOLE_2WAVE, STRIPE_TAIL, W>,
             ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps);
+            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps,
+            tap_sd, tap_bd, tap_sb, tap_mr, tap_nt, tap_ti);
     }
     return launch_pdl_kernel<USE_PDL>(
         dim3(static_cast<unsigned int>(M)), dim3(256u), 0u, stream,
         ds41_ring_unpack_bf16ag_fused_mhc_epilogue_kernel<USE_PDL, WORMHOLE_SUBQ, WORMHOLE_2WAVE, STRIPE_TAIL, W>,
         ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-        h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, M, H, eps);
+        h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, M, H, eps,
+        tap_sd, tap_bd, tap_sb, tap_mr, tap_nt, tap_ti);
 }
 
 inline cudaError_t launch_ring_unpack_bf16ag_fused_mhc_epilogue(
@@ -1862,7 +1976,8 @@ inline cudaError_t launch_ring_unpack_bf16ag_fused_mhc_epilogue(
     bool wormhole_2wave = false,
     bool stripe_tail = false,  // with wormhole_2wave: 3840 + 1280 columns, FP32 tail
     int world = 4,
-    bool pre_start = false     // with wormhole_subq: PDL above kPdlMaxM too (DS41_ROUTER_SHARED_M32_PDL bit 4)
+    bool pre_start = false,    // with wormhole_subq: PDL above kPdlMaxM too (DS41_ROUTER_SHARED_M32_PDL bit 4)
+    const ds41::mhc_behind_ar::FusedMhcTapTarget* tap = nullptr
 ) {
     if (world != 4 && ((world != 3 && world != 2) || wormhole_subq || wormhole_2wave || stripe_tail)) return cudaErrorInvalidValue;
     if (wormhole_2wave && stripe_tail) {
@@ -1870,42 +1985,42 @@ inline cudaError_t launch_ring_unpack_bf16ag_fused_mhc_epilogue(
         if (allow_pdl && pdl_enabled_for_m(M)) {
             return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<true, false, true, true>(
                 ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream, tap);
         }
         return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<false, false, true, true>(
             ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream, tap);
     }
     if (wormhole_2wave) {
         if (allow_pdl && pdl_enabled_for_m(M)) {
             return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<true, false, true>(
                 ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream, tap);
         }
         return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<false, false, true>(
             ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream, tap);
     }
     if (wormhole_subq) {
         if (pre_start || (allow_pdl && pdl_enabled_for_m(M))) {
             return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<true, true, false>(
                 ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream, tap);
         }
         return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<false, true, false>(
             ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream, tap);
     }
     return ds41::comm::ring_dispatch_world(world, [&](auto w) -> cudaError_t {
         constexpr int W = decltype(w)::value;
         if (allow_pdl && pdl_enabled_for_m(M)) {
             return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<true, false, false, false, W>(
                 ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+                h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream, tap);
         }
         return launch_ring_unpack_bf16ag_fused_mhc_epilogue_impl<false, false, false, false, W>(
             ctrl, ds, seq_lag, h4_in, hc_post, hc_comb, next_pre_mix, next_norm_w,
-            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream);
+            h4_out, out_rsqrt, x_out, act_fp8_out, act_sc_out, scratch, M, H, eps, stream, tap);
     });
 }
 

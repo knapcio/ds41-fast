@@ -95,16 +95,20 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
     // DS41_GLP_FUSED: set when Layer L-1 already applied its GLP fold and wrote Layer L's
     // Attention pre-mix/RMSNorm/MXFP8 input (always false when the flag is off or GLP inactive).
     bool glp_fused_prev = false;
+    bool prev_tap_captured = false;
     for (int L = seg_start; L < seg_end; ++L) {
         stamp_decode(p36a::offset(L, p36a::AttnMhc));
-        for (int ti = 0; ti < dspark_num_taps_; ++ti) {
-            if (dspark_tap_layers_[ti] == L) {
-                rt_capture_mhc_mean_tap_kernel<<<dim3((kHiddenSize + 255) / 256, M), 256, 0, stream_>>>(
-                    d_h4_a_, d_tap_slot_dst_,
-                    d_batch_taps_, d_slot_taps_,
-                    M, dspark_max_tap_rows_, dspark_num_taps_, ti, kHiddenSize);
+        if (!prev_tap_captured) {
+            for (int ti = 0; ti < dspark_num_taps_; ++ti) {
+                if (dspark_tap_layers_[ti] == L) {
+                    rt_capture_mhc_mean_tap_kernel<<<dim3((kHiddenSize + 255) / 256, M), 256, 0, stream_>>>(
+                        d_h4_a_, d_tap_slot_dst_,
+                        d_batch_taps_, d_slot_taps_,
+                        M, dspark_max_tap_rows_, dspark_num_taps_, ti, kHiddenSize);
+                }
             }
         }
+        prev_tap_captured = false;
         const bool glp_breaks_fusion =
             glp_post_layer_active(L) ||
             (L + 1 < seg_end && glp_hc_fold_layer_active(L));
@@ -112,6 +116,27 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
             (!glp_breaks_fusion && L + 1 < seg_end && weights_->has_layer(L + 1) && !is_engram_layer(L + 1))
                 ? &weights_->layer(L + 1)
                 : nullptr;
+        bool next_tap_captured = false;
+        int next_tap_idx = -1;
+        int next_tap_count = 0;
+        if (next_lw != nullptr && (d_batch_taps_ != nullptr || d_slot_taps_ != nullptr)) {
+            for (int ti = 0; ti < dspark_num_taps_; ++ti) {
+                if (dspark_tap_layers_[ti] == L + 1) {
+                    next_tap_idx = ti;
+                    ++next_tap_count;
+                }
+            }
+        }
+        struct NextLayerTapScope {
+            ds41::mhc_behind_ar::FusedMhcTapTarget& slot;
+            ~NextLayerTapScope() noexcept { slot = {}; }
+        } next_layer_tap_scope{next_layer_tap_target_};
+        if (next_tap_count == 1 && next_tap_idx >= 0) {
+            next_layer_tap_target_ = {
+                d_tap_slot_dst_, d_batch_taps_, d_slot_taps_,
+                dspark_max_tap_rows_, dspark_num_taps_, next_tap_idx, &next_tap_captured
+            };
+        }
         ds41::mhc_behind_ar::MhcLayerCarryState next_carry{};
         const LayerWeights* glp_fuse_next_lw = nullptr;
         if (env_glp_fused_ffn() && glp_active() && glp_hc_fold_layer_active(L) && !glp_post_layer_active(L) &&
@@ -143,6 +168,7 @@ bool Ds41Tp4Runtime::run_decode_graph_segment(
         stamp_decode(p36a::offset(L, p36a::LayerEnd));
         attn_carry = next_carry;
         glp_fused_prev = glp_fused_next;
+        prev_tap_captured = next_tap_captured;
     }
 
     if (run_epilogue) {

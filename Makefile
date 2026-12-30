@@ -526,6 +526,11 @@ $(BUILD)/test_mhc_host: tests/test_mhc_host.cpp include/ds41_mhc_behind_ar.hpp i
 $(BUILD)/test_mhc_side_stream_host: tests/test_mhc_side_stream_host.cpp include/ds41_mhc_behind_ar.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_mhc_side_stream_host.cpp -o $@
 
+$(BUILD)/test_c1_tap_lpt_host: tests/test_c1_tap_lpt_host.cpp include/ds41_mhc_behind_ar.hpp include/ds41_decode_moe_lpt.cuh include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_c1_tap_lpt_host.cpp -o $@
+
+test-host: $(BUILD)/test_c1_tap_lpt_host
+
 $(BUILD)/test_mhc_sharded_host: tests/test_mhc_sharded_host.cpp include/ds41_mhc_sharded.hpp include/ds41_tp_policy.hpp include/ds41_tp_layout.hpp include/ds41_moe_w2_geom.hpp include/ds41_mhc_behind_ar.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_mhc_sharded_host.cpp -o $@
 
@@ -1550,6 +1555,7 @@ HOST_TESTS += ./$(BUILD)/test_attn_swa_host
 HOST_TESTS += ./$(BUILD)/test_binv_roush_host
 HOST_TESTS += ./$(BUILD)/test_mhc_host
 HOST_TESTS += ./$(BUILD)/test_mhc_side_stream_host
+HOST_TESTS += ./$(BUILD)/test_c1_tap_lpt_host
 HOST_TESTS += ./$(BUILD)/test_mhc_sharded_host
 HOST_TESTS += ./$(BUILD)/test_oddm_host
 HOST_TESTS += ./$(BUILD)/test_cert_head_host
@@ -1894,6 +1900,9 @@ $(ASAN_BUILD)/test_cached_ttft_fastpath_host: tests/test_cached_ttft_fastpath_ho
 $(ASAN_BUILD)/test_mhc_side_stream_host: tests/test_mhc_side_stream_host.cpp include/ds41_mhc_behind_ar.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_mhc_side_stream_host.cpp -o $@
 
+$(ASAN_BUILD)/test_c1_tap_lpt_host: tests/test_c1_tap_lpt_host.cpp include/ds41_mhc_behind_ar.hpp include/ds41_decode_moe_lpt.cuh include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_c1_tap_lpt_host.cpp -o $@
+
 $(ASAN_BUILD)/test_mhc_sharded_host: tests/test_mhc_sharded_host.cpp include/ds41_mhc_sharded.hpp include/ds41_tp_policy.hpp include/ds41_tp_layout.hpp include/ds41_moe_w2_geom.hpp include/ds41_mhc_behind_ar.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_mhc_sharded_host.cpp -o $@
 
@@ -2138,6 +2147,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_nvme_kv_host \
 	$(ASAN_BUILD)/test_spec_and_park \
 	$(ASAN_BUILD)/test_mhc_side_stream_host \
+	$(ASAN_BUILD)/test_c1_tap_lpt_host \
 	$(ASAN_BUILD)/test_mhc_sharded_host \
 	$(ASAN_BUILD)/test_l2pf_windows_host \
 	$(ASAN_BUILD)/test_page_kinds_host \
