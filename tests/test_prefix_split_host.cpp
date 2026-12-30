@@ -63,8 +63,8 @@ static void test_switch() {
         for (int w = 1; w <= 4; ++w) REQUIRE(!ps::enabled_from_env(w));
     }
     setenv("DS41_PREFIX_SPLIT", "1", 1);
-    REQUIRE(ps::enabled_from_env(1) && ps::enabled_from_env(2));
-    REQUIRE(!ps::enabled_from_env(3) && !ps::enabled_from_env(4) && !ps::enabled_from_env(0));
+    for (int w = 1; w <= 4; ++w) REQUIRE(ps::enabled_from_env(w));
+    REQUIRE(!ps::enabled_from_env(0) && !ps::enabled_from_env(-1) && !ps::enabled_from_env(5));
     unsetenv("DS41_PREFIX_SPLIT");
 }
 
@@ -1255,8 +1255,44 @@ static void test_one_after_the_other() {
     }
 }
 
+// Four-rank (TP4) opt-in verification: rank 0 plans shared beginnings using TP4's
+// dispatch thresholds (sp_min_m = 640, kernel_min_m = 1025, chunk = 16384, solo passes)
+// while workers observe only ordinary prompts and ordinary parked-slot adoptions.
+static void test_tp4_world4() {
+    unsetenv("DS41_PREFIX_SPLIT");
+    REQUIRE(!ps::enabled_from_env(4));
+    setenv("DS41_PREFIX_SPLIT", "1", 1);
+    REQUIRE(ps::enabled_from_env(4));
+    unsetenv("DS41_PREFIX_SPLIT");
+
+    pr::DispatchThresholds th{};
+    th.sp_min_m = pr::sp_min_rows_from_env(/*binv=*/true, /*world=*/4);
+    th = pr::with_class_min(th, pr::class_min_override_from_env());
+    REQUIRE(th.sp_min_m == 640 && th.kernel_min_m == 1025);
+    for (int32_t head : {512, 1100, 4096, 8192, 20000}) {
+        for (int32_t rest : {32, 256, 1000}) {
+            const auto a = conversation(head, rest, 1);
+            const auto b = conversation(head, rest + 17, 2);
+            const int32_t c = ps::cut_point(b.data(), static_cast<int32_t>(b.size()), common(a, b), ps::kCheckpointMinTokens);
+            REQUIRE(c == head);
+            REQUIRE(ps::worth(c, static_cast<int32_t>(b.size()), 0, ps::kCheckpointMinTokens, /*short_only=*/false));
+            REQUIRE(ps::continuation_allowed(c, static_cast<int32_t>(b.size()), 16384, th));
+        }
+    }
+    Engine e;
+    e.parts = 1; // TP4 cold prompts do not share passes
+    e.split = true;
+    e.replays = true;
+    for (uint64_t i = 0; i < 4; ++i) {
+        REQUIRE(e.submit(i + 1, conversation(2048, 128 + static_cast<int32_t>(i * 16), static_cast<int>(i))) == Engine::ok);
+        e.run();
+    }
+    REQUIRE(e.internals == 1u && e.stored.size() == 1u);
+}
+
 int main() {
     test_switch();
+    test_tp4_world4();
     test_cut_point();
     test_worth();
     test_gate();

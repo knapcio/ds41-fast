@@ -16,6 +16,7 @@
 #include "ds41_prefix_limits.hpp"
 #include "ds41_prefix_resume.hpp"
 #include "ds41_spec.hpp"
+#include "ds41_sync_opt.hpp"
 #include "ds41_tp_policy.hpp"
 
 #include <algorithm>
@@ -64,6 +65,31 @@ static void test_protocol_helpers() {
     setenv("DS41_PREFIX_SHARE", "0", 1);
     REQUIRE(!pr::share_enabled_from_env());
     unsetenv("DS41_PREFIX_SHARE");
+
+    // Verify reusable pinned staging layout used by restore_slot_state for all payload combos.
+    for (int taps : {0, 3}) {
+        for (int dspark_l : {0, 3}) {
+            for (bool pre_think : {false, true}) {
+                const auto lay = ds41::sync_opt::compute_async_ckpt_layout(
+                    kNumLayers, kSwaWindow, kHeadDim, kHiddenSize, taps, dspark_l, pre_think);
+                REQUIRE(lay.valid);
+                REQUIRE((lay.off_ring & 63u) == 0u);
+                REQUIRE((lay.off_carry_ckv & 63u) == 0u);
+                REQUIRE((lay.off_carry_cscore & 63u) == 0u);
+                REQUIRE((lay.off_carry_pos & 63u) == 0u);
+                REQUIRE((lay.off_last_hidden & 63u) == 0u);
+                REQUIRE((lay.off_taps & 63u) == 0u);
+                REQUIRE((lay.off_dspark_win & 63u) == 0u);
+                REQUIRE(lay.off_ring + lay.ring_elems * sizeof(uint16_t) <= lay.off_carry_ckv);
+                REQUIRE(lay.off_carry_ckv + lay.carry_elems * sizeof(float) <= lay.off_carry_cscore);
+                REQUIRE(lay.off_carry_cscore + lay.carry_elems * sizeof(float) <= lay.off_carry_pos);
+                REQUIRE(lay.off_carry_pos + 3u * sizeof(int32_t) <= lay.off_last_hidden);
+                REQUIRE(lay.off_last_hidden + lay.hidden_elems * sizeof(uint16_t) <= lay.off_taps);
+                REQUIRE(lay.off_taps + lay.tap_elems * sizeof(uint16_t) <= lay.off_dspark_win);
+                REQUIRE(lay.off_dspark_win + lay.dspark_elems * sizeof(uint16_t) <= lay.total_bytes);
+            }
+        }
+    }
 }
 
 static std::vector<int32_t> seq(int n, int salt) {

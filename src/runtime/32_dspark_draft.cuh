@@ -878,7 +878,13 @@ bool Ds41Tp4Runtime::draft_dspark_block(
     // Two histories share one projection, one Markov weight scan and one
     // (wider) gather per position. Keep the collective shape independent
     // of graph cache hits, local INT8/INT4 head layouts, and RES16 fusion paths.
-    const bool paired_rollout = gumbel_top8_cfg_.ingraph_ycont && B == 1 && K >= 2 &&
+    // Only sampled B=1 (temperature > 0) produces Gumbel posteriors that can
+    // consume Y-tree continuation rows; greedy B=1 skips the unused second history
+    // (sample_params[0].temperature is broadcast identically across all ranks, and
+    // DsparkFullGraphKey::p17f_fast bit 2 separates y_count == 0 vs y_count > 0).
+    const bool has_sampled = (sample_params != nullptr) &&
+        ds41::ytree_p28a::ingraph_ycont_needed_for_temp(sample_params[0].temperature);
+    const bool paired_rollout = has_sampled && gumbel_top8_cfg_.ingraph_ycont && B == 1 && K >= 2 &&
         cfg_.max_slots >= 2 && p17f_on && dspark_graph_allowed && use_gumbel_top8 &&
         (use_tp4_ring_graph || (single_rank && effective_dspark_ring_graph())) &&
         has_markov && D_mk == 256 && use_fused_markov_argmax_eff_r16 && !use_causal_refiner &&

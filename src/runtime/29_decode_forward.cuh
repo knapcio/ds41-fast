@@ -389,6 +389,7 @@ void Ds41Tp4Runtime::bind_lmhead_g16(Pass& p, int m0, int rows) const {
     p.temps      = d_sample_temps_ + m0;
     p.out_s      = d_arg_scores_ + m0;
     p.out_id     = d_arg_ids_ + m0;
+    p.row_base   = m0;
     p.bind_scratch(d_cert_coarse_, d_cert_surv_ids_, rows);
 }
 

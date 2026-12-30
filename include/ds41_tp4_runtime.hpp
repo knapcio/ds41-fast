@@ -1802,7 +1802,11 @@ public:
     // `comp_lens[src]` compressed entries of every source of `src` at sequence length `len`:
     // whole pages are shared (reference counted, read-only), the partially filled tail page is
     // copied into a fresh private page (kv_copy_page). The donor is not modified.
-    bool clone_prefix_pages(int dst_slot, int src_slot, int len, const int32_t* comp_lens);
+    // When `sync_stream` is false, page-table H2D and tail-page D2D remain queued asynchronously
+    // on `stream_` (tracked via `slot_h2d_pending_`) for a caller that immediately synchronizes
+    // the same stream (e.g. `restore_slot_state`).
+    bool clone_prefix_pages(int dst_slot, int src_slot, int len, const int32_t* comp_lens, bool sync_stream = true);
+    void note_stream_synced() noexcept { std::fill(slot_h2d_pending_.begin(), slot_h2d_pending_.end(), 0u); }
     // True if truncating `slot_id` to `len` would release or append into a page another slot
     // also holds (see ds41::prefix_resume::pages_shared_from). A consuming adoption at `len` is
     // then refused (rank 0 decides before any broadcast).
@@ -3825,6 +3829,7 @@ public:
         std::function<void()> on_complete = nullptr,
         std::string* err_out = nullptr
     );
+    bool ensure_ckpt_host_stage(size_t total_bytes) noexcept;
     bool ensure_async_ckpt_stage(const ds41::sync_opt::AsyncCkptLayout& lay, std::string* err_out = nullptr);
     bool finish_pending_async_checkpoint(std::string* err_out = nullptr);
     bool cancel_pending_async_checkpoint(int slot_id) noexcept;

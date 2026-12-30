@@ -772,7 +772,7 @@ __global__ __launch_bounds__(256) void g16_exact_kernel(
 template <int SCORE_ROW>
 __global__ __launch_bounds__(256) void g16_final_kernel(
     const double* __restrict__ scores, const int32_t* __restrict__ ids, const int32_t* __restrict__ n_surv, Rows rows,
-    double* __restrict__ out_s, int32_t* __restrict__ out_id, int topk, int stride
+    double* __restrict__ out_s, int32_t* __restrict__ out_id, int topk, int stride, int row_base = 0
 ) {
     __shared__ Cand sm[8];
     prim::pdl_wait<true>();
@@ -786,7 +786,7 @@ __global__ __launch_bounds__(256) void g16_final_kernel(
         const bool ok   = norm_ok && (none || !ds41::numeric_guard::score_faulted(last.s));
         out_s[m * stride + i]  = ok ? last.s : ds41::numeric_guard::fault_score();
         out_id[m * stride + i] = none ? rows.vocab_off : last.id;
-        if (!ok) ds41::router_guard::report_head(m);
+        if (!ok) ds41::router_guard::report_head(row_base + m);
     }
     prim::pdl_launch_dependents<true>();
 }
@@ -952,6 +952,7 @@ struct Pass { // everything one pass reads and writes, all on the device
     double* out_s = nullptr;              // [M, out_stride]
     int32_t* out_id = nullptr;
     int out_stride = 1;
+    int row_base = 0;                     // Batch-global row offset for multi-part fault diagnostics
     double* seed_scores = nullptr;        // [M, 8], optional
     float* y2 = nullptr;                  // [M, V], optional
 
@@ -1114,7 +1115,7 @@ inline cudaError_t launch_rows(const Pass& p, int M, int topk, Exchange&& exchan
     }
     if (topk == 0) return cudaSuccess;
     return pdl(p.stream, M, 256, 0, g16_final_kernel<kScoreRow<MT>>, p.scores, p.ids2, p.n_surv + 1, p.rows(), p.out_s, p.out_id, topk,
-               p.out_stride);
+               p.out_stride, p.row_base);
 }
 
 template <class Exchange, class... N>

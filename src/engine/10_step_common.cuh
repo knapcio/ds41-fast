@@ -2417,7 +2417,11 @@ inline bool apply_prefix_share_locked(
     const auto target_comp = is_pre_think
         ? ds41::pre_think_ckpt::comp_lens_for_seq_len(hit_len)
         : snap.comp_len;
-    if (!engine->tp4_runtime.kv_pool().clone_prefix_pages(child_slot, donor_slot, hit_len, target_comp.data())) {
+    // Keep page-table H2D and tail-page D2D async on stream_; restore_slot_state
+    // immediately follows on the same stream and performs the single final sync.
+    // On any early failure before that sync, reset_slot drains slot_h2d_pending_.
+    if (!engine->tp4_runtime.kv_pool().clone_prefix_pages(
+            child_slot, donor_slot, hit_len, target_comp.data(), /*sync_stream=*/false)) {
         std::fprintf(stderr, "[ds41_engine] rank=%u clone_prefix_pages(child=%d, donor=%d, len=%d) failed\n",
                      engine->cfg.rank, child_slot, donor_slot, hit_len);
         return false;

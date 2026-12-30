@@ -1,10 +1,12 @@
 #include "ds41_c1_gpu_pipeline.cuh"
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_decode_attn_swa.hpp"
+#include "ds41_decode_graph.hpp"
 #include "ds41_fork_wire.hpp"
 
 #include <cassert>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <string>
 
@@ -147,6 +149,33 @@ void planning() {
     assert(!cache.get(1, 12, 1, tokens, probs) && !cache.get(0, 13, 1, tokens, probs));
     assert(!cache.get(0, 12, 3, tokens, probs) && cache.get(0, 12, 2, tokens, probs));
     assert(tokens[0] == 17 && tokens[1] == 23 && probs[1] == .75);
+
+    // Greedy B=1 (T <= 0 or non-finite) must suppress in-graph Y-tree paired continuation;
+    // sampled B=1 (finite T > 0) keeps it enabled, and DsparkFullGraphKey::p17f_fast bit 2
+    // cleanly distinguishes the two graph variants.
+    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(0.0f));
+    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(-0.0f));
+    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(-1.0f));
+    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(std::numeric_limits<float>::quiet_NaN()));
+    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(std::numeric_limits<float>::infinity()));
+    assert(!ytree_p28a::ingraph_ycont_needed_for_temp(-std::numeric_limits<float>::infinity()));
+    assert(ytree_p28a::ingraph_ycont_needed_for_temp(1e-6f));
+    assert(ytree_p28a::ingraph_ycont_needed_for_temp(0.6f));
+    assert(ytree_p28a::ingraph_ycont_needed_for_temp(1.0f));
+    assert(ytree_p28a::ingraph_ycont_needed_for_temp(2.0f));
+
+    for (uint8_t base_mode : {uint8_t{1u}, uint8_t{2u}}) {
+        runtime::DsparkFullGraphKey greedy_key{};
+        greedy_key.B = 1;
+        greedy_key.K = 5;
+        greedy_key.blk = 5;
+        greedy_key.use_gumbel_top8 = 1u;
+        greedy_key.p17f_fast = base_mode;
+        runtime::DsparkFullGraphKey sampled_key = greedy_key;
+        sampled_key.p17f_fast = static_cast<uint8_t>(base_mode | 4u);
+        assert(!(greedy_key == sampled_key));
+        assert(runtime::DsparkFullGraphKeyHash{}(greedy_key) != runtime::DsparkFullGraphKeyHash{}(sampled_key));
+    }
 }
 
 struct Winner { double score; int32_t token_id; };

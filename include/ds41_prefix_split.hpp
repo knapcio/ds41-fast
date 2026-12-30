@@ -1,7 +1,7 @@
 #pragma once
 // ============================================================================
 // include/ds41_prefix_split.hpp: one checkpoint for the shared beginning of new conversations
-// (DS41_PREFIX_SPLIT, default 0; one or two ranks).
+// (DS41_PREFIX_SPLIT, default 0; one to four ranks).
 //
 // A cached prompt has exact state only at its own end. A new conversation with the same system prompt and tools
 // leaves it before that end, so it can use the cached KV only through DS41_PREFIX_RESUME, which computes at least
@@ -34,10 +34,10 @@ namespace ds41::prefix_split {
 
 inline constexpr int32_t kUserTurnToken = kUserTokenId; // starts a user turn
 
-// DS41_PREFIX_SPLIT: only "1" turns it on, and only on one or two ranks.
+// DS41_PREFIX_SPLIT: only "1" turns it on, for one to four ranks.
 inline bool enabled_from_env(int world) noexcept {
     const char* e = std::getenv("DS41_PREFIX_SPLIT");
-    return world >= 1 && world <= 2 && e != nullptr && std::strcmp(e, "1") == 0;
+    return world >= 1 && world <= 4 && e != nullptr && std::strcmp(e, "1") == 0;
 }
 
 // Shortest beginning worth its own prefill: a prompt end below 512 tokens gets no copied checkpoint. From there on it pays. The
