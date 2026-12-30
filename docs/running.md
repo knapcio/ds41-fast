@@ -263,6 +263,7 @@ example=scripts/cluster.conf.example
 if (( WORLD < 4 )); then example=scripts/cluster$WORLD.conf.example; fi
 if [[ ! -e cluster.conf ]]; then cp "$example" cluster.conf; fi
 "${EDITOR:-vi}" cluster.conf
+scripts/cluster_start.sh --config cluster.conf --check-fw
 scripts/cluster_start.sh --config cluster.conf --dry-run
 scripts/cluster_start.sh --config cluster.conf
 curl -fsS http://127.0.0.1:8199/health_generate

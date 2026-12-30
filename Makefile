@@ -1438,6 +1438,7 @@ HOST_TESTS = $(filter-out $(addprefix $(BUILD)/,$(SERIAL_TP_NAMES)),$(TP1_HOST_B
 HOST_TESTS += ./$(BUILD)/test_shortlist_cdfp16_host
 HOST_TESTS += ./$(BUILD)/test_conc_unify_host
 HOST_TESTS += 'python3 -B tests/test_doc_links_host.py'
+HOST_TESTS += 'python3 -B tests/test_cluster_check_fw_host.py'
 HOST_TESTS += 'python3 -B tests/test_early_reads_host.py'
 HOST_TESTS += 'python3 -B tests/test_protocol_rev_host.py'
 HOST_TESTS += 'python3 -B tests/test_vision_engram_order_host.py'

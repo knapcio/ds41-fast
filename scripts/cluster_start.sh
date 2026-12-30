@@ -20,6 +20,7 @@
 #   --vision              Enable native 1214 Vision on all ranks (zero-copy from rank0.ds41; default ON).
 #   --no-vision           Disable native 1214 Vision on all ranks (text-only; saves 211.3 MiB with 3 and 4 nodes).
 #   --vision-pack FILE    Optional external vision_1214.ds41 override on rank 0 (requires vision enabled).
+#   --check-fw            Read-only pre-flight parity check across all nodes (driver, CUDA, ConnectX-7 fw/link, binary SHA-256, kernel/OS) and exit.
 #   --dry-run             Validate settings and print the exact remote commands without running SSH.
 #   -h, --help            Show this help text.
 #
@@ -91,6 +92,7 @@ source "$SCRIPT_DIR/cluster_common.sh"
 CONFIG_FILE=""
 WORLD_SIZE=""
 DRY_RUN=0
+CHECK_FW=0
 CLI_TOKENIZER=""
 CLI_GLP_FILE=""
 CLI_GLP_ALPHA=""
@@ -175,6 +177,7 @@ while [[ $# -gt 0 ]]; do
       val="${1#*=}"
       [[ -n "$val" && "$val" != --* ]] || die "--vision-pack requires a non-empty file path"
       SEEN_CLI_VISION_PACK=1; CLI_VISION_PACK="$val"; shift ;;
+    --check-fw)    CHECK_FW=1; shift ;;
     --dry-run)     DRY_RUN=1; shift ;;
     -h|--help)     usage; exit 0 ;;
     *)             die "unknown option: '$1' (use --help)" ;;
@@ -614,6 +617,57 @@ warn_legacy_config() {
   fi
 }
 warn_legacy_config
+
+# ---------------------------------------------------------------------------------------------------------
+# Read-only pre-flight firmware, driver, RDMA link & binary parity check (--check-fw)
+# ---------------------------------------------------------------------------------------------------------
+if [[ "$CHECK_FW" == 1 ]]; then
+  command -v python3 >/dev/null 2>&1 || die "--check-fw requires python3"
+  [[ -r "$SCRIPT_DIR/check_fw.py" ]] || die "missing helper script: $SCRIPT_DIR/check_fw.py"
+  check_fw_ring4=0
+  check_fw_sparknet_map="${DS41_SPARKNET_MAP:-}"
+  [[ "${DS41_TRANSPORT:-}" == sparknet || -n "$check_fw_sparknet_map" ]] && check_fw_ring4=1
+  for entry in ${ENV_WORDS[@]+"${ENV_WORDS[@]}"}; do
+    case "$entry" in
+      DS41_SPARKNET_MAP=?*)
+        check_fw_ring4=1
+        check_fw_sparknet_map="${entry#DS41_SPARKNET_MAP=}" ;;
+      DS41_TRANSPORT=sparknet)
+        check_fw_ring4=1 ;;
+    esac
+  done
+  if [[ "$DRY_RUN" == 1 ]]; then
+    ring4_note=""
+    [[ "$check_fw_ring4" == 1 ]] && ring4_note=" ring4=1"
+    echo "check-fw dry-run: world_size=${WORLD_SIZE} hosts=(${HOSTS[*]}) verbs=${DS41_VERBS:-none}${ring4_note}"
+    for idx in $RANKS; do
+      echo "  $(rank_label "$idx"): read-only probe of driver, CUDA, libcublasLt, ConnectX-7 fw/link, ${DS41_SERVE_BIN}, ${DS41_LIB}, kernel/OS"
+    done
+    exit 0
+  fi
+  CHECK_FW_PROBE="$(python3 -B "$SCRIPT_DIR/check_fw.py" --print-probe)" || die "failed to load check_fw probe"
+  check_fw_rank() {
+    remote "${HOSTS[$1]}" "$CHECK_FW_PROBE" "$DS41_SERVE_BIN" "$DS41_LIB" "$DS41_CUDA_LIB_DIR" "$DS41_CUDA_LIB_DIR_EXPLICIT"
+  }
+  echo "checking firmware, driver, RDMA link, and binary parity on ${WORLD_SIZE} node(s) ..."
+  fanout check_fw_rank
+  fw_args=(--world-size "$WORLD_SIZE")
+  if [[ "$WORLD_SIZE" != 1 && -n "$DS41_VERBS" ]]; then
+    fw_args+=(--verbs "$DS41_VERBS")
+  fi
+  if [[ "$check_fw_ring4" == 1 ]]; then
+    fw_args+=(--ring4)
+    [[ -n "$check_fw_sparknet_map" ]] && fw_args+=(--sparknet-map "$check_fw_sparknet_map")
+  fi
+  if [[ "$DS41_CUDA_LIB_DIR_EXPLICIT" == 1 ]]; then
+    fw_args+=(--require-cublaslt)
+  fi
+  for idx in $RANKS; do
+    fw_args+=(--node "${idx}:${HOSTS[$idx]}:${FAN_RC[$idx]}:${WORK}/check_fw_rank.${idx}")
+  done
+  python3 -B "$SCRIPT_DIR/check_fw.py" "${fw_args[@]}"
+  exit $?
+fi
 
 # ---------------------------------------------------------------------------------------------------------
 # Dry-run preview
