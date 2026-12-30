@@ -861,7 +861,9 @@ void test_group2_uring_mdts_faults_and_sha256() {
             CHECK(eng.init(ecfg, std::move(sim), bufs, 1u, pad.data(), -1, orig_fd, nullptr));
             // Immediately close caller's FD — engine's dup()ed keepalive_fd_ must keep working cleanly!
             ::close(orig_fd);
-            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            for (int i = 0; i < 400 && eng.stats().keepalive_ticks == 0ULL; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
             CHECK(eng.stats().keepalive_ticks > 0ULL);
             eng.shutdown();
             (void)::unlink(ka_path.c_str());
