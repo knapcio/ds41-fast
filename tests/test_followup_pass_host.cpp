@@ -517,6 +517,9 @@ void test_adaptive_beside_answer_cap(const char* argv0) {
     CHECK(step.find("for (const auto& sl : pf_plan) engine->reqs.at(sl.request_id).prefill_wait_turns = 0;") == std::string::npos);
     const std::string common = read_all("src/engine/10_step_common.cuh");
     CHECK(common.find("|| engine->followup_shared;") != std::string::npos);
+    const std::string capi = read_all("src/engine/14_c_api.cuh");
+    CHECK(capi.find("!eng->l20_ckpt_enabled") == std::string::npos);
+    CHECK(capi.find("and DS41_L20_CKPT=0") == std::string::npos);
 }
 
 int main(int argc, char** argv) {

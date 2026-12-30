@@ -42,12 +42,16 @@ namespace ds41::l20_ckpt {
 inline constexpr int32_t kEncLayers = ds41::kNumEncoderLayers;
 inline constexpr int32_t kGranule = ds41::prefix_resume::kGranule;            // whole pages, even
 inline constexpr int32_t kTrapRows = ds41::prefix_resume::kCedExactTrapRows;  // 2541
-inline constexpr int32_t kDefaultStep = 2048;
-inline constexpr int32_t kMaxBoundaries = 8;
-// Boundaries reach at most this far below the prompt end: with the default step there are two or three.
-// Memory is mostly frontier rows (40 KB each), and a divergence further back gains less over
-// DS41_PREFIX_RESUME.
-inline constexpr int32_t kMaxReach = kDefaultStep + kGranule;
+inline constexpr int32_t kGeometricStep = 0;                                  // tail-dense geometric schedule
+inline constexpr int32_t kDefaultStep = kGeometricStep;
+inline constexpr int32_t kMaxBoundaries = 8;                                  // per-capture limit (sizes L20Capture::layers)
+// Boundaries reach at most this far below the prompt end: with the geometric default a single prompt
+// captures up to six (at offsets 0, 128, 256, 512, 1024, 2048 from newest), taking up to 15 MiB of
+// windows on each node. Memory is mostly frontier rows (40 KB each), and a divergence further back
+// gains less over DS41_PREFIX_RESUME.
+inline constexpr int32_t kMaxReach = 2048 + kGranule;
+// Distinct 128-token boundaries retained across chained turns within kMaxReach of the prompt end.
+inline constexpr int32_t kMaxStoredWindows = kMaxReach / kGranule;            // 17
 
 inline constexpr size_t kH4RowBytes = static_cast<size_t>(ds41::kHcMult) * ds41::kHiddenSize * sizeof(uint16_t);
 inline constexpr size_t kPreMixRowBytes = static_cast<size_t>(ds41::kHcMult) * sizeof(float);
@@ -69,7 +73,8 @@ inline bool requirements_in_env() noexcept {
     const char* park = std::getenv("DS41_PREFIX_PARK");
     return (!park || !*park || std::strcmp(park, "1") == 0) && ds41::prefix_resume::micro_cont_enabled_from_env();
 }
-// DS41_L20_CKPT_STEP: distance of the boundaries, 128..8192, rounded down to a multiple of 128.
+// DS41_L20_CKPT_STEP: 0 (default) = geometric tail-dense schedule; otherwise fixed distance 128..8192,
+// rounded down to a multiple of 128.
 inline int32_t step_from_env() noexcept {
     const char* e = std::getenv("DS41_L20_CKPT_STEP");
     if (!e || !*e) return kDefaultStep;
@@ -86,8 +91,8 @@ inline uint64_t budget_from_env() noexcept {
 }
 
 // Startup agreement: ranks with another setting or format refuse to start. 0 when off.
-// Version 2: a refused resume empties the store on every rank.
-inline constexpr uint64_t kFormatVersion = 2; // layout, capture rule and resume protocol
+// Version 3: geometric tail-dense default boundary schedule (step == 0).
+inline constexpr uint64_t kFormatVersion = 3; // layout, capture rule and resume protocol
 inline constexpr uint64_t startup_tag(bool enabled, int32_t step, uint64_t budget) noexcept {
     return !enabled ? 0ULL
                     : (0x4C3230ULL << 40) | (kFormatVersion << 32) |
@@ -95,14 +100,27 @@ inline constexpr uint64_t startup_tag(bool enabled, int32_t step, uint64_t budge
 }
 
 // Boundaries of a prompt of `prompt_len` tokens, newest first. The first is the last page boundary below
-// the prompt end (a divergence in the final tokens costs at most 128 rows more), the others are the
-// multiples of `step` below it.
+// the prompt end (a divergence in the final tokens costs at most 128 rows more). When `step == 0`
+// (default geometric schedule), boundaries step back by {0, 128, 256, 512, 1024, 2048} from `newest`
+// down to `max(128, prompt_len - kMaxReach)` (at most 6 boundaries, reaching 2,176 tokens below the end).
+// When `step >= 128`, the remaining boundaries are multiples of `step` below `newest`.
 inline std::vector<int32_t> prompt_boundaries(int32_t prompt_len, int32_t step, int32_t max_count = kMaxBoundaries) {
     std::vector<int32_t> out;
-    if (prompt_len <= kGranule || step < kGranule || step % kGranule != 0) return out;
+    if (prompt_len <= kGranule || max_count <= 0) return out;
     const int32_t lowest = std::max(kGranule, prompt_len - kMaxReach);
     const int32_t newest = (prompt_len - 1) / kGranule * kGranule;
     if (newest < lowest) return out;
+    if (step == kGeometricStep) {
+        static constexpr int32_t kGeomOffsets[] = {0, 128, 256, 512, 1024, 2048};
+        for (const int32_t off : kGeomOffsets) {
+            if (static_cast<int32_t>(out.size()) >= max_count) break;
+            const int32_t c = newest - off;
+            if (c < lowest) break;
+            out.push_back(c);
+        }
+        return out;
+    }
+    if (step < kGranule || step % kGranule != 0) return out;
     out.push_back(newest);
     for (int32_t c = (newest - 1) / step * step; c >= lowest && static_cast<int32_t>(out.size()) < max_count; c -= step) {
         out.push_back(c);
@@ -543,7 +561,8 @@ private:
         std::sort(e.windows.begin(), e.windows.end(), [](const Window& a, const Window& b) { return a.c > b.c; });
         e.windows.erase(std::unique(e.windows.begin(), e.windows.end(), [](const Window& a, const Window& b) { return a.c == b.c; }), e.windows.end());
         const int32_t end = e.parts.empty() ? 0 : e.parts.back().hi;
-        while (!e.windows.empty() && (static_cast<int32_t>(e.windows.size()) > kMaxBoundaries || end - e.windows.back().c > kMaxReach)) {
+        while (!e.windows.empty() &&
+               (static_cast<int32_t>(e.windows.size()) > kMaxStoredWindows || end - e.windows.back().c > kMaxReach)) {
             e.windows.pop_back();
         }
         const int32_t lo = e.windows.empty() ? end - kMaxReach - kTrapRows : frontier_start(e.windows.back().c, 0);

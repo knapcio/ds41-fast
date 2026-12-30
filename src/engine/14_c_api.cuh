@@ -1345,12 +1345,17 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 eng->l20_ckpt_enabled = eng->prefix_micro_cont_enabled && eng->tp4_runtime.l20_ckpt_active();
                 if (cfg->rank == 0 && eng->l20_ckpt_enabled) {
                     const auto& st = eng->tp4_runtime.l20_ckpt_store();
-                    std::fprintf(stderr, "[ds41_engine] rank=0 DS41_L20_CKPT=1 (step %d, %llu MiB per rank)\n", st.step(),
-                                 static_cast<unsigned long long>(st.capacity() >> 20));
+                    if (st.step() == ds41::l20_ckpt::kGeometricStep) {
+                        std::fprintf(stderr, "[ds41_engine] rank=0 DS41_L20_CKPT=1 (geometric, %llu MiB per rank)\n",
+                                     static_cast<unsigned long long>(st.capacity() >> 20));
+                    } else {
+                        std::fprintf(stderr, "[ds41_engine] rank=0 DS41_L20_CKPT=1 (step %d, %llu MiB per rank)\n", st.step(),
+                                     static_cast<unsigned long long>(st.capacity() >> 20));
+                    }
                 }
-                // A batch takes no Layer-20 checkpoint, so the two do not go together.
+                // Packed multi-slot passes skip new Layer-20 capture while preserving inherited checkpoints.
                 eng->followup_shared = ds41::followup_pass::enabled_from_env() && eng->prefix_micro_cont_enabled &&
-                    eng->batch_prefill_enabled && eng->batch_invariant_exact && !eng->l20_ckpt_enabled;
+                    eng->batch_prefill_enabled && eng->batch_invariant_exact;
                 eng->followup_max_rows = ds41::followup_pass::max_rows_from_env();
                 eng->tp4_runtime.set_followup_shared(eng->followup_shared);
                 if (cfg->rank == 0 && eng->followup_shared) {
@@ -1358,7 +1363,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                                  ds41::followup_pass::kMaxChats, eng->followup_max_rows);
                 } else if (!eng->followup_shared && ds41::followup_pass::enabled_from_env()) {
                     std::fprintf(stderr, "[ds41_engine] rank=%u WARNING: DS41_FOLLOWUP_SHARED=1 is ignored: it needs DS41_PREFIX_MICRO_CONT=1 "
-                                 "and what that needs, batches of short prompts and DS41_L20_CKPT=0\n", cfg->rank);
+                                 "and what that needs, and batches of short prompts\n", cfg->rank);
                 }
                 // Most follow-ups of a chat are short continuations: without them the capture would cost and not pay.
                 // A warning only if somebody asked for it, else one plain line.

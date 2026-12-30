@@ -183,7 +183,7 @@ std::vector<Row> table() {
         {"DS41_FOLLOWUP_SHARED", "0", kOptIn, [] { return b(ds41::followup_pass::enabled_from_env()); }},
         {"DS41_FOLLOWUP_SHARED_ROWS", "2048", kValue, [] { return n(ds41::followup_pass::max_rows_from_env()); }},
         {"DS41_L20_CKPT", "0", kOptIn, [] { return b(ds41::l20_ckpt::enabled_from_env()); }},
-        {"DS41_L20_CKPT_STEP", "2048", kValue, [] { return n(ds41::l20_ckpt::step_from_env()); }},
+        {"DS41_L20_CKPT_STEP", "0", kValue, [] { return n(ds41::l20_ckpt::step_from_env()); }},
         {"DS41_L20_CKPT_MIB", "512", kValue, [] { return n(static_cast<long long>(ds41::l20_ckpt::budget_from_env() >> 20)); }},
         {"DS41_PREFIX_CANCEL_PARK", "1", kOn, [] { return b(ds41::prefix_cancel_park::enabled_from_env()); }},
         {"DS41_PREFIX_XMODAL", "1", kOn, [] { return b(ds41::prefix_image::enabled_from_env()); }},
