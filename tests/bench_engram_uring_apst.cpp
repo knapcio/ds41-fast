@@ -1,8 +1,8 @@
 // ============================================================================
-// tests/bench_engram_uring_apst.cpp — Live spark-01 NVMe Engram io_uring
+// tests/bench_engram_uring_apst.cpp — Live GB10 NVMe Engram io_uring
 //                                     READ_FIXED & bg-APST=7ms Benchmark
 //
-// Benchmarks on spark-01's real NVMe SSD (Samsung MZALC4T0HBL1-00B07) against
+// Benchmarks on a DGX Spark NVMe SSD (Samsung MZALC4T0HBL1-00B07) against
 // the real 95 GB DeepSeek-V4.1-Flash-1214 shard:
 //   /path/to/models/DeepSeek-V4.1-Flash-1214/model-00047-of-00048.safetensors
 //
@@ -16,7 +16,7 @@
 //      different page every tick (DS41_ENGRAM_KEEPALIVE_ROTATE). If the page 0 arm is slower than the
 //      rotating one after a long gap, the drive answered the keepalive from its cache.
 //
-// Build on spark-01 (ZERO liburing-dev dependency):
+// Build on DGX Spark (ZERO liburing-dev dependency):
 //   g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -Iinclude tests/bench_engram_uring_apst.cpp -o build/bench_engram_uring_apst
 // ============================================================================
 

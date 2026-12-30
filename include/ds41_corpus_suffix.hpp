@@ -1,6 +1,6 @@
 #pragma once
 // ============================================================================
-// include/ds41_corpus_suffix.hpp — 
+// include/ds41_corpus_suffix.hpp —
 //   Grace-CPU Read-Only Global `<think>` + Code Corpus Suffix Tree
 //   (`Arctic` SuffixDecoding, < 15 us CPU, < 2 MiB RAM, 100% BINV=1, 0-ULP)
 //

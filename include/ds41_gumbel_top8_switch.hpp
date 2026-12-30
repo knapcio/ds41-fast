@@ -792,7 +792,7 @@ DS41_GT8_HD void compute_top8_fork_probs(
 
 // Compact 48-byte per-(j, b) DSpark Top-8/Top-16 output record (host + device POD).
 // Transferred ONLY in the single final D2H (never on the RoCE wire; wire stays <= 112 B/rank!).
-// Wave 1 / 
+// Wave 1 /
 //   - When T > 0 (Shared-Gumbel): `p_top1 = pi_primary`, `p_top2 = pi_alt`, `p_top3 = pi_alt2`
 //     (Gumbel-realized / Bayes Top-16 posteriors with exact unseen tail LSE), `pad` bit 0
 //     (`kFlagGumbelPosterior`) set, and `reserved` encodes FP32 `alt_score_gap`!

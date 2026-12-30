@@ -299,12 +299,80 @@ fn default_lib_path() -> &'static str {
     path
 }
 
-fn parse_cli_args(args: &[String]) -> Result<CliConfig, String> {
-    let slots = std::env::var_os("DS41_MAX_SLOTS");
-    parse_cli_with_slots(args, slots.as_ref().map(|s| s.to_string_lossy()).as_deref())
+#[derive(Debug, PartialEq)]
+enum CliParseOutcome {
+    Run(Box<CliConfig>),
+    Help,
+    Version,
 }
 
+fn cli_usage_text() -> &'static str {
+    concat!(
+        "Usage: ds41-serve [OPTIONS]\n\n",
+        "Native OpenAI/Anthropic-compatible HTTP frontend for libds41_fast.so.\n",
+        "For multi-node deployments, prefer scripts/cluster_start.sh.\n\n",
+        "Options:\n",
+        "  --lib PATH                Path to libds41_fast.{so,dylib} (default: ../build/libds41_mock.{so,dylib})\n",
+        "  --bind HOST:PORT          Rank-0 HTTP bind address (default: 127.0.0.1:18899; loopback only unless --allow-remote-bind)\n",
+        "  --allow-remote-bind       Allow binding HTTP on a non-loopback address\n",
+        "  --rank N                  TP rank index in 0..world_size-1 (default: 0)\n",
+        "  --world-size N            TP world size, 1..4 (default: 4)\n",
+        "  --worker                  Run as worker rank (no HTTP listener; implied when --rank > 0)\n",
+        "  --pack PATH               Path to rank<r>.ds41 model pack\n",
+        "  --tokenizer PATH          Path to checkpoint tokenizer.json (required on rank 0)\n",
+        "  --peers LIST              Comma-separated rank IPv4:port peers\n",
+        "  --verbs LIST              Comma-separated RDMA <ib_dev>:<gid_idx> devices\n",
+        "  --max-slots N             Resident slot count 1..128 (default: 64; overrides DS41_MAX_SLOTS)\n",
+        "  --model-name NAME         Override served model ID (default: deepseek-v4.1-flash-1214)\n",
+        "  --vision / --no-vision    Enable or disable native 1214 Vision (default: --vision)\n",
+        "  --vision-pack PATH        External vision_1214.ds41 override on rank 0\n",
+        "  --glp PATH                Opt-in Weightless GLP GGUF v3 vector file\n",
+        "  --glp-alpha FLOAT         Optional GLP steering alpha in 0.0..=8.0 (requires --glp)\n",
+        "  --glp-dual-model          Serve both stock and GLP-steered models (requires --glp)\n",
+        "  --glp-model-name NAME     Model ID for GLP model (implies --glp-dual-model)\n",
+        "  --allow-scaffold          Permit serving with a mock/scaffold library (tests only)\n",
+        "  -h, --help                Show this help text and exit\n",
+        "  -V, --version             Show version and C ABI revision and exit\n\n",
+        "Direct ds41-serve defaults differ from scripts/cluster_start.sh defaults\n",
+        "(e.g. direct DS41_KV_TOKENS=2097152, DS41_MIN_FREE_MIB=8192; see docs/running.md).\n",
+    )
+}
+
+fn cli_version_text() -> String {
+    format!(
+        "ds41-serve {} (c-abi {})",
+        env!("CARGO_PKG_VERSION"),
+        ffi::DS41_ABI_VERSION
+    )
+}
+
+fn parse_cli_outcome(args: &[String]) -> Result<CliParseOutcome, String> {
+    let slots = std::env::var_os("DS41_MAX_SLOTS");
+    parse_cli_outcome_with_slots(args, slots.as_ref().map(|s| s.to_string_lossy()).as_deref())
+}
+
+#[cfg(test)]
+fn parse_cli_args(args: &[String]) -> Result<CliConfig, String> {
+    match parse_cli_outcome(args)? {
+        CliParseOutcome::Run(cfg) => Ok(*cfg),
+        CliParseOutcome::Help => Err("help requested".to_string()),
+        CliParseOutcome::Version => Err("version requested".to_string()),
+    }
+}
+
+#[cfg(test)]
 fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliConfig, String> {
+    match parse_cli_outcome_with_slots(args, env_slots)? {
+        CliParseOutcome::Run(cfg) => Ok(*cfg),
+        CliParseOutcome::Help => Err("help requested".to_string()),
+        CliParseOutcome::Version => Err("version requested".to_string()),
+    }
+}
+
+fn parse_cli_outcome_with_slots(
+    args: &[String],
+    env_slots: Option<&str>,
+) -> Result<CliParseOutcome, String> {
     let mut cli_slots = None;
     let mut seen_vision = false;
     let mut seen_no_vision = false;
@@ -334,6 +402,12 @@ fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliC
     let mut i = 1usize;
     while i < args.len() {
         let arg = args[i].as_str();
+        if arg == "--help" || arg == "-h" {
+            return Ok(CliParseOutcome::Help);
+        }
+        if arg == "--version" || arg == "-V" {
+            return Ok(CliParseOutcome::Version);
+        }
         if arg == "--worker" {
             cfg.worker = true;
             i += 1;
@@ -518,7 +592,7 @@ fn parse_cli_with_slots(args: &[String], env_slots: Option<&str>) -> Result<CliC
             ));
         }
     }
-    Ok(cfg)
+    Ok(CliParseOutcome::Run(Box::new(cfg)))
 }
 
 // ============================================================================
@@ -9371,8 +9445,16 @@ mod usage;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let cli = match parse_cli_args(&args) {
-        Ok(c) => c,
+    let cli = match parse_cli_outcome(&args) {
+        Ok(CliParseOutcome::Run(c)) => *c,
+        Ok(CliParseOutcome::Help) => {
+            print!("{}", cli_usage_text());
+            return;
+        }
+        Ok(CliParseOutcome::Version) => {
+            println!("{}", cli_version_text());
+            return;
+        }
         Err(err) => {
             eprintln!("ds41-serve: {err}");
             std::process::exit(2);
@@ -10717,6 +10799,41 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             .map(|s| s.to_string())
             .collect();
         assert!(parse_cli_args(&bad_args).is_err());
+    }
+
+    #[test]
+    fn cli_help_and_version_exit_cleanly_without_loading_library() {
+        for flag in ["--help", "-h"] {
+            let args = ["ds41-serve", flag].map(String::from);
+            assert_eq!(parse_cli_outcome(&args), Ok(CliParseOutcome::Help));
+        }
+        for flag in ["--version", "-V"] {
+            let args = ["ds41-serve", flag].map(String::from);
+            assert_eq!(parse_cli_outcome(&args), Ok(CliParseOutcome::Version));
+        }
+        assert!(cli_usage_text().contains("--tokenizer"));
+        assert!(cli_usage_text().contains("--max-slots"));
+        assert!(cli_version_text().contains("ds41-serve "));
+        assert!(cli_version_text().contains("c-abi "));
+        let launcher = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/cluster_start.sh");
+        if let Ok(script) = std::fs::read_to_string(&launcher) {
+            if let Some(ver) = script
+                .lines()
+                .find_map(|l| l.strip_prefix("VERSION=\"v").and_then(|r| r.strip_suffix('"')))
+            {
+                assert_eq!(
+                    env!("CARGO_PKG_VERSION"),
+                    ver,
+                    "front/Cargo.toml version must match VERSION in scripts/cluster_start.sh"
+                );
+            }
+        }
+        // Value of a flag taking an argument must not trigger help.
+        let val_args = ["ds41-serve", "--pack", "/tmp/--help"].map(String::from);
+        match parse_cli_outcome(&val_args) {
+            Ok(CliParseOutcome::Run(cfg)) => assert_eq!(cfg.pack_path.as_deref(), Some("/tmp/--help")),
+            other => panic!("expected Run with pack path, got {other:?}"),
+        }
     }
 
     #[test]
@@ -16168,15 +16285,14 @@ sys.stdout.buffer.write(out.tobytes())
             <｜DSML｜ invoke name=\"status\">\n\
             </｜DSML｜ invoke>\n\
             </｜DSML｜ calls>";
-        let enc = generated(&raw_output.to_string());
+        let enc = generated(raw_output);
         let ids = tok.encode_prompt(&enc);
         assert!(ids.len() > 20);
 
         let make_chunks = |ids: &[i32]| -> Vec<(Vec<i32>, Option<u8>)> {
             let mut chunks = Vec::new();
-            for (i, chunk) in ids.chunks(2).enumerate() {
-                let is_last = (i + 1) * 2 >= ids.len();
-                chunks.push((chunk.to_vec(), if is_last { None } else { None }));
+            for chunk in ids.chunks(2) {
+                chunks.push((chunk.to_vec(), None));
             }
             chunks.push((Vec::new(), Some(1))); // explicit EOS step
             chunks
@@ -16326,7 +16442,7 @@ sys.stdout.buffer.write(out.tobytes())
             <｜DSML｜ parameter name=\"max_results\" string=\"false\">10</｜DSML｜ parameter>\n\
             </｜DSML｜ invoke>\n\
             </｜DSML｜ calls>";
-        let enc = generated(&raw_output.to_string());
+        let enc = generated(raw_output);
         let ids = tok.encode_prompt(&enc);
         let make_chunks = |ids: &[i32]| -> Vec<(Vec<i32>, Option<u8>)> {
             let mut chunks: Vec<(Vec<i32>, Option<u8>)> =
@@ -16805,7 +16921,7 @@ sys.stdout.buffer.write(out.tobytes())
         //    in BOTH streaming and non-streaming modes without triggering inside `<think>`.
         let tok = default_fallback_tokenizer();
         let raw_output = "STOP inside think</think>Hello world STOP ignored tail";
-        let enc = generated(&raw_output.to_string());
+        let enc = generated(raw_output);
         let ids = tok.encode_prompt(&enc);
         let chunks: Vec<(Vec<i32>, Option<u8>)> = ids
             .chunks(2)
@@ -16999,7 +17115,7 @@ sys.stdout.buffer.write(out.tobytes())
         // 5. Stop sequence mid-tool-call reports stop/stop_sequence (not length/max_tokens).
         let tok = default_fallback_tokenizer();
         let mid_tool = "<｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"><｜DSML｜ parameter name=\"cmd\" string=\"true\">echo 1\n\necho 2</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>";
-        let ids = tok.encode_prompt(&generated(&mid_tool.to_string()));
+        let ids = tok.encode_prompt(&generated(mid_tool));
         let single_batch = vec![(ids.clone(), Some(1u8))];
         let anth_req = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
             {\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"name\":\"bash\",\"input_schema\":{\"type\":\"object\"}}],\"stream\":true,\"stop_sequences\":[\"\\n\\n\"]}";
@@ -17014,7 +17130,7 @@ sys.stdout.buffer.write(out.tobytes())
 
         // 6. Exact completion_tokens on stop-sequence hit inside a multi-token batch.
         let tok_seq = "Hello STOP trailing";
-        let seq_ids = tok.encode_prompt(&generated(&tok_seq.to_string()));
+        let seq_ids = tok.encode_prompt(&generated(tok_seq));
         let stop_one_batch = ScriptedBackend::from_token_chunks(vec![(seq_ids.clone(), Some(1))]);
         let stop_per_tok = ScriptedBackend::from_token_chunks(
             seq_ids
@@ -17097,7 +17213,7 @@ sys.stdout.buffer.write(out.tobytes())
     }
 
     fn scripted_hello(prefix: Option<ffi::Ds41PrefixInfo>, delay: Option<Duration>) -> ScriptedBackend {
-        let ids = default_fallback_tokenizer().encode_prompt(&generated(&"Hello there".to_string()));
+        let ids = default_fallback_tokenizer().encode_prompt(&generated("Hello there"));
         let mut b = ScriptedBackend::from_token_chunks(vec![(ids, None), (Vec::new(), Some(1))]);
         b.prefix = prefix;
         b.first_delay = delay;
@@ -17298,7 +17414,7 @@ sys.stdout.buffer.write(out.tobytes())
     /// Both ways to answer a stream.
     #[test]
     fn a_chat_stream_has_a_chunk_without_choices_only_on_request() {
-        let n = default_fallback_tokenizer().encode_prompt(&generated(&"Hello there".to_string())).len() + 1; // and the end token
+        let n = default_fallback_tokenizer().encode_prompt(&generated("Hello there")).len() + 1; // and the end token
         let read = |options: &str| {
             let body = format!(r#"{{"stream":true,"max_tokens":512{options},"messages":[{{"role":"user","content":"hi"}}]}}"#);
             let mut live = Vec::new();

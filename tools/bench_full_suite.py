@@ -9,7 +9,7 @@ Usage examples:
   python3 tools/bench_full_suite.py --url http://127.0.0.1:8199 --mode full --output-json build/ds41_full.json
   python3 tools/bench_full_suite.py --url http://127.0.0.1:8199 --mode longctx --output-json build/ds41_longctx.json
   python3 tools/bench_full_suite.py --url http://127.0.0.1:8199 --mode qualify \\
-      --check-rdma-hosts spark-01,spark-02,spark-03,spark-04 --output-json build/ds41_qualify.json
+      --check-rdma-hosts node-0,node-1,node-2,node-3 --output-json build/ds41_qualify.json
 """
 
 from __future__ import annotations
@@ -1779,7 +1779,7 @@ def run_qualification_suite(
             "skipped": True,
             "counters_requested": list(rdma_counter_names),
             "total_delta": 0,
-            "detail": "Skipped (pass --check-rdma-hosts spark-01,spark-02,spark-03,spark-04 to enable)",
+            "detail": "Skipped (pass --check-rdma-hosts node-0,node-1,node-2,node-3 to enable)",
         }
 
     overall_pass = all(bool(g.get("pass")) for g in gates.values())
@@ -1930,7 +1930,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--check-rdma-hosts",
         default="",
-        help="Comma-separated SSH host list for RDMA hw_counters delta check (e.g. spark-01,spark-02,spark-03,spark-04)",
+        help="Comma-separated SSH host list for RDMA hw_counters delta check (e.g. node-0,node-1,node-2,node-3)",
     )
     p.add_argument(
         "--rdma-counters",

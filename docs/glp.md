@@ -156,7 +156,7 @@ ds41-serve --lib /path/to/libds41_fast.so \
 - **Same vector everywhere.** The launcher compares the file's SHA-256 across all four hosts. At startup the ranks exchange `StartupAgreement`, which covers the enabled state, vector file and effective alpha. Any mismatch aborts before a request is admitted.
 - **Separate caches.** Stock runs use `cache_namespace_id = 0`. Every `--glp` run, including alpha `0`, gets a non-zero ID derived from the file's SHA-256 and the alpha. Prefix and speculative caches never mix between stock and GLP runs, or between two vectors or alphas.
 
-To return to stock serving, restart all four ranks without `--glp` or `--glp-alpha`. Also clear `DS41_GLP_FILE` and `DS41_GLP_ALPHA` if you set them.
+To return to stock serving, restart all participating ranks without `--glp`, `--glp-alpha`, `--glp-dual-model`, or `--glp-model-name`. Also clear `DS41_GLP_FILE`, `DS41_GLP_ALPHA`, `DS41_GLP_DUAL_MODEL`, and `DS41_GLP_MODEL_NAME` in `cluster.conf` (or your environment) if you set them.
 
 ## Run the Tests
 

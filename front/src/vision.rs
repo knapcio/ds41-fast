@@ -1697,7 +1697,7 @@ mod tests {
         // The rejection of an unsupported type names the formats now accepted.
         let err = parse_data_image_url(&format!("data:image/gif;base64,{b64}")).unwrap_err();
         assert_eq!(err, "unsupported image media type 'image/gif' (expected image/png, image/jpeg or image/webp)");
-        assert!(parse_data_image_url(&format!("data:image/webp,notbase64")).is_err());
+        assert!(parse_data_image_url("data:image/webp,notbase64").is_err());
     }
 
     #[test]

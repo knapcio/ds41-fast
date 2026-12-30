@@ -31,7 +31,7 @@ jobs:
 
       - name: Hygiene check
         run: |
-          if git grep -nE '10\.100\.|/Users/|/home/knapcio|Spark_0[1-6]' -- ':!.github/workflows/ci.yml'; then
+          if git grep -nE '10\.100\.|/Users/|/home/[A-Za-z0-9._-]+|Spark_0[1-6]' -- ':!.github/workflows/ci.yml'; then
             echo "ERROR: private address, local path, or host alias found in tracked files"
             exit 1
           fi
@@ -63,7 +63,7 @@ jobs:
 
       - name: Run Rust frontend clippy (warnings denied)
         run: >
-          (cd front && cargo clippy --locked --
+          (cd front && cargo clippy --locked --all-targets --
           -D warnings
           -A unknown-lints
           -A clippy::too-many-arguments

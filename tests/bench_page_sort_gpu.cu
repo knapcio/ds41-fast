@@ -3,8 +3,8 @@
 // Takes --gib GiB in pages of 2 MiB and sorts them twice: in one call, and in two calls as an engine makes them, the second one
 // with 64 known pages of each kind from the first, which lie outside its own range. Then the judges, each with a kernel or
 // references of its own:
-//   sets    random sets of 128 pages inside a kind against random sets of all pages, read by the kernel of bench_memory_units_gpu.cu
-//           (agent `scales`): about 258 GB/s is pure, 252 is 3 % wrong, 234 is a plain mix
+//   sets    random sets of 128 pages inside a kind against random sets of all pages, read by `read_units`
+//           (`tests/page_sort_bench.cuh`): about 258 GB/s is pure, 252 is 3 % wrong, 234 is a plain mix
 //   equal   the two sortings against each other
 //   slow    --slow N: every page N times beside kind 1 and N times beside kind 2, in random order, medians. Its references come from
 //           a table of 24 x 64 pairs read eight times, not from the sorting

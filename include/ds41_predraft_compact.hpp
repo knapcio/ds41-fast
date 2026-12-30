@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_predraft_compact.hpp — 
+// include/ds41_predraft_compact.hpp —
 //   Level-1 Exact Whole-Slot DSpark Compaction (`DS41_DSPARK_SLOT_COMPACT=1`)
 //   & Level-3 Opt-In Short-Block Multi-User Proposal (`DS41_DSPARK_C16_BLK=0|2|3`)
 //

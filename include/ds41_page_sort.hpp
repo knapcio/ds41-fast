@@ -32,9 +32,8 @@
 // With `known` pages of an earlier call there is no step 2, and the kinds get the same numbers as there.
 //
 // PageSorter has no CUDA in it, `make test-page-sort-host` runs it on simulated memory.
-// `make bench-page-sort-gpu` compares it with a slow measurement on a GB10.
-//
-// Found by agent `scales` in tests/bench_memory_units_gpu.cu, the slow way.
+// `make bench-page-sort-gpu` compares it with a slow measurement and the independent `read_units`
+// bandwidth check (`tests/page_sort_bench.cuh`) on a GB10.
 // ============================================================================
 
 #include <algorithm>

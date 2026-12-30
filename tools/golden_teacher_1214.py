@@ -46,10 +46,20 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-import numpy as np
-import torch
-import torch.nn.functional as F
-from safetensors import safe_open
+_MISSING_DEP_ERROR: Optional[ImportError] = None
+try:
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+    from safetensors import safe_open
+except ImportError as _dep_exc:
+    _MISSING_DEP_ERROR = _dep_exc
+    np = None  # type: ignore[assignment]
+    torch = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+    safe_open = None  # type: ignore[assignment]
+
+_INFERENCE_MODE = torch.inference_mode() if torch is not None else (lambda fn: fn)
 
 
 # ============================================================================
@@ -365,10 +375,12 @@ def act_quant_dequant_fp8(x: torch.Tensor, block_size: int = 32, inplace: bool =
 def fp4_quant_dequant(
     x: torch.Tensor,
     block_size: int = 32,
-    scale_dtype: torch.dtype = torch.float8_e8m0fnu,
+    scale_dtype: Optional[torch.dtype] = None,
     inplace: bool = False,
 ) -> torch.Tensor:
     """Exact block-wise FP4 E2M1 quant-dequant matching inference/kernel.py:fp4_act_quant."""
+    if scale_dtype is None:
+        scale_dtype = torch.float8_e8m0fnu
     orig_shape = x.shape
     orig_dtype = x.dtype
     xf = x.float().reshape(-1, orig_shape[-1] // block_size, block_size)
@@ -403,8 +415,10 @@ def fp4_quant_dequant(
     return y
 
 
-def dequant_fp8_block32(weight_fp8: torch.Tensor, scale_e8m0: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+def dequant_fp8_block32(weight_fp8: torch.Tensor, scale_e8m0: torch.Tensor, out_dtype: Optional[torch.dtype] = None) -> torch.Tensor:
     """Dequantize [Out, In] FP8 E4M3 with [Out//32, In//32] UE8M0 scales."""
+    if out_dtype is None:
+        out_dtype = torch.bfloat16
     o, k = weight_fp8.shape
     bo, bk = scale_e8m0.shape
     ob = o // bo
@@ -413,8 +427,10 @@ def dequant_fp8_block32(weight_fp8: torch.Tensor, scale_e8m0: torch.Tensor, out_
     return w.reshape(o, k).to(out_dtype)
 
 
-def dequant_mxfp4_row32(weight_i8: torch.Tensor, scale_e8m0: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+def dequant_mxfp4_row32(weight_i8: torch.Tensor, scale_e8m0: torch.Tensor, out_dtype: Optional[torch.dtype] = None) -> torch.Tensor:
     """Dequantize [Out, In//2] packed MXFP4 E2M1 int8 with [Out, In//32] UE8M0 scales."""
+    if out_dtype is None:
+        out_dtype = torch.bfloat16
     o, half_k = weight_i8.shape
     k = half_k * 2
     u8 = weight_i8.view(torch.uint8)
@@ -1530,7 +1546,7 @@ class OutOfCore1214Teacher:
         idx_np = indices.view(bsz, seqlen, self.cfg.num_experts_per_tok).cpu().numpy().astype(np.int16)
         return y.to(x.dtype).view(bsz, seqlen, dim), idx_np, coarse_8, len(uniq_experts)
 
-    @torch.inference_mode()
+    @_INFERENCE_MODE
     def forward_batch(
         self,
         input_ids: torch.Tensor,                     # [B, S] int64
@@ -1878,9 +1894,20 @@ def _import_trace_module():
     """Import TraceWriter & build_anchor_record_from_teacher from train/eagle3/extract_teacher_traces.py."""
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     eagle_dir = os.path.join(repo_root, "train", "eagle3")
+    trace_mod = os.path.join(eagle_dir, "extract_teacher_traces.py")
+    if not os.path.isfile(trace_mod):
+        raise SystemExit(
+            "error: --mode capture-traces requires train/eagle3/extract_teacher_traces.py, "
+            "which is not bundled in this repository. Use --mode profile-routing or --mode golden-forward."
+        )
     if eagle_dir not in sys.path:
         sys.path.insert(0, eagle_dir)
-    import extract_teacher_traces as ett
+    try:
+        import extract_teacher_traces as ett
+    except ImportError as exc:
+        raise SystemExit(
+            f"error: --mode capture-traces could not import extract_teacher_traces from {eagle_dir}: {exc}"
+        ) from exc
     return ett
 
 
@@ -2106,6 +2133,17 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     args = parse_args(argv)
+    if args.mode == "capture-traces":
+        if not args.trace_out or not args.trace_out.strip():
+            raise SystemExit("error: --trace-out must be a non-empty file path for --mode capture-traces")
+        if args.rollout_steps < 1 or args.top_k < 1 or args.seq_len < 2:
+            raise SystemExit("error: --rollout-steps >= 1, --top-k >= 1, and --seq-len >= 2 are required for --mode capture-traces")
+        # Fail fast before loading the checkpoint if the optional trace writer is absent.
+        _import_trace_module()
+    if _MISSING_DEP_ERROR is not None:
+        raise SystemExit(
+            f"error: tools/golden_teacher_1214.py requires numpy, torch, and safetensors ({_MISSING_DEP_ERROR})"
+        )
     cfg = Config1214.from_model_dir(args.model_dir)
     m_vals = tuple(int(x.strip()) for x in args.m_values.split(",") if x.strip())
     json_out = args.json_out or None

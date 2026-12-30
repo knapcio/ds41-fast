@@ -1,7 +1,7 @@
 """±5% simulator calibration gate across 12 measured anchors.
 
 Covers both low-level GPU step timings (M=1, 6, 16, 32, 48, 64 from TRANSPORT-RUNTIME.md)
-and end-to-end throughput on spark-01..spark-04 (C1 chat/code/SpeedBench, C8/C16 from stage0/RESULT.md).
+and end-to-end throughput on 4x DGX Spark (C1 chat/code/SpeedBench, C8/C16 from stage0/RESULT.md).
 """
 
 from dataclasses import dataclass

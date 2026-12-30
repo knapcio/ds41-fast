@@ -1,7 +1,7 @@
 #pragma once
 
 // ============================================================================
-// include/ds41_res16_adapter.hpp — 
+// include/ds41_res16_adapter.hpp —
 //   Frozen-DSpark Residual Logit Calibrator (`DS41R16A` v1 + `DS41R16B` v2 FiLM)
 //   + Unbiased Global 4-Rank Live Trace Format (`DS41TRC2`)
 //

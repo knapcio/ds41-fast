@@ -20,7 +20,7 @@
 //        - Coalesced `uint16_t` `st.global.L2::evict_first` SwiGLU+MXFP8 stores.
 //        - Maps directly onto existing 128-row CSR tiles (`TILE_SPLIT=2`) with
 //          zero extra tile-builder launch and zero extra buffers!
-//        - Silicon-proven on spark-01 (cold-L2 64 MiB flush, M=16384):
+//        - Silicon-proven on GB10 (cold-L2 64 MiB flush, M=16384):
 //            Zipf Raw:      12.03 -> 10.81 ms/L (-1.21 ms/L vs p16a, -1.40 vs a4_opt)
 //            Zipf HybridM1: 10.98 -> 10.23 ms/L (-0.75..-0.91 ms/L vs p16a, 113.4 TF)
 //            Unif Raw:      10.85 ->  9.69 ms/L (-1.16 ms/L vs p16a, 119.7 TF)
@@ -37,7 +37,7 @@
 //          DIRECT_TX_MODE=0/1/2 (CDFP-16!), INPLACE_DST, DISCARD_L2_ACC,
 //          shared_in_band, shared_out, expert_ends, tok_sub_offset, c4_trim_off,
 //          and Hybrid Mode-1/2/3/Raw `s2` scales.
-//        - Silicon-proven on spark-01: beats `p16b<128>` by -0.21..-0.44 ms/L
+//        - Silicon-proven on GB10: beats `p16b<128>` by -0.21..-0.44 ms/L
 //          (Zipf) and -0.30..-0.89 ms/L (Uniform) on contiguous stacked W2, and
 //          ties `p16b<128>` within -0.05..+0.20 ms/L on non-contiguous per-expert
 //          weights (where p16b already runs at 95% of GB10 LPDDR5X peak).

@@ -3723,7 +3723,7 @@ struct StochasticSamExtension {
 };
 
 // ============================================================================
-// Pass 15B / 
+// Pass 15B /
 //   Batch-Size Confidence Threshold Schedule (default uniform `0.10f`, overrideable
 //   via `DS41_CONF_SCHED`, e.g. "conf:0.1/4:0.25/8:0.1").
 //

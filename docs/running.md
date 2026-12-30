@@ -37,24 +37,24 @@ This guide builds the CUDA library and Rust frontend once, packs the model, and 
 
 ## Upgrading from an earlier version
 
-**No repacking is needed.** Keep your existing packs and Engram tables. Only `ds41-serve` and `libds41_fast.so` change.
+**No repacking is needed.** Keep your existing packs and Engram tables. Update `ds41-serve`, `libds41_fast.so`, and the launcher `scripts/` directory together.
 
 **v0.21.0 has startup protocol revision 30, v0.20.4 has 29, v0.20.3 has 28; v0.20.1 and v0.20.2 have 27.** Upgrade all ranks together: the launcher checks binary hashes across all nodes.
 
 **Always update both files together, on every node.** Since v0.20.0 the server and the library refuse to run with one of v0.19.0 or older, those of v0.20.4 and v0.21.0 with any older one. Two versions with the same number of the C interface, such as v0.18.0 and v0.19.0, can start together, and nothing says that they do not match. The launcher only compares each file across the nodes.
 
 1. Stop the cluster: `scripts/cluster_stop.sh --config cluster.conf`
-2. Check out the new release and run the [build step](#1-build-on-gb10) on rank 0 (four Sparks in a ring: rebuild with `SPARKNET_DIR`, see the [ring guide](switchless-ring.md#build)).
-3. Copy both files to the workers and relaunch:
+2. Check out the new release (refreshing the whole `scripts/` directory) and run the [build step](#1-build-on-gb10) on rank 0 (four Sparks in a ring: rebuild with `SPARKNET_DIR`, see the [ring guide](switchless-ring.md#build)).
+3. Copy `ds41-serve` and `libds41_fast.so` to the configured `DS41_SERVE_BIN` and `DS41_LIB` paths on every worker (default `~/ds41-run/`), then relaunch:
 
 ```bash
-for host in spark-02 spark-03 spark-04; do   # your workers: all hosts but rank 0
+for host in spark-02 spark-03 spark-04; do   # your workers: all hosts except rank 0
   rsync -a "$HOME/ds41-run/"{ds41-serve,libds41_fast.so} "$host:ds41-run/"
 done
 scripts/cluster_start.sh --config cluster.conf
 ```
 
-**Launcher scripts:** update the whole `scripts/` directory. `cluster_4x_start.sh`, `cluster_4x_stop.sh`, `cluster_3x_start.sh` and `cluster_3x_stop.sh` still work and call `cluster_start.sh` and `cluster_stop.sh`. The first start after the update reads both Engram tables of each node once to check them ([`DS41_VERIFY_ENGRAM`](tuning.md#1-operational-settings-scriptsclusterconfexample)).
+**Launcher scripts:** always refresh the whole `scripts/` directory before restarting. `cluster_4x_start.sh`, `cluster_4x_stop.sh`, `cluster_3x_start.sh` and `cluster_3x_stop.sh` still work and call `cluster_start.sh` and `cluster_stop.sh`. The first start after the update reads both Engram tables of each node once to check them ([`DS41_VERIFY_ENGRAM`](tuning.md#1-operational-settings-scriptsclusterconfexample)).
 
 Native Vision (on by default since v0.10.1) binds the 266 vision tensors zero-copy from the `rank0.ds41` you already have; no repacking is needed. When upgrading from v0.10.0 to v0.10.1, update the launcher and `ds41-serve` together on all nodes (`libds41_fast.so` is unchanged).
 
@@ -294,7 +294,7 @@ Both the C++/Rust engine and the cluster launcher (`scripts/cluster_start.sh`) e
 - `DS41_PREFILL_SLICE_ADAPTIVE=1` lets running streams decode between the layers of a long prefill (and enables `DS41_STREAM_PACE=1` unless overridden).
 - `DS41_C1_TREE_COST_V2=1`, `DS41_C1_DUAL_CONF_CUTOFF=1` and `DS41_GRAPH_NODE_PRIO=0` match the measured setup; see [tuning.md](tuning.md).
 
-The default flags also run on the CUDA 13.0 build, without the PTX 9.x kernels and without a warning, so check the build before comparing numbers. [tuning.md](tuning.md) describes each flag.
+The default flags also run on the CUDA 13.0 build without the PTX 9.x kernels (fallback kernels switch silently, though `scripts/cluster_start.sh` prints a compatibility warning if `DS41_LIB` or `DS41_CUDA_LIB_DIR` contains a CUDA 13.0 path marker), so check the build before comparing numbers. [tuning.md](tuning.md) describes each flag.
 
 ## Vision and opt-in features
 
@@ -360,10 +360,10 @@ Prefix resume is the part of caching that handles a prompt which diverges from a
 
 A cached prefix is reused only where every recomputed row runs in the same kernel class as in a cold prefill:
 
-- **The identical prompt again** reuses the checkpoint at the end of that prompt. Nothing is recomputed.
-- **A text turn of 1 to 1,024 new tokens** continues from its checkpoint (`DS41_PREFIX_MICRO_CONT`, on by default since v0.13.0, with three nodes since v0.20.0), also when the cold run's final chunk has at most 1,024 rows. Its rows run in the kernel class of the cold chunk that covers them.
+- **The identical prompt again** reuses the checkpoint at the end of that prompt. Nothing is recomputed. Requests that finish immediately after prefill (for example `max_tokens=1`, immediate EOS, or a grammar stop on token 1) also certify their zero-copy resident prompt-end checkpoint for exact hits and follow-up continuations.
+- **A text turn of 1 to 1,024 new tokens** continues from its checkpoint (`DS41_PREFIX_MICRO_CONT`, on by default since v0.13.0, with three nodes since v0.20.0), also when the cold run's final chunk has at most 1,024 rows or when the prior turn was prefilled inside a packed multi-request text batch (`<= 2,048` rows). Its rows run in the kernel class of the cold chunk that covers them.
 - **A thinking chat without tools** leaves the cached prompt at its last token, because `<think>` becomes `</think>`. It continues from right before that token (`DS41_PRE_THINK_CKPT`, on by default except with three nodes). The new tokens follow the rules above and below.
-- **A longer continuation after a checkpoint** needs at least 1,025 rows in every chunk (`DS41_PREFIX_CLASS_MIN_M`, 4,096 before v0.12.0). The cold run's final chunk must be in the same class, and so must the chunks that wrote the cached rows below the hit.
+- **A longer continuation after a checkpoint** needs at least 1,025 rows in every chunk (`DS41_PREFIX_CLASS_MIN_M`, 4,096 before v0.12.0). When micro-continuations are enabled on a text prompt whose cold final chunk has at most 1,024 rows, the lead-in chunk aligns to the cold chunk boundary so the tail still runs in the exact cold final chunk class instead of falling back to prefix resume. The chunks that wrote the cached rows below the hit must match that class as well.
 - **A text prompt that leaves the cached one in its last 2,176 tokens** can continue from a layer-20 checkpoint below that point (`DS41_L20_CKPT=1`, off by default). The rows below it run layers 20 to 39 again in the prefill kernel class, and the rows after it follow the two rules above.
 - **Anything else**, for example a short follow-up turn in a prompt with images, goes to prefix resume (at least about 5.1K rows recomputed) or to a cold prefill. Prefix resume needs `DS41_BATCH_INVARIANT_EXACT=1` (default); with `0`, short follow-up turns are prefilled cold.
 
@@ -484,8 +484,10 @@ Prompts are byte-identical, control tokens included, to the official DeepSeek-V4
 
 The server runs up to `DS41_MAX_SLOTS` (at most 64) requests at once; slots above 64 hold parked conversations for prefix reuse. One more running request gets HTTP 503 (`engine busy or admission rejected`), or 529 on `/v1/messages`, and the client has to try again. With a waiting list it waits for a free slot instead:
 
+Add `DS41_WAITLIST=64` inside your existing `DS41_ENV=(...)` array in `cluster.conf` (only rank 0 uses it; keep existing entries such as `DS41_ENGRAM_CACHE_MIB=384` on 1–2 Sparks or `DS41_ROCE_QP_TIMEOUT=14` / `DS41_SPARKNET_MAP=...` on 4 Sparks rather than adding a second `DS41_ENV=(...)` line). If `cluster.conf` does not define `DS41_ENV` yet, add:
+
 ```bash
-DS41_ENV=(... DS41_WAITLIST=64)   # in cluster.conf; only the first Spark uses it
+DS41_ENV=(DS41_WAITLIST=64)
 ```
 
 | Setting | Default | Meaning |

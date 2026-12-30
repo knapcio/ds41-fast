@@ -230,11 +230,11 @@ def run_all_studies() -> Dict[str, object]:
         "verdict": "KEEP" if ram_vote["admit_prefill_shared_replica"] else "KILL",
     })
 
-    # 9. Round-2 Live GB10 Silicon Kill-Gates (spark-01 & spark-02 measured receipts)
+    # 9. Round-2 Live GB10 Silicon Kill-Gates (GB10 & 200G RoCE measured receipts)
     rc = LiveGB10Receipts()
     studies.append({
         "feature": "blackwell_sm121a_mxfp8_fp4_moe",
-        "metric": "M=2048 1-layer MoE latency (ms, live spark-01 vs cuBLAS BF16)",
+        "metric": "M=2048 1-layer MoE latency (ms, live GB10 vs cuBLAS BF16)",
         "baseline": 20.94,
         "candidate": rc.prefill_moe_m2048_ms,
         "delta_pct": round((rc.prefill_moe_m2048_ms - 20.94) / 20.94 * 100.0, 2),
@@ -275,7 +275,7 @@ def run_all_studies() -> Dict[str, object]:
     s_v1_512k = predict_step_ms(hw, model, StepConfig(rows=6, concurrency=1, skew=0.64, ctx_tokens=512000, engram_draft_prefetch=True, certified_csa2_prune=True, kernel_fusion_save_ms=1.4))
     s_v1_c16 = predict_step_ms(hw, model, StepConfig(rows=64, concurrency=16, skew=0.65, engram_draft_prefetch=True, kernel_fusion_save_ms=3.0))
 
-    # Live-Hardware-Grounded De-Duplicated Projections (anchored to spark-01 / spark-02 measurements!)
+    # Live-Hardware-Grounded De-Duplicated Projections (anchored to GB10 / 200G RoCE measurements!)
     lg_c1_m6 = predict_live_grounded_step(rc, model, rows=6, concurrency=1, skew=0.64, dedup_bubble_save_ms=1.50, cert_fp8_lmhead=True)
     lg_c1_dink = predict_live_grounded_step(rc, model, rows=3.6, concurrency=1, skew=0.64, dedup_bubble_save_ms=1.50, l20_ced_prune_factor=0.88, cert_fp8_lmhead=True)
     lg_c1_512k = predict_live_grounded_step(rc, model, rows=3.6, concurrency=1, skew=0.64, ctx_tokens=512000, dedup_bubble_save_ms=1.50, l20_ced_prune_factor=0.88, cert_fp8_lmhead=True)

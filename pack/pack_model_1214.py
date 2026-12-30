@@ -1,4 +1,4 @@
-"""Full TP4/TP3/TP2 DeepSeek-V4.1-Flash-1214 Model Packer -> 64 KiB O_DIRECT rank{r}.ds41.
+"""Full TP1..TP4 (one to four ranks) DeepSeek-V4.1-Flash-1214 Model Packer -> 64 KiB O_DIRECT rank{r}.ds41.
 
 Features:
   - Constant-RAM (< 256 MiB peak, well under 2 GiB) streaming packer via StreamingPackWriter.
@@ -13,7 +13,7 @@ Features:
       * head.weight:                             row-sharded [129280 -> 32320 / 64640]
                                                  (--world-size 3: 43104 / 43104 / 43072)
       * embed.weight:                            replicated by default, or row-sharded with --shard-embed
-      * ViT + 3x3 aligner:                       replicated by default, or TP4-sharded with --shard-vision (+693 MiB/rank)
+      * ViT + 3x3 aligner:                       replicated by default, or TP4-sharded with --shard-vision (TP4 only, -693 MiB/rank)
       * Attention wo_b / decoder attn / engram.wkv: replicated by default, or sharded via
                                                  --shard-wo-b / --shard-attn-decoder / --shard-engram-wkv
       * Optional `--split-experts-bin`:          writes target layers.{0..39} routed experts to a contiguous,
@@ -1569,7 +1569,7 @@ def pack_all_ranks(
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Streaming TP4/TP3/TP2/TP1 DeepSeek-V4.1-Flash-1214 packer -> 64 KiB O_DIRECT rank{r}.ds41"
+        description="Streaming DeepSeek-V4.1-Flash-1214 packer (one to four ranks) -> 64 KiB O_DIRECT rank{r}.ds41"
     )
     ap.add_argument("--model-dir", required=True, help="Directory containing model.safetensors.index.json & shards")
     ap.add_argument("--out", default="build/rank0.ds41", help="Output .ds41 file (single-rank mode)")
@@ -1579,7 +1579,7 @@ def main():
     ap.add_argument("--world-size", type=int, default=4, help="TP world size: 1, 2, 3, or 4 (default: 4)")
     ap.add_argument("--replicate-shared", action="store_true", help="Replicate shared experts instead of TP sharding")
     ap.add_argument("--shard-embed", action="store_true", help="Row-shard embed.weight across TP ranks (+0.62..0.99 GiB/rank)")
-    ap.add_argument("--shard-vision", action="store_true", help="TP-shard ViT + 3x3 aligner weights across TP ranks (+693 MiB/rank for DS41_VISION_TP)")
+    ap.add_argument("--shard-vision", action="store_true", help="TP4-only: shard ViT + 3x3 aligner weights across 4 ranks (-693 MiB/rank for DS41_VISION_TP)")
     ap.add_argument("--shard-wo-b", action="store_true", help="Column-shard attn.wo_b across even TP ranks (-0.806 GiB/rank at TP2)")
     ap.add_argument("--shard-attn-decoder", action="store_true", help="TP-shard decoder L20..39 and DSpark mtp.* attn.{wq_b,wo_a,wo_b,attn_sink} across even ranks")
     ap.add_argument("--shard-engram-wkv", action="store_true", help="Row-shard layers.{1,14}.engram.wkv across even TP ranks (-0.151 GiB/rank at TP2)")

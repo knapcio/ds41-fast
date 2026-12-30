@@ -1,4 +1,4 @@
-"""Export Auxiliary Binary Tables & TP4 Engram Shards for DeepSeek-V4.1-Flash-1214.
+"""Export Auxiliary Binary Tables & Engram Shards (one to four ranks) for DeepSeek-V4.1-Flash-1214.
 
 All exporters stream directly from the safetensors shards in constant (< 512 MiB, well under 2 GiB)
 peak RAM on a single host:
@@ -18,8 +18,8 @@ peak RAM on a single host:
   3. `--split-engram`:
      Streams `model-00047-of-00048.safetensors` (`layers.1.engram.embed.{weight,scale}`) and
      `model-00048-of-00048.safetensors` (`layers.14.engram.embed.{weight,scale}`) in 64 MiB chunks
-     and writes exact TP4 `rank * part_rows` rank-sliced, 4 KiB NVMe page-packed binaries
-     (`engram_L1_rank{0..3}.bin`, `engram_L14_rank{0..3}.bin`, 15 rows x 264 B + 136 B pad/page,
+     and writes exact `rank * part_rows` rank-sliced (one to four ranks), 4 KiB NVMe page-packed binaries
+     (`engram_L1_rank{0..W-1}.bin`, `engram_L14_rank{0..W-1}.bin`, 15 rows x 264 B + 136 B pad/page,
      matching `include/ds41_engram_hot_cache.hpp:packed_page_file_offset`) + `engram_manifest.json`
      with per-shard SHA-256 checksums.
 """
@@ -696,7 +696,7 @@ def export_dspark_svd256(
 
 
 # =============================================================================
-# 3. Exact TP4 Engram Shard Splitter (--split-engram)
+# 3. Exact Engram Shard Splitter, one to four ranks (--split-engram)
 # =============================================================================
 
 def _pack_engram_pages_4k(
@@ -773,7 +773,7 @@ def split_engram_shards(
     chunk_mib: int = 64,
     verbose: bool = True,
 ) -> Dict[str, object]:
-    """Stream external Engram shards in 64 MiB chunks -> exact TP4 rank-sliced 4 KiB packed binaries."""
+    """Stream external Engram shards in 64 MiB chunks -> exact rank-sliced (one to four ranks) 4 KiB packed binaries."""
     t0 = time.perf_counter()
     os.makedirs(out_dir, exist_ok=True)
     wm = _load_weight_map(model_dir)
@@ -911,7 +911,7 @@ def split_engram_shards(
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="Export Per-Row INT8 LM-head, Rank-256 SVD drafter head, and TP4 packed Engram shards"
+        description="Export Per-Row INT8 LM-head, Rank-256 SVD drafter head, and packed Engram shards (one to four ranks)"
     )
     ap.add_argument("--model-dir", required=True, help="Directory containing DeepSeek-V4.1-Flash-1214 safetensors")
     ap.add_argument("--out-dir", required=True, help="Output directory for exported tables and JSON manifests")

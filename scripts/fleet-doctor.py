@@ -9,10 +9,10 @@ Credits & Attribution:
     original fleet-doctor and pack-header integrity verification concept.
 
 Checks:
-  1. MemAvailable >= threshold (default 3072 MiB for TP=2, 8192 MiB for TP=4)
+  1. MemAvailable >= threshold (default 3072 MiB across all topologies; override via --min-free-mib)
   2. vm.watermark_boost_factor == 0 (prevents kswapd stalls on GB10 unified RAM)
   3. RoCE interface MTU == expected MTU (default 9000 for direct dual-rail TP=2)
-  4. InfiniBand / RoCE hardware & port error counters (zero error growth check)
+  4. InfiniBand / RoCE hardware & port error counters (single-snapshot nonzero check; for before/after deltas use tools/bench_full_suite.py --check-rdma-hosts)
   5. Pack & DS41EXPB expert-pack presence and header magic / layout validation
   6. Critical DS41_* runtime environment snapshot & deterministic parity digest
   7. MemTotal and Kexec HandOver (KHO): memory that the kernel keeps for itself. Only warns

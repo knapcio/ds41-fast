@@ -173,7 +173,7 @@ def ram_vote_plan(
 
 @dataclass(frozen=True)
 class LiveGB10Receipts:
-    """Measured spark-01 (GB10 sm_121a) & spark-02 (200G RoCE) silicon anchors (2026-12-14)."""
+    """Measured single-node (GB10 sm_121a) & two-node (200G RoCE) silicon anchors (2026-12-14)."""
     c1_moe_bw_gbs: float = 240.2              # live <cuda_fp4.h> + hybrid 1b/2b UE8M0
     wide64_full_moe_bw_gbs: float = 181.7     # live Cold-L2 3-Bucket FULL W1+W3+W2 (2.340 ms/L, zero 1.5x est!)
     wide64_w13_bw_gbs: float = 213.6          # live Cold-L2 2-Bucket W1+W3 (1.323 ms/L)
@@ -187,10 +187,10 @@ class LiveGB10Receipts:
     prefill_moe_m2048_ms: float = 11.150      # live 1-layer full W1+W3+SwiGLU+W2+Lock-Free Gather (1.88x vs cuBLAS)
     prefill_moe_m4096_ms: float = 14.664      # live 1-layer full W1+W3+SwiGLU+W2+Lock-Free Gather (29.7 TF)
     prefill_dense_m2048_ms: float = 3.081     # live cuBLAS dense attn (2.434ms) + shared expert (0.647ms)
-    cert_fp8_lmhead_save_ms: float = 0.817    # live spark-01 Cold-L2 1.6189 -> 0.8022 ms (2.02x, 0/64 diff, 99.997% pruned!)
+    cert_fp8_lmhead_save_ms: float = 0.817    # live GB10 Cold-L2 1.6189 -> 0.8022 ms (2.02x, 0/64 diff, 99.997% pruned!)
 
     def roce_direct4_80ar_ms(self, rows: float, peer_sharded_2rail: bool = False) -> float:
-        """Exact R^2=0.9999 fit to live spark-01<->spark-02 Direct-4 RoCE (6.83/11.17/18.25/55.62 us)."""
+        """Exact R^2=0.9999 fit to live two-node Direct-4 RoCE (6.83/11.17/18.25/55.62 us)."""
         per_ar_us = 6.07 + 0.774 * rows * (0.68 if (peer_sharded_2rail and rows >= 16) else 1.0)
         return 80.0 * per_ar_us / 1000.0
 

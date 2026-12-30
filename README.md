@@ -57,13 +57,16 @@ More: [benchmarks and methods](docs/benchmarks.md), and all results of each topo
 Run everything from **rank 0**, the first Spark. It needs SSH without a password to every Spark, including itself, and about 1.1&nbsp;TB of free disk space. One Spark needs no SSH.
 
 1. **Pick a topology** in the table above and cable the Sparks as its page shows.
-2. **[Build](docs/running.md#1-build-on-gb10)** the engine and the server. For the numbers above, use the [CUDA 13.5.79 build](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192).
+2. **[Set up and build](docs/running.md#from-hugging-face-to-the-first-request)** the engine and the server (initializes `hosts` and `WORLD` for the later steps). For the numbers above, use the [CUDA 13.5.79 build](docs/running.md#optional-side-by-side-cuda-13579-build-ptx-9192).
 3. **[Download and pack](docs/running.md#2-pin-the-checkpoint-and-pack-all-ranks)** the model for your number of Sparks.
 4. **[Copy](docs/running.md#3-distribute-and-verify-each-rank)** each Spark its share. For steps 3 and 4 with one or two Sparks, see [TP=1](docs/tp1.md#pack-the-model) or [TP=2](docs/tp2.md#pack-the-model).
-5. **Configure and launch:**
+5. **Configure and launch** (pick the template matching your node count and verify the TP size in `--dry-run` matches your pack):
 
 ```bash
-cp -n scripts/cluster.conf.example cluster.conf    # or cluster1, cluster2, cluster3.conf.example
+WORLD=4   # set to 1, 2, 3, or 4 to match your cluster
+example=scripts/cluster.conf.example
+if (( WORLD < 4 )); then example="scripts/cluster${WORLD}.conf.example"; fi
+cp -n "$example" cluster.conf
 "${EDITOR:-vi}" cluster.conf                       # hosts, addresses, RDMA devices
 scripts/cluster_start.sh --config cluster.conf --dry-run
 scripts/cluster_start.sh --config cluster.conf

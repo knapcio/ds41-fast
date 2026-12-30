@@ -1,6 +1,6 @@
 [package]
 name = "ds41-serve"
-version = "0.1.0"
+version = "0.21.0"
 edition = "2021"
 description = "Standalone zero-dependency Rust frontend for ds41-fast (DeepSeek-V4.1-Flash-1214 on 4x DGX Spark)"
 

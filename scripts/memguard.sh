@@ -26,7 +26,9 @@ SOFT_SUSTAIN_MS="${MEMGUARD_SOFT_SUSTAIN_MS:-4000}"
 INTERVAL_MS="${MEMGUARD_INTERVAL_MS:-250}"
 KILL_GRACE_S="${MEMGUARD_KILL_GRACE_S:-2}"
 TARGET_PID="${MEMGUARD_TARGET_PID:-}"
-TARGET_PATTERN="${MEMGUARD_TARGET_PATTERN:-ds41_}"
+TARGET_PATTERN="${MEMGUARD_TARGET_PATTERN:-^ds41-serve}"
+TARGET_PATTERN_EXPLICIT=0
+[[ -n "${MEMGUARD_TARGET_PATTERN:-}" ]] && TARGET_PATTERN_EXPLICIT=1
 MEMINFO_PATH="${MEMGUARD_MEMINFO_PATH:-/proc/meminfo}"
 DRY_RUN=0
 RUN_ONCE=0
@@ -43,8 +45,8 @@ Options:
   --hard-samples <int>   Consecutive samples below hard floor (default: 2)
   --sustain-ms <int>     Sustained ms below soft floor (default: 4000)
   --interval-ms <int>    Poll interval in ms (default: 250)
-  --pid <pid>            Specific target PID to terminate on breach
-  --pattern <regex>      pgrep -f pattern when --pid is omitted (default: ds41_)
+  --pid <pid>            Preferred: specific target PID to terminate on breach
+  --pattern <regex>      Fallback process matcher when --pid is omitted (default: comm prefix ^ds41-serve via pgrep; custom regex uses pgrep -f)
   --meminfo <path>       Override /proc/meminfo path (for testing)
   --dry-run              Log breach action without sending signals
   --once                 Sample once and exit (0=ok, 1=soft breach, 2=hard breach)
@@ -60,7 +62,7 @@ while [[ $# -gt 0 ]]; do
         --sustain-ms)    SOFT_SUSTAIN_MS="$2"; shift 2 ;;
         --interval-ms)   INTERVAL_MS="$2"; shift 2 ;;
         --pid)           TARGET_PID="$2"; shift 2 ;;
-        --pattern)       TARGET_PATTERN="$2"; shift 2 ;;
+        --pattern)       TARGET_PATTERN="$2"; TARGET_PATTERN_EXPLICIT=1; shift 2 ;;
         --meminfo)       MEMINFO_PATH="$2"; shift 2 ;;
         --dry-run)       DRY_RUN=1; shift ;;
         --once)          RUN_ONCE=1; shift ;;
@@ -113,11 +115,15 @@ terminate_targets() {
         fi
     elif command -v pgrep >/dev/null 2>&1; then
         local self_pid="$$"
+        local pgrep_cmd=(pgrep "$TARGET_PATTERN")
+        if (( TARGET_PATTERN_EXPLICIT == 1 )); then
+            pgrep_cmd=(pgrep -f "$TARGET_PATTERN")
+        fi
         while IFS= read -r p; do
             if [[ -n "$p" && "$p" != "$self_pid" ]]; then
                 pids+=("$p")
             fi
-        done < <(pgrep -f "$TARGET_PATTERN" 2>/dev/null || true)
+        done < <("${pgrep_cmd[@]}" 2>/dev/null || true)
     fi
 
     echo "[memguard] BREACH ($reason): MemAvailable=${avail_mib} MiB (hard=${HARD_FLOOR_MIB} MiB, soft=${SOFT_FLOOR_MIB} MiB); targets=(${pids[*]:-none})" >&2

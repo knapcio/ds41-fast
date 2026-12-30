@@ -20,8 +20,8 @@ constexpr int kSet = 128;
 // Ends the use of a reader before its results count.
 inline void finish(ps::GpuReader& reader) { reader.close(); if (reader.error() != cudaSuccess || reader.broken()) give_up(cudaGetErrorString(reader.error())); }
 
-// Reads `units` (a power of two) pages, 4 KiB rows in mixed order over all of them. at: address / 2 MiB. After agent `scales`,
-// tests/bench_memory_units_gpu.cu: not the kernel of the sorting, so it can judge it.
+// Reads `units` (a power of two) pages, 4 KiB rows in mixed order over all of them. at: address / 2 MiB.
+// Independent verification kernel (run via `make bench-page-sort-gpu`): not the kernel of the sorting, so it can judge it.
 __global__ void read_units(const uint32_t* at, uint32_t units, uint32_t* sink) {
     const uint32_t rows = units * 512u;
     uint32_t x = 0u;

@@ -17,6 +17,8 @@ cluster*.conf.*
 !cluster*.conf.example
 cluster*.env
 cluster*.local
+nodes.json
+nodes-ring4.local.json
 .env
 .env.*
 !.env.example

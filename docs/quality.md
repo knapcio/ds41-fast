@@ -23,7 +23,7 @@ Prefill uses one kernel class for this. A text chunk of up to 2,048 rows, whethe
 2. **Batch- and rank-independent reductions.**
    - Routed experts are combined in **ascending expert ID order** with explicit IEEE `__fmul_rn` / `__fadd_rn`. There are no atomic accumulation races and no `__expf` approximations.
    - TP4 collectives sum rank partials in the fixed FP32 order **`(r0 + r1) + (r2 + r3)`** through a CUDA-graph-safe two-kernel sequence (`publish_and_wait<<<1,1>>>` + `reduce_fp32`).
-   - On live GB10 (`spark-01`), `Wide (M=6)` and `Narrow (M=1)` differ in `0` bits across all active experts.
+   - On live GB10 (single node), `Wide (M=6)` and `Narrow (M=1)` differ in `0` bits across all active experts.
 3. **Exact hybrid UE8M0 scale coding.**
    - Each row of `H/32 = 160` block scales is stored in mode `1` (`span ≤ 1`, 22 B), mode `2` (`span ≤ 3`, 42 B) or mode `0` (raw fallback, 161 B).
    - `exp_byte == 0` decodes to exactly `2^-127` (`0x00400000`, never `0.0`). `exp_byte == 255` is the NaN sentinel (`0.0`).
@@ -43,7 +43,7 @@ Prefill uses one kernel class for this. A text chunk of up to 2,048 rows, whethe
 
 The reference is DeepSeek's official `inference/model.py` and `inference/kernel.py` for `1214`.
 
-**Operator parity** — `tests/test_real_1214_golden_layer.cu` runs the GPU kernels on real checkpoint tensors and compares them with the official math (v0.4.0 receipts, `spark-01`):
+**Operator parity** — `tests/test_real_1214_golden_layer.cu` runs the GPU kernels on real checkpoint tensors and compares them with the official math (v0.4.0 receipts, single GB10):
 
 | Operator | Result |
 | :--- | :--- |

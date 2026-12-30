@@ -29,7 +29,7 @@ def main(argv=None) -> int:
             )
         print("\n=== COMBINED v1 (KEPT FEATURES ONLY) PROJECTION ===")
         print(json.dumps(out["v1_kept_projection"], indent=2))
-        print("\n=== LIVE-GB10-GROUNDED DE-DUPLICATED PROJECTION (spark-01/spark-02 RECEIPTS) ===")
+        print("\n=== LIVE-GB10-GROUNDED DE-DUPLICATED PROJECTION (GB10 / 200G RoCE RECEIPTS) ===")
         print(json.dumps(out["live_gb10_grounded_projection"], indent=2))
         return 0
 

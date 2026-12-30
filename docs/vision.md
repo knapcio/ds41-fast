@@ -65,7 +65,7 @@ By default, Vision runs on rank 0 (`DS41_VISION_TP=0`, `211.30 MiB` workspace on
 DS41_ENV=(DS41_VISION_TP=1)
 ```
 
-Keep the entries that are already in the list. The launcher rejects `DS41_ENV+=(...)`.
+Keep any entries that are already in `DS41_ENV=(...)` rather than adding a second `DS41_ENV=(...)` line (a second assignment replaces the first, and the launcher rejects `DS41_ENV+=(...)`).
 
 - **Zero repacking required:** On existing `v0.6.0+` replicated `rank{0..3}.ds41` packs, every rank binds its TP4 slice (`4` attention heads, `704` MLP intermediate channels, `1,280` aligner hidden channels) zero-copy directly from its loaded pack (`0.00 MiB` extra weight RAM).
 - **Optional sharded packing (`--shard-vision`):** Passing `--shard-vision` to `pack/pack_model_1214.py` shards `wqkv`, `wo`, `mlp.w1`, `mlp.w2`, `aligner.w1`, and `aligner.w2` across the four rank packs, cutting per-rank vision weights from `925.58 MiB` to `232.43 MiB` (`-693.15 MiB`/rank, `-2.71 GiB` cluster-wide). TP4 vision activates automatically when loading a `--shard-vision` pack.
@@ -81,6 +81,8 @@ Opt-in, default `0`. Each node encodes whole images with its own copy of the ViT
 ```bash
 DS41_ENV=(DS41_VISION_DP=1)
 ```
+
+Add `DS41_VISION_DP=1` inside your existing `DS41_ENV=(...)` list (do not add a second `DS41_ENV=(...)` line, which replaces the first; `DS41_ENV+=(...)` is rejected).
 
 - **Which images:** a request with two or more images to encode. Image `i` goes to rank `i % world_size`, counting only images that are not cached and not inside a reused prefix. A single image stays on rank 0, as without the switch. Large and small images are not balanced against each other.
 - **Same features:** the nodes run the rank-0 encoder on the same weights and on the BF16 patches that it makes from its input as its first step. The GPU test compares the bytes (`make test-vision-gpu VISION_PACK=<pack_dir>/vision_1214.ds41`).
@@ -99,6 +101,8 @@ Default ON (`1`). The 32 attention layers of the ViT are most of the work for a 
 ```bash
 DS41_ENV=(DS41_VISION_VIT_MMA=0)
 ```
+
+Add `DS41_VISION_VIT_MMA=0` inside your existing `DS41_ENV=(...)` list rather than replacing earlier entries (`DS41_ENV+=(...)` is rejected).
 
 - **Where it works:** on any number of nodes, alone or with `DS41_VISION_DP=1`, `DS41_VISION_TP=1` (4 heads per rank), or `DS41_VISION_ASYNC`. All ranks need the same value; ranks that differ do not start.
 - **How:** a thread block computes 128 patches of one head and reads the keys and values in tiles of 64. Scores, softmax sums and the output stay in FP32. The attention weights are rounded to FP16 for the last product, and the values are converted from BF16 to FP16.
@@ -120,6 +124,8 @@ On by default with two and four Sparks. `1` turns it on with one or three: three
 ```bash
 DS41_ENV=(DS41_VISION_ASYNC=0)
 ```
+
+Add `DS41_VISION_ASYNC=0` inside your existing `DS41_ENV=(...)` list rather than replacing earlier entries (`DS41_ENV+=(...)` is rejected).
 
 - **What changes for running streams:** while an image is encoded, each engine step takes about `DS41_VISION_ASYNC_QUANTUM_MS` longer (default `40`, allowed 8–100). The image itself takes longer when other streams run, because it only gets that share of each step. Without images nothing changes.
 - **Measured** with four new full HD images beside a chat that was writing (median of three requests, one start with `0` and one with `1`):
