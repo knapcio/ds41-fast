@@ -134,6 +134,19 @@ struct Request {
     advisory: Vec<String>,
 }
 
+impl Request {
+    /// The tools as they came, their names and the instructions. The tools in chat form are in `chat`.
+    fn own_bytes(&self) -> usize {
+        heap_bytes(&self.tools)
+            + self.instructions.as_ref().map_or(0, String::capacity)
+            + name_bytes(self.custom_tools.iter().chain(&self.namespaced_tools))
+    }
+}
+
+fn name_bytes<'a>(names: impl Iterator<Item = &'a String>) -> usize {
+    names.map(|n| size_of::<String>() + n.capacity()).sum()
+}
+
 fn want_bool(key: &str, v: &JsonVal) -> Result<bool, String> {
     v.as_bool().ok_or_else(|| invalid(key, "Expected a boolean"))
 }
@@ -361,6 +374,7 @@ fn parse_tool(
     }
     if namespace.is_some() {
         r.namespaced_tools.insert(full.clone());
+        description(tool, path)?;
     }
     let mut description = field(tool, "description").cloned();
     let parameters = if custom {
@@ -406,14 +420,32 @@ fn parse_tool(
     Ok(obj([("type", s("function")), ("function", JsonVal::Obj(function))]))
 }
 
+/// The description of a namespace or of a tool in one.
+fn description<'a>(v: &'a JsonVal, path: &str) -> Result<Option<&'a str>, String> {
+    let text = |d: &'a JsonVal| d.as_str().ok_or_else(|| invalid(&format!("{path}.description"), "Expected a string"));
+    field(v, "description").map(text).transpose()
+}
+
 /// The name the model knows a tool by: `namespace::name`, as in the chat API, or the plain name without a namespace.
+/// A call is split at the first `::`, so here, unlike in the chat API, the name cannot repeat the namespace.
 fn full_name(path: &str, name: &str, namespace: Option<&JsonVal>) -> Result<String, String> {
     let Some(namespace) = namespace else { return Ok(name.to_string()) };
-    if namespace.as_str().is_none_or(str::is_empty) {
-        return Err(invalid(&format!("{path}.namespace"), "Expected a non-empty string"));
+    let namespace = namespace_name(&format!("{path}.namespace"), namespace.as_str())?;
+    if name.is_empty() || name.contains("::") {
+        return Err(invalid(&format!("{path}.name"), "Expected a non-empty string without '::' for a tool in a namespace"));
     }
-    crate::qualified_tool_name(name, Some(namespace)).map_err(|e| invalid(&format!("{path}.name"), &e))
+    Ok(format!("{namespace}::{name}"))
 }
+
+/// With a `:` at its end the first `::` of the full name would come too early.
+fn namespace_name<'a>(path: &str, name: Option<&'a str>) -> Result<&'a str, String> {
+    name.filter(|n| !n.is_empty() && !n.contains("::") && !n.ends_with(':'))
+        .ok_or_else(|| invalid(path, "Expected a non-empty string without '::' and without ':' at the end"))
+}
+
+/// A namespace is copied for each of its tools, so a short request could take any amount of memory. The descriptions go
+/// into the prompt as often: this is about a million tokens.
+const MAX_NAMESPACE_COPIES: usize = 4 << 20;
 
 /// Convert Responses tools and tool_choice to chat form and build the tools echoed to the client.
 fn parse_tools(r: &mut Request, chat: &mut Vec<(String, JsonVal)>) -> Result<(), String> {
@@ -423,6 +455,7 @@ fn parse_tools(r: &mut Request, chat: &mut Vec<(String, JsonVal)>) -> Result<(),
     };
     let mut names = HashSet::new();
     let mut chat_tools = Vec::with_capacity(entries.len());
+    let mut copies = 0;
     for (i, tool) in entries.iter_mut().enumerate() {
         let path = format!("tools[{i}]");
         if str_field(tool, "type") != Some("namespace") {
@@ -430,16 +463,22 @@ fn parse_tools(r: &mut Request, chat: &mut Vec<(String, JsonVal)>) -> Result<(),
             continue;
         }
         only_fields(&path, tool, &["type", "name", "description", "tools"])?;
-        let Some(name) = str_field(tool, "name").filter(|n| !n.is_empty()) else {
-            return Err(invalid(&format!("{path}.name"), "Expected a non-empty string"));
-        };
+        let name = namespace_name(&format!("{path}.name"), str_field(tool, "name"))?;
         let mut namespace = vec![("name".to_string(), s(name))];
-        namespace.extend(field(tool, "description").map(|d| ("description".to_string(), d.clone())));
+        namespace.extend(description(tool, &path)?.map(|d| ("description".to_string(), s(d))));
+        // In chat form each tool has the object, and up to three sets have the name.
+        let in_sets = 3 * name.len();
         let namespace = JsonVal::Obj(namespace);
         let JsonVal::Obj(fields) = tool else { unreachable!("it has a type") };
-        let Some((_, JsonVal::Arr(inner))) = fields.iter_mut().find(|(k, _)| k == "tools") else {
+        // The last one, as in `JsonVal::get` and in the answer.
+        let Some((_, JsonVal::Arr(inner))) = fields.iter_mut().rfind(|(k, _)| k == "tools") else {
             return Err(invalid(&format!("{path}.tools"), "Expected an array"));
         };
+        copies += inner.len() * (in_sets + heap_bytes(&namespace));
+        if copies > MAX_NAMESPACE_COPIES {
+            let message = format!("The names and descriptions of the namespaces, once for each tool in them, take more than {} MiB", MAX_NAMESPACE_COPIES >> 20);
+            return Err(invalid("tools", &message));
+        }
         for (j, tool) in inner.iter_mut().enumerate() {
             chat_tools.push(parse_tool(r, &mut names, tool, &format!("{path}.tools[{j}]"), Some(&namespace))?);
         }
@@ -804,8 +843,7 @@ impl Envelope {
 
     /// What stays in memory until the answer is complete, with the names of the custom tools and those in namespaces.
     fn kept_bytes(&self, custom_tools: &HashSet<String>, namespaced_tools: &HashSet<String>) -> usize {
-        let names = self.ignored.iter().chain(&self.advisory).chain(custom_tools).chain(namespaced_tools);
-        self.fixed.capacity() + names.map(|n| std::mem::size_of::<String>() + n.capacity()).sum::<usize>()
+        self.fixed.capacity() + name_bytes(self.ignored.iter().chain(&self.advisory).chain(custom_tools).chain(namespaced_tools))
     }
 
     fn render(&self, status: Status, output: &[JsonVal], usage: Option<&Usage>) -> String {
@@ -1212,8 +1250,7 @@ fn prepare(
     let kept = vision::reserve_kept(new.max(usize::from(request.previous.is_some())))
         .map_err(|e| error("503 Service Unavailable", "server_error", Some("input"), None, &e))?;
     // The tools are there twice, as they came and in chat form. A new image may wait for its decoder below.
-    let own = heap_bytes(&request.tools) + request.instructions.as_ref().map_or(0, String::capacity);
-    let kept_fields = vision::reserve_kept(above_free_part(own) + above_free_part(heap_bytes(&request.chat)))
+    let kept_fields = vision::reserve_kept(above_free_part(request.own_bytes()) + above_free_part(heap_bytes(&request.chat)))
         .map_err(|e| error("503 Service Unavailable", "server_error", None, None, &e))?;
     let history = match &request.previous {
         None => History::default(),

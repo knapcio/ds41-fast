@@ -4,11 +4,14 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::{mpsc, Mutex};
 
-/// Counts the heap bytes that a thread has allocated and not freed.
+/// Counts the heap bytes that a thread has allocated and not freed, and the most there were.
 struct CountingAllocator;
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
-thread_local!(static HELD: Cell<isize> = const { Cell::new(0) });
+thread_local! {
+    static HELD: Cell<isize> = const { Cell::new(0) };
+    static MOST: Cell<isize> = const { Cell::new(0) };
+}
 
 pub fn held() -> isize {
     HELD.with(Cell::get)
@@ -16,7 +19,11 @@ pub fn held() -> isize {
 
 fn count(old: usize, new: usize, ok: bool) {
     if ok {
-        let _ = HELD.try_with(|h| h.set(h.get() + new as isize - old as isize));
+        let held = HELD.try_with(|h| {
+            h.set(h.get() + new as isize - old as isize);
+            h.get()
+        });
+        let _ = held.map(|held| MOST.try_with(|m| m.set(m.get().max(held))));
     }
 }
 
@@ -394,6 +401,78 @@ fn tools_in_namespaces_round_trip_and_equal_the_chat_prompt() {
     post(&b, &st, &format!(r#"{{"input":"go","tool_choice":{{"type":"custom","namespace":"goals","name":"note"}},{NAMESPACES}}}"#));
 }
 
+/// The description of a namespace is copied for each of its tools: many tools with a long one are refused before that.
+#[test]
+fn copies_of_a_namespace_are_bounded_and_counted() {
+    const MIB: usize = 1 << 20;
+    let tools = |kind: &str, n: usize| (0..n).map(|i| format!(r#"{{"type":"{kind}","name":"f{i}"}}"#)).collect::<Vec<_>>().join(",");
+    let namespace = |name: &str, description: &str, tools: &str| format!(r#"{{"type":"namespace","name":"{name}","description":"{description}","tools":[{tools}]}}"#);
+    let (st, long) = (new_store(), "d".repeat(MIB / 2));
+    let (two, hundreds) = (tools("custom", 2), tools("function", 400));
+    for (declared, fits) in [
+        (namespace("n", &long, &two), true),
+        (namespace("n", &long, &hundreds), false),
+        (namespace(&long, "", &hundreds), false),
+        // Each of these would fit alone.
+        ((0..5).map(|i| namespace(&format!("n{i}"), &long, &two)).collect::<Vec<_>>().join(","), false),
+    ] {
+        // With "none" the tools do not get into the prompt.
+        for choice in ["none", "auto"].into_iter().take(if fits { 1 } else { 2 }) {
+            let b = Backend::new(&[("a", 1)]);
+            let body = format!(r#"{{"input":"x","tool_choice":"{choice}","tools":[{declared}]}}"#);
+            let before = held();
+            MOST.with(|m| m.set(before));
+            let (status, v) = call(&b, &st, "POST", ROUTE, &body);
+            let most = (MOST.with(Cell::get) - before) as usize;
+            assert_eq!(status.contains("200"), fits, "{choice}: {status}");
+            if !fits {
+                assert_eq!(text(v.get("error").unwrap(), "param"), "tools");
+                assert!(most < 8 * body.len() + MIB, "{choice}: {most} bytes for a request of {}", body.len());
+            }
+        }
+    }
+
+    // What the request keeps is what it counts, with the names in the sets.
+    let name = "n".repeat(1000);
+    let body = format!(r#"{{"input":"x","tools":[{}]}}"#, namespace(&name, "", &tools("custom", 500)));
+    let before = held();
+    let r = parse_request(parse_json(&body).unwrap(), true).ok().unwrap();
+    let (kept, counted) = ((held() - before) as usize, r.own_bytes() + heap_bytes(&r.chat));
+    assert_eq!((r.custom_tools.len(), r.namespaced_tools.len()), (500, 500));
+    assert!(counted <= kept && kept < counted + counted / 10, "{kept} bytes, {counted} counted");
+    // And so does the list of waiting requests.
+    let waiting = |tools: &str| {
+        crate::waitlist::set_client(Default::default());
+        post(&Backend::new(&[("a", 1)]), &st, &format!(r#"{{"input":"x","tool_choice":"none","tools":[{tools}]}}"#));
+        crate::waitlist::client().bytes
+    };
+    let function = tools("function", 500);
+    assert!(waiting(&namespace(&name, "", &function)) > waiting(&function) + 500 * 1000);
+}
+
+/// JSON with a key twice: the last one counts, for the model and in the answer.
+#[test]
+fn the_last_tools_of_a_namespace_count() {
+    let b = Backend::new(&[("a", 1), ("a", 1)]);
+    let st = new_store();
+    let last = r#""tools":[{"type":"function","name":"second"}]"#;
+    let ask = |tools: &str| post(&b, &st, &format!(r#"{{"input":"x","tools":[{{"type":"namespace","name":"n",{tools}}}]}}"#));
+    let twice = ask(&format!(r#""tools":[{{"type":"function","name":"first"}}],{last}"#));
+    let once = ask(last);
+    assert_eq!(b.prompt(0), b.prompt(1));
+    assert!(tokenizer().decode(&b.prompt(0)).contains("n::second"));
+    assert_eq!(twice.get("tools").unwrap().to_json_string(), once.get("tools").unwrap().to_json_string());
+}
+
+/// Without a namespace a name may have a `::`. It comes back as it was declared.
+#[test]
+fn a_qualified_name_without_a_namespace_stays_whole() {
+    let call = "x</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"goals::list\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+    let v = post(&Backend::new(&[(call, 1)]), &new_store(), r#"{"input":"x","tools":[{"type":"function","name":"goals::list"}]}"#);
+    let item = output(&v).iter().find(|i| is_call(text(i, "type"))).unwrap();
+    assert_eq!((text(item, "name"), item.get("namespace").is_none()), ("goals::list", true));
+}
+
 #[test]
 fn branches_from_one_parent_are_independent_and_outlive_it() {
     let b = Backend::new(&[("r</think>root", 1), ("a</think>left", 1), ("b</think>right", 1), ("c</think>more", 1), ("", 1)]);
@@ -497,6 +576,16 @@ fn unsupported_parameters_are_rejected_by_name() {
         (r#""tools":[{"type":"function","name":"n::f"},{"type":"namespace","name":"n","tools":[{"type":"function","name":"f"}]}]"#, "tools[1].tools[0].name"),
         (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"function","name":"f"}]}],"tool_choice":{"type":"function","name":"f"}"#, "tool_choice"),
         (r#""input":[{"type":"function_call","call_id":"c","namespace":7,"name":"f","arguments":"{}"}]"#, "input[0].namespace"),
+        (r#""input":[{"type":"function_call","call_id":"c","namespace":"n","name":"n::f","arguments":"{}"}]"#, "input[0].name"),
+        (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"function","name":"n::"}]}]"#, "tools[0].tools[0].name"),
+        (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"function","name":"n::f"}]}]"#, "tools[0].tools[0].name"),
+        (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"function","name":"::f"}]}]"#, "tools[0].tools[0].name"),
+        (r#""tools":[{"type":"namespace","name":"","tools":[]}]"#, "tools[0].name"),
+        (r#""tools":[{"type":"namespace","name":"n::m","tools":[]}]"#, "tools[0].name"),
+        (r#""tools":[{"type":"namespace","name":"n:","tools":[{"type":"function","name":"f"}]}]"#, "tools[0].name"),
+        (r#""tools":[{"type":"namespace","name":"n","description":{"a":1},"tools":[]}]"#, "tools[0].description"),
+        (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"function","name":"f","description":[1]}]}]"#, "tools[0].tools[0].description"),
+        (r#""tools":[{"type":"namespace","name":"n","tools":[{"type":"function","name":"f"}],"tools":null}]"#, "tools[0].tools"),
         (r#""tool_choice":"required""#, "tools"),
         (r#""tool_choice":{"type":"function","name":"f"}"#, "tool_choice"),
         (r#""tool_choice":{"type":"allowed_tools","mode":"auto","tools":[]}"#, "tool_choice"),
