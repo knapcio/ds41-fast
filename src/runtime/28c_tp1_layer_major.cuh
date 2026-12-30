@@ -296,6 +296,7 @@ struct Ds41Tp4Runtime::Tp1LmOps {
         const size_t bytes = static_cast<size_t>(M) * sizeof(int32_t);
         const Tp1LmFrame& f = frames[static_cast<size_t>(s)];
         carry = Carry::none();
+        rt.cqsp64_inv_rope_cache_.bump_epoch();
         // The host arrays outlive the forward pass, so nothing goes through the one pinned staging buffer.
         return check_cuda(cudaMemcpyAsync(f.slot_ids, slot_ids + first, bytes, cudaMemcpyHostToDevice, rt.stream_),
                              "tp1 layer-major slots", err_out) &&

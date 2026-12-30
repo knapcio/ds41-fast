@@ -210,11 +210,18 @@ DS41_P24D_HD void emit_p43a(int ei, int rows, int begin, int total, int limit,
         int pos = NT * (idx + (before < other ? before : other));
         const int room = (wave + 1) * run - idx;
         const int end = first + room < tiles ? first + room : tiles;
-        // Keep equal weight panels adjacent, but bound X reuse distance
-        // across the N panels even for a very large expert.
-        for (int n = 0; n < NT; ++n)
+        // Keep equal weight panels adjacent for short runs, and swap to M-tile
+        // outer / N-panel inner when a single expert fills >= 6 tiles in a wave
+        // so all NT panels of one M-tile reuse the activation block in L2.
+        if (end - first >= 6) {
             for (int j = first; j < end && pos < limit; ++j)
-                out[pos++] = {96 * j, uint16_t(ei), uint16_t(n)};
+                for (int n = 0; n < NT && pos < limit; ++n)
+                    out[pos++] = {96 * j, uint16_t(ei), uint16_t(n)};
+        } else {
+            for (int n = 0; n < NT; ++n)
+                for (int j = first; j < end && pos < limit; ++j)
+                    out[pos++] = {96 * j, uint16_t(ei), uint16_t(n)};
+        }
         idx += end - first;
         first = end;
         ++wave;

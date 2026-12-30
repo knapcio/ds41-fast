@@ -599,6 +599,7 @@ bool Ds41Tp4Runtime::prefill_slice_point(
         return false;
     }
     if (!copy_overlap(false)) return false;
+    cqsp64_inv_rope_cache_.bump_epoch();
     if (time_restore && !check_cuda(cudaEventRecord(ev_slice_restore_end_, stream_), "record restore end", err_out)) {
         return false;
     }

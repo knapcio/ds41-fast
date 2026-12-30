@@ -400,6 +400,10 @@ $(BUILD)/test_staged_swa_long_copy_host: tests/test_staged_swa_long_copy_host.cp
 	$(CXX) $(CXXFLAGS) tests/test_staged_swa_long_copy_host.cpp -o $@
 test-host: $(BUILD)/test_staged_swa_long_copy_host
 
+$(BUILD)/test_cold_prefill_bundle_host: tests/test_cold_prefill_bundle_host.cpp include/ds41_cold_prefill_opt.hpp include/ds41_csa2_cert_tracker.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_cold_prefill_bundle_host.cpp -o $@
+test-host: $(BUILD)/test_cold_prefill_bundle_host
+
 # The lines of the step that give several chats copied drafts, one file each.
 COPY_STEP_GEN := $(BUILD)/gen/copy_step
 $(COPY_STEP_GEN)/read.inc: src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh tests/extract_methods.py | $(BUILD)
@@ -1550,6 +1554,7 @@ HOST_TESTS += ./$(BUILD)/test_c1_tree_cost_v2_host
 HOST_TESTS += ./$(BUILD)/test_prompt_lookup_host
 HOST_TESTS += ./$(BUILD)/test_edit_copy_host
 HOST_TESTS += ./$(BUILD)/test_staged_swa_long_copy_host
+HOST_TESTS += ./$(BUILD)/test_cold_prefill_bundle_host
 HOST_TESTS += ./$(BUILD)/test_copy_step_host
 HOST_TESTS += ./$(BUILD)/test_draft_end_host
 HOST_TESTS += ./$(BUILD)/test_spec_trace_host
@@ -1963,6 +1968,9 @@ $(ASAN_BUILD)/test_edit_copy_host: tests/test_edit_copy_host.cpp tests/edit_copy
 $(ASAN_BUILD)/test_staged_swa_long_copy_host: tests/test_staged_swa_long_copy_host.cpp tests/edit_copy_toy.hpp include/ds41_staged_swa.hpp include/ds41_edit_copy.hpp include/ds41_prompt_lookup.hpp include/ds41_c1_tree_cost_v2.hpp include/ds41_decode_graph.hpp include/ds41_kv_layout.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_staged_swa_long_copy_host.cpp -o $@
 
+$(ASAN_BUILD)/test_cold_prefill_bundle_host: tests/test_cold_prefill_bundle_host.cpp include/ds41_cold_prefill_opt.hpp include/ds41_csa2_cert_tracker.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_cold_prefill_bundle_host.cpp -o $@
+
 $(ASAN_BUILD)/test_copy_step_host: $(COPY_STEP_DEPS) | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -I$(COPY_STEP_GEN) $< -o $@
 
@@ -2224,6 +2232,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_prompt_lookup_host \
 	$(ASAN_BUILD)/test_edit_copy_host \
 	$(ASAN_BUILD)/test_staged_swa_long_copy_host \
+	$(ASAN_BUILD)/test_cold_prefill_bundle_host \
 	$(ASAN_BUILD)/test_copy_step_host \
 	$(ASAN_BUILD)/test_dspark_adapt_blk_host \
 	$(ASAN_BUILD)/test_c1_adaptive_depth_host \

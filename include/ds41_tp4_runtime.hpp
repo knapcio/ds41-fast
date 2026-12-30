@@ -52,6 +52,7 @@
 #include "ds41_staged_swa.hpp"
 #include "ds41_ced_tail_rows.hpp"
 #include "ds41_packed_sp_gather.hpp"
+#include "ds41_cold_prefill_opt.hpp"
 
 #include <algorithm>
 #include <array>
@@ -5133,12 +5134,16 @@ private:
     uint32_t*      d_lctx_blk_max_       = nullptr; // [lctx_ws_max_m_, lctx_ws_max_c_len_ / 8]
     int            lctx_ws_max_m_        = 0;
     int            lctx_ws_max_c_len_    = 0;
-    // Higham-Certified Prefill CSA2 Sub-Page Pruner Workspace (~155-310 KiB)
-    void*          d_csa2_super_c_       = nullptr; // [(csa2_cert_max_pages_/64)] PackedIndexPage
-    float*         d_csa2_r_lo_          = nullptr; // [csa2_cert_max_pages_]
-    float*         d_csa2_r_hi_          = nullptr; // [csa2_cert_max_pages_]
-    int            csa2_cert_max_pages_  = 0;       // per KV source
-    bool           prefill_indexer_q8_   = false;   // DS41_PREFILL_INDEXER_Q8; the workspace then holds all KV sources
+    // Compact [M_sp, 32] float2 inv-RoPE table cache for CQSP64 FlashAttention
+    float2*        d_cqsp64_inv_rope_tab_ = nullptr; // [n_slots, slot_cap, 32] compact inv-RoPE table cache
+    ds41::cold_prefill::InvRopeTableCache cqsp64_inv_rope_cache_{};
+    const float2* get_or_build_cqsp64_inv_rope_tab(const int32_t* pos_dev, int m_sp, const float* freqs32);
+    // Higham-Certified Prefill CSA2 Sub-Page Pruner Workspace (~2.4 MiB @ 1M ctx with 4-way LRU)
+    void*          d_csa2_super_c_       = nullptr; // [(ways*n_src*csa2_cert_max_pages_/64)] PackedIndexPage
+    float*         d_csa2_r_lo_          = nullptr; // [ways*n_src*csa2_cert_max_pages_]
+    float*         d_csa2_r_hi_          = nullptr; // [ways*n_src*csa2_cert_max_pages_]
+    int            csa2_cert_max_pages_  = 0;       // per (way, KV source)
+    bool           prefill_indexer_q8_   = false;   // DS41_PREFILL_INDEXER_Q8; the workspace then holds all KV sources & LRU ways
     uint8_t        kv_search_mode_       = 0u;      // DS41_KV_SEARCH_ASIDE, fixed before graph capture
     float*         d_tp4_idx_local_val_  = nullptr; // [tp4_idx_max_m_, 512]
     int32_t*       d_tp4_idx_local_idx_  = nullptr; // [tp4_idx_max_m_, 512]

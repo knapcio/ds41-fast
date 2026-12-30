@@ -20,6 +20,26 @@ inline void Ds41Tp4Runtime::stamp_decode(int index) {
     }
 }
 
+const float2* Ds41Tp4Runtime::get_or_build_cqsp64_inv_rope_tab(
+    const int32_t* pos_dev, int m_sp, const float* freqs32
+) {
+    if (d_cqsp64_inv_rope_tab_ == nullptr || pos_dev == nullptr || freqs32 == nullptr || m_sp <= 0) {
+        return nullptr;
+    }
+    const auto lk = cqsp64_inv_rope_cache_.lookup_or_allocate(
+        reinterpret_cast<uintptr_t>(pos_dev), m_sp, reinterpret_cast<uintptr_t>(freqs32));
+    if (lk.slot < 0) return nullptr;
+    const size_t slot_elems =
+        static_cast<size_t>(cqsp64_inv_rope_cache_.slot_cap_rows()) *
+        static_cast<size_t>(ds41::cold_prefill::kInvRopePairsPerRow);
+    float2* tab = d_cqsp64_inv_rope_tab_ + static_cast<size_t>(lk.slot) * slot_elems;
+    if (!lk.hit) {
+        ds41::prefill_cqsp64::rt_prefill_cqsp64_inv_rope_compact_kernel<<<(m_sp + 7) / 8, 256, 0, stream_>>>(
+            pos_dev, freqs32, tab, m_sp);
+    }
+    return tab;
+}
+
 bool Ds41Tp4Runtime::l2pf_w2_will_fire(int layer_id, const LayerWeights& lw, int M) const {
     // Keep in sync with `use_shard_qkv`, `p12_shard_qkv_ok`, `p12_qkv_post_norms_ok`,
     // `use_direct_mr_qkv` and the W2 span choice in run_attention_sublayer below.
@@ -2426,6 +2446,9 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 ds41::prefill_cqsp64::prepare_swa_bf16(
                     kv_mxfp8_all, d_kv_win_cur_, int(sp_ro), m_fa_cq, stream_);
             }
+            const float2* inv_rope_tab = (!use_dec_cqsp64)
+                ? get_or_build_cqsp64_inv_rope_tab(pos_fa_cq, m_fa_cq, freqs32)
+                : nullptr;
             if (!check_cuda(ds41::prefill_cqsp64::launch_prefill_csa2_flash_attn_cqsp64(
                 d_q_local_, kv_mxfp8_all, nullptr, kv_pool_.d_win_ring(),
                 (cq_inline_win_p0 >= 0) ? nullptr : (d_batch_win_prev_ + sp_ro * kSwaWindow),
@@ -2436,7 +2459,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 /*O_sp=*/nullptr, d_act_fp8_, d_act_scale_, attn_scale,
                 m_fa_cq, layer_id, kv_pool_.num_layers(), src_idx, ratio,
                 kv_pool_.max_pages_per_slot(), stream_, 0, cq_inline_win_p0, cq_phys_ptr,
-                -999, reuse_swa ? d_kv_win_cur_ : nullptr, rope_in_flash), "CQSP64 flash", err_out)) return false;
+                -999, reuse_swa ? d_kv_win_cur_ : nullptr, rope_in_flash, -1, inv_rope_tab), "CQSP64 flash", err_out)) return false;
         }
         o_act_fp8_fused = true;
         rope_in_flash = false;
@@ -2447,6 +2470,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 d_topk_q, d_topk_n_q, d_slot_q, kv_pool_.d_page_tables(), one_rank_topk, M, src_idx,
                 kv_pool_.max_pages_per_slot());
         }
+        const float2* inv_rope_tab = get_or_build_cqsp64_inv_rope_tab(d_pos_q, M, freqs32);
         if (!check_cuda(ds41::prefill_cqsp64::launch_prefill_csa2_flash_attn_cqsp64(
                 d_q_local_, one_rank_kv, nullptr, kv_pool_.d_win_ring(), /*batch_win_prev_sp=*/nullptr,
                 csa2 ? kv_pool_.d_comp_kv_fp4_pool() : nullptr, kv_pool_.d_page_tables(), d_topk_q, d_topk_n_q,
@@ -2454,7 +2478,7 @@ bool Ds41Tp4Runtime::run_attention_sublayer(
                 /*O_sp=*/nullptr, d_act_fp8_, d_act_scale_, attn_scale,
                 M, layer_id, kv_pool_.num_layers(), src_idx, ratio, kv_pool_.max_pages_per_slot(), stream_,
                 /*q_per_cta_override=*/0, eff_inline_win_p0, csa2 ? one_rank_topk : nullptr,
-                /*qtiled_mode_override=*/-999, /*swa_bf16=*/nullptr, rope_in_flash), "CQSP64 flash, one rank", err_out)) {
+                /*qtiled_mode_override=*/-999, /*swa_bf16=*/nullptr, rope_in_flash, -1, inv_rope_tab), "CQSP64 flash, one rank", err_out)) {
             return false;
         }
         o_act_fp8_fused = true;

@@ -1721,6 +1721,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                     ds41::prefill_cqsp64::env_cqsp64_all_chunks()) != ds41::prefill_cqsp64::Cqsp64QtiledPlan::Baseline) {
                 ++last_prefill_diag_.cqsp64_halfregq_calls;
             }
+            const float2* inv_rope_tab = get_or_build_cqsp64_inv_rope_tab(
+                d_positions_ + mb.ro_global, mb.m_sp, freqs32);
             if (!check_cuda(ds41::prefill_cqsp64::launch_prefill_csa2_flash_attn_cqsp64(
                 d_q_local_, mb.qkv_ag_buf, nullptr, kv_pool_.d_win_ring(),
                 mb.win_prev ? (mb.win_prev + mb.ro_local * kSwaWindow) : nullptr,
@@ -1731,7 +1733,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_range(
                 nullptr, mb.act_fp8, mb.act_sc, attn_scale,
                 mb.m_sp, L, kv_pool_.num_layers(), src_idx, ratio,
                 kv_pool_.max_pages_per_slot(), stream_, 0, mb.inline_p0, cq_phys_ptr,
-                -999, contiguous ? mb.kv_win_cur : nullptr, rope_in_flash), "pp CQSP64 flash", err_out)) return false;
+                -999, contiguous ? mb.kv_win_cur : nullptr, rope_in_flash, -1, inv_rope_tab), "pp CQSP64 flash", err_out)) return false;
         }
 
         l20_tap_window(L, slot_ids + mb.off, positions + mb.off, mb.m, mb.qkv_ag_buf, nullptr);

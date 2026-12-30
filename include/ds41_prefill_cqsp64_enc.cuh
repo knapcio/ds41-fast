@@ -1365,6 +1365,14 @@ __device__ __forceinline__ float2* cq_inv_rope_table(uint8_t* O_fp8_out, size_t 
     return reinterpret_cast<float2*>(O_fp8_out + head_row * ds41::kHeadDim);
 }
 
+__device__ __forceinline__ const float2* cq_inv_rope_row_ptr(
+    const float2* inv_rope_tab, uint8_t* O_fp8_out, size_t m, size_t head_row
+) {
+    return (inv_rope_tab != nullptr)
+        ? (inv_rope_tab + m * 32u)
+        : cq_inv_rope_table(O_fp8_out, head_row);
+}
+
 static __global__ void rt_prefill_cqsp64_inv_rope_table_kernel(
     const int32_t* __restrict__ positions_sp,  // [M_sp]
     const float* __restrict__ freqs32,         // [32]
@@ -1380,14 +1388,31 @@ static __global__ void rt_prefill_cqsp64_inv_rope_table_kernel(
     }
 }
 
+// Compact [M_sp, 32] float2 inv-RoPE table builder (256 B/row) reused across all encoder layers
+// sharing the same (positions_sp, M_sp, freqs32) without writing into O_fp8_out.
+static __global__ void rt_prefill_cqsp64_inv_rope_compact_kernel(
+    const int32_t* __restrict__ positions_sp,  // [M_sp]
+    const float* __restrict__ freqs32,         // [32]
+    float2* __restrict__ inv_rope_tab,         // [M_sp, 32]
+    int M_sp
+) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int m = i >> 5, pair = i & 31;
+    if (m >= M_sp) return;
+    inv_rope_tab[static_cast<size_t>(m) * 32u + pair] =
+        ds41::prim::inv_rope_sincos(positions_sp[m], freqs32, pair);
+}
+
 // Forward RoPE of the last 64 columns of all 64 heads of one Q row, in shared memory (ROPE_Q): wq_b then
 // leaves without its own. The (sin, cos) pairs are those of the inverse RoPE of the same row, so they come from
 // the exact table above instead of a second evaluation. Same rounded BF16 inputs, same operations and same
 // rounding as FUSE_ROPE_TAIL64 in ds41_prefill_attn_opt.cuh.
 struct CqRopeQ { float2 sc[4]; };
-// Call it before the row's first store to O_fp8_out. A plain load: the kernel overwrites the table later.
-__device__ __forceinline__ CqRopeQ cq_rope_q_load(uint8_t* O_fp8_out, size_t head_row, int tid) {
-    const float2* tab = cq_inv_rope_table(O_fp8_out, head_row) + (tid & 7) * 4;
+// Call it before the row's first store to O_fp8_out. A plain load: the kernel overwrites O_fp8_out later.
+__device__ __forceinline__ CqRopeQ cq_rope_q_load(
+    const float2* inv_rope_tab, uint8_t* O_fp8_out, size_t m, size_t head_row, int tid
+) {
+    const float2* tab = cq_inv_rope_row_ptr(inv_rope_tab, O_fp8_out, m, head_row) + (tid & 7) * 4;
     CqRopeQ f;
     #pragma unroll
     for (int j = 0; j < 4; ++j) f.sc[j] = tab[j];
@@ -1428,7 +1453,8 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_kern
     float softmax_scale,
     int M_sp, int layer_id, int num_layers, int src_idx, int ratio, int max_pages_per_slot,
     int inline_win_p0 = -1,
-    const int32_t* __restrict__ comp_topk_phys_sp = nullptr
+    const int32_t* __restrict__ comp_topk_phys_sp = nullptr,
+    const float2* __restrict__ inv_rope_tab = nullptr
 ) {
     const int m0 = static_cast<int>(blockIdx.x) * Q_PER_CTA;
     if (m0 >= M_sp) return;
@@ -1498,7 +1524,10 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_kern
         const int slot = slot_ids_sp[m];
         const int pos  = positions_sp[m];
         CqRopeQ rope;                                // while Q is in flight
-        if constexpr (ROPE_Q) rope = cq_rope_q_load(O_fp8_out, static_cast<size_t>(m) * kCqsp64HeadsAll, tid);
+        if constexpr (ROPE_Q) {
+            rope = cq_rope_q_load(inv_rope_tab, O_fp8_out, static_cast<size_t>(m),
+                                  static_cast<size_t>(m) * kCqsp64HeadsAll, tid);
+        }
         const int win_start = max(0, pos - ds41::kSwaWindow + 1);
         const int win_len   = pos - win_start + 1;
         const int tk = (ratio > 0 && src_idx >= 0 && comp_kv_fp4_pool != nullptr) ? comp_topk_n_sp[m] : 0;
@@ -1936,7 +1965,7 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_kern
         const size_t h_row_base = static_cast<size_t>(m) * kCqsp64HeadsAll;
         const size_t h_r0 = h_row_base + h_base + g;
         const size_t h_r1 = h_row_base + h_base + g + 8;
-        const float2* rope_sc = cq_inv_rope_table(O_fp8_out, h_row_base);
+        const float2* rope_sc = cq_inv_rope_row_ptr(inv_rope_tab, O_fp8_out, static_cast<size_t>(m), h_row_base);
         uint8_t* smOut_fp8 = reinterpret_cast<uint8_t*>(smQ_u4); // 32,768 B (64 x 512)
         uint8_t* smOut_sc  = smOut_fp8 + 32768;                  //  1,024 B (64 x 16)
 
@@ -2385,7 +2414,8 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
     float softmax_scale,
     int M_sp, int layer_id, int num_layers, int src_idx, int ratio,
     int inline_win_p0,
-    const __nv_bfloat16* __restrict__ swa_bf16 = nullptr
+    const __nv_bfloat16* __restrict__ swa_bf16 = nullptr,
+    const float2* __restrict__ inv_rope_tab = nullptr
 ) {
     const int bid = static_cast<int>(blockIdx.x);
     const int nblk = static_cast<int>(gridDim.x);
@@ -2450,7 +2480,10 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
 
         const int slot = slot_ids_sp[m], pos = positions_sp[m];
         CqRopeQ rope;                                // while Q is in flight; this head group's copy of the table
-        if constexpr (ROPE_Q) rope = cq_rope_q_load(O_fp8_out, static_cast<size_t>(m) * kCqsp64HeadsAll + h_base, tid);
+        if constexpr (ROPE_Q) {
+            rope = cq_rope_q_load(inv_rope_tab, O_fp8_out, static_cast<size_t>(m),
+                                  static_cast<size_t>(m) * kCqsp64HeadsAll + h_base, tid);
+        }
         const InlineWindow window(pos);
         const int win_len = window.count;
         const int tk = (ratio > 0 && src_idx >= 0 && comp_kv_fp4_pool != nullptr && comp_topk_phys_sp != nullptr)
@@ -2798,7 +2831,7 @@ __global__ __launch_bounds__(256, 1) void rt_prefill_csa2_flash_attn_cqsp64_half
         const size_t h_row_base = static_cast<size_t>(m) * 64u;
         const size_t h_r0 = h_row_base + static_cast<size_t>(h_base + g);
         const size_t h_r1 = h_row_base + static_cast<size_t>(h_base + g + 8);
-        const float2* rope_sc = cq_inv_rope_table(O_fp8_out, h_row_base + h_base);
+        const float2* rope_sc = cq_inv_rope_row_ptr(inv_rope_tab, O_fp8_out, static_cast<size_t>(m), h_row_base + h_base);
         #pragma unroll
         for (int bh = 0; bh < 8; ++bh) {
             __nv_bfloat162 bf0[4], bf1[4];
@@ -3196,6 +3229,7 @@ struct Cqsp64HalfRegQArgs {
     float softmax_scale;
     int M_sp, layer_id, num_layers, src_idx, ratio, inline_win_p0;
     const __nv_bfloat16* swa_bf16;
+    const float2* inv_rope_tab;
 };
 
 template <int Q_PER_CTA, bool WRITE_O_BF16, bool ROPE_Q = false>
@@ -3211,7 +3245,7 @@ inline cudaError_t launch_cqsp64_halfregq_fast_start(const Cqsp64HalfRegQArgs& a
             a.Q_sp, a.kv_win_mxfp8, a.win_ring, a.comp_kv_fp4_pool, a.comp_topk_phys_sp, a.comp_topk_n_sp,
             a.slot_ids_sp, a.positions_sp, a.attn_sink, a.sink_dtype, a.inv_rope,
             a.O_sp, a.O_fp8_out, a.O_sc_out, a.softmax_scale,
-            a.M_sp, a.layer_id, a.num_layers, a.src_idx, a.ratio, a.inline_win_p0, a.swa_bf16);
+            a.M_sp, a.layer_id, a.num_layers, a.src_idx, a.ratio, a.inline_win_p0, a.swa_bf16, a.inv_rope_tab);
     return cudaGetLastError();
 }
 
@@ -3242,7 +3276,8 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
     int qtiled_mode_override = -999,
     const __nv_bfloat16* swa_bf16 = nullptr,
     bool rope_q = false,                             // Q_sp has no forward RoPE yet: apply it here (FP8 output only)
-    int fast_start_override = -1
+    int fast_start_override = -1,
+    const float2* inv_rope_tab = nullptr             // optional prebuilt [M_sp, 32] float2 table (reused across layers)
 ) {
     if (M_sp <= 0) return cudaSuccess;
     if (rope_q && (freqs32 == nullptr || O_sp != nullptr || q_per_cta_override > 1)) return cudaErrorInvalidValue;
@@ -3268,7 +3303,8 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
               batch_win_prev_sp != nullptr,
               O_fp8_out != nullptr && O_sc_out != nullptr, env_cqsp64_all_chunks());
     const bool inv_rope = (freqs32 != nullptr);
-    if (inv_rope) {
+    const float2* eff_inv_rope_tab = inv_rope ? inv_rope_tab : nullptr;
+    if (inv_rope && eff_inv_rope_tab == nullptr) {
         if (O_fp8_out == nullptr || O_sc_out == nullptr) return cudaErrorInvalidValue; // no room for the table
         rt_prefill_cqsp64_inv_rope_table_kernel<<<(M_sp + 7) / 8, 256, 0, stream>>>(
             positions_sp, freqs32, O_fp8_out, M_sp, qt_plan == Cqsp64QtiledPlan::Baseline ? 1 : 4);
@@ -3279,7 +3315,8 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
         const Cqsp64HalfRegQArgs a{
             Q_sp, kv_win_mxfp8, win_ring, csa ? comp_kv_fp4_pool : nullptr, csa ? comp_topk_phys_sp : nullptr,
             comp_topk_n_sp, slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope, O_sp, O_fp8_out, O_sc_out,
-            softmax_scale, M_sp, layer_id, num_layers, csa ? src_idx : -1, csa ? ratio : 0, inline_win_p0, swa_bf16};
+            softmax_scale, M_sp, layer_id, num_layers, csa ? src_idx : -1, csa ? ratio : 0, inline_win_p0,
+            swa_bf16, eff_inv_rope_tab};
         if (!csa) {
             if (rope_q) return launch_cqsp64_halfregq_fast_start<0, false, true>(a, stream);
             return write_o ? launch_cqsp64_halfregq_fast_start<0, true>(a, stream)
@@ -3301,19 +3338,19 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
                 Q_sp, kv_win_mxfp8, win_ring, nullptr, nullptr, comp_topk_n_sp,
                 slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
                 O_sp, O_fp8_out, O_sc_out, softmax_scale,
-                M_sp, layer_id, num_layers, -1, 0, inline_win_p0, swa_bf16);
+                M_sp, layer_id, num_layers, -1, 0, inline_win_p0, swa_bf16, eff_inv_rope_tab);
         } else if (rope_q) {
             rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<0, 1, false, false, true><<<grid, 256, kCqsp64HalfRegQSmemBytes, stream>>>(
                 Q_sp, kv_win_mxfp8, win_ring, nullptr, nullptr, comp_topk_n_sp,
                 slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
                 nullptr, O_fp8_out, O_sc_out, softmax_scale,
-                M_sp, layer_id, num_layers, -1, 0, inline_win_p0, swa_bf16);
+                M_sp, layer_id, num_layers, -1, 0, inline_win_p0, swa_bf16, eff_inv_rope_tab);
         } else {
             rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<0, 1, false><<<grid, 256, kCqsp64HalfRegQSmemBytes, stream>>>(
                 Q_sp, kv_win_mxfp8, win_ring, nullptr, nullptr, comp_topk_n_sp,
                 slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
                 nullptr, O_fp8_out, O_sc_out, softmax_scale,
-                M_sp, layer_id, num_layers, -1, 0, inline_win_p0, swa_bf16);
+                M_sp, layer_id, num_layers, -1, 0, inline_win_p0, swa_bf16, eff_inv_rope_tab);
         }
         return cudaGetLastError();
     }
@@ -3324,19 +3361,19 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
                 Q_sp, kv_win_mxfp8, win_ring, comp_kv_fp4_pool, comp_topk_phys_sp, comp_topk_n_sp,
                 slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
                 O_sp, O_fp8_out, O_sc_out, softmax_scale,
-                M_sp, layer_id, num_layers, src_idx, ratio, inline_win_p0, swa_bf16);
+                M_sp, layer_id, num_layers, src_idx, ratio, inline_win_p0, swa_bf16, eff_inv_rope_tab);
         } else if (rope_q) {
             rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<4, 1, false, false, true><<<grid, 256, kCqsp64HalfRegQSmemBytes, stream>>>(
                 Q_sp, kv_win_mxfp8, win_ring, comp_kv_fp4_pool, comp_topk_phys_sp, comp_topk_n_sp,
                 slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
                 nullptr, O_fp8_out, O_sc_out, softmax_scale,
-                M_sp, layer_id, num_layers, src_idx, ratio, inline_win_p0, swa_bf16);
+                M_sp, layer_id, num_layers, src_idx, ratio, inline_win_p0, swa_bf16, eff_inv_rope_tab);
         } else {
             rt_prefill_csa2_flash_attn_cqsp64_halfregq_kernel<4, 1, false><<<grid, 256, kCqsp64HalfRegQSmemBytes, stream>>>(
                 Q_sp, kv_win_mxfp8, win_ring, comp_kv_fp4_pool, comp_topk_phys_sp, comp_topk_n_sp,
                 slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
                 nullptr, O_fp8_out, O_sc_out, softmax_scale,
-                M_sp, layer_id, num_layers, src_idx, ratio, inline_win_p0, swa_bf16);
+                M_sp, layer_id, num_layers, src_idx, ratio, inline_win_p0, swa_bf16, eff_inv_rope_tab);
         }
         return cudaGetLastError();
     }
@@ -3355,7 +3392,7 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
                 slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
                 WO ? O_sp : nullptr, O_fp8_out, O_sc_out, softmax_scale,
                 M_sp, layer_id, num_layers, src_idx, ratio, max_pages_per_slot,
-                inline_win_p0, comp_topk_phys_sp);
+                inline_win_p0, comp_topk_phys_sp, eff_inv_rope_tab);
         } else {
             rt_prefill_csa2_flash_attn_cqsp64_kernel<QPC, WO, false, RQ><<<grid, 256, kCqsp64FlashSmemBytes, stream>>>(
                 Q_sp, swa_bf16 ? nullptr : kv_win_mxfp8, swa_bf16 ? swa_bf16 : kv_win_cur, win_ring, batch_win_prev_sp,
@@ -3363,7 +3400,7 @@ inline cudaError_t launch_prefill_csa2_flash_attn_cqsp64(
                 slot_ids_sp, positions_sp, attn_sink, sink_dtype, inv_rope,
                 WO ? O_sp : nullptr, O_fp8_out, O_sc_out, softmax_scale,
                 M_sp, layer_id, num_layers, src_idx, ratio, max_pages_per_slot,
-                inline_win_p0, nullptr);
+                inline_win_p0, nullptr, eff_inv_rope_tab);
         }
     };
     const std::false_type no{};

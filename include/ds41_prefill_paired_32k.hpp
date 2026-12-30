@@ -157,6 +157,14 @@ struct Paired32kScratchBytes {
     }
 };
 
+// Exact padded row count matching `d_pre_mix_a_` in `22_init_lifecycle.cuh` so
+// O(1) L20 pointer swap (`d_pre_mix_a_ <-> d_p32k_pre_mix_a_`) never under-allocates
+// on non-cyclic tail gather (`DS41_CED_CYCLIC4_SP=0`) for TP3 or TP4.
+inline constexpr size_t pre_mix_a_alloc_rows(int32_t max_batch_tokens, int32_t world) noexcept {
+    const int64_t alloc = tp::sp_alloc_rows(max_batch_tokens, tp::sp_layout_world(world));
+    return static_cast<size_t>(((alloc + 3) / 4) * 4);
+}
+
 inline Paired32kScratchBytes compute_scratch_bytes(
     int32_t max_batch_tokens     = kFullChunkTokens,
     int32_t inter_rank           = kMoeInterPerRank,
@@ -168,6 +176,7 @@ inline Paired32kScratchBytes compute_scratch_bytes(
 
     const size_t max_m      = static_cast<size_t>(max_batch_tokens);
     const size_t max_m_pad  = static_cast<size_t>(tp::sp_pad_rows(max_batch_tokens, tp::sp_layout_world(world)));
+    const size_t pm_a_rows  = pre_mix_a_alloc_rows(max_batch_tokens, world);
     const size_t max_m_sp   = static_cast<size_t>(tp::sp_stride(max_batch_tokens, tp::sp_layout_world(world)));
     const size_t max_pairs  = max_m * static_cast<size_t>(kTopK);
     const size_t i_rank     = static_cast<size_t>(inter_rank);
@@ -182,7 +191,7 @@ inline Paired32kScratchBytes compute_scratch_bytes(
     s.moe_act_sc_extra  = old_act_sc;
     s.csr_extra         = old_csr_arr + 3u * static_cast<size_t>(kNumRoutedExperts + 1) * sizeof(int32_t);
     s.shared_act_extra  = max_m * (i_sh + (i_sh / 32u));
-    s.mhc_state_extra   = max_m_pad * static_cast<size_t>(kHcMult) * sizeof(float)
+    s.mhc_state_extra   = pm_a_rows * static_cast<size_t>(kHcMult) * sizeof(float)
                         + max_m * static_cast<size_t>(kHcMult + kHcMult + 16) * sizeof(float);
     s.idx_topk_extra    = max_m_sp * static_cast<size_t>(kIndexTopK) * sizeof(int32_t)
                         + max_m_sp * sizeof(int32_t);

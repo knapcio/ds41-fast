@@ -623,7 +623,7 @@ bool Ds41Tp4Runtime::init(
             !alloc_z(&d_c4_ccnt_sp_, static_cast<size_t>(c4_cand_sp_cap_) * sizeof(int32_t), "d_c4_ccnt_sp"))) ||
         !alloc_z(&d_batch_win_prev_, static_cast<size_t>(max_M) * kSwaWindow * sizeof(int32_t), "d_batch_win_prev") ||
         !alloc_z(&d_slot_base_pos_, static_cast<size_t>(cfg_.max_slots) * sizeof(int32_t), "d_slot_base_pos") ||
-        !alloc_rows(alloc_carveout_z, &d_h4_a_, static_cast<size_t>(max_m_pad4), kHcMult * H * sizeof(__nv_bfloat16), "d_h4_a") ||
+        !alloc_rows(alloc_carveout_z, &d_h4_a_, static_cast<size_t>(max_m_pad4 + 8), kHcMult * H * sizeof(__nv_bfloat16), "d_h4_a") ||
         !alloc_rows(alloc_carveout_z, &d_h4_b_, static_cast<size_t>(max_m_pad4 + 8), kHcMult * H * sizeof(__nv_bfloat16), "d_h4_b") ||
         !alloc_z(&d_pre_mix_a_, static_cast<size_t>(max_m_pad4) * kHcMult * sizeof(float), "d_pre_mix_a") ||
         !alloc_z(&d_pre_mix_b_, static_cast<size_t>(max_M) * kHcMult * sizeof(float), "d_pre_mix_b") ||
@@ -1209,19 +1209,32 @@ bool Ds41Tp4Runtime::init(
         destroy();
         return false;
     }
-    // Higham-Certified Prefill CSA2 Sub-Page Pruner Workspace (~155-310 KiB)
+    // Higham-Certified Prefill CSA2 Sub-Page Pruner Workspace (4-way LRU per KV source when Q8 is active)
     csa2_cert_max_pages_ = ((std::max(kv_pool_.max_pages_per_slot(), 64) + 63) & ~63);
     prefill_indexer_q8_  = ds41::csa2_prune::env_prefill_indexer_q8();
     {
-        // Certificates that outlive a call need one workspace per KV source.
+        const int    n_ways  = prefill_indexer_q8_ ? ds41::csa2_prune::kCertLruWays : 1;
         const size_t n_src   = prefill_indexer_q8_ ? static_cast<size_t>(kNumKvSources) : 1u;
-        const size_t n_pages = n_src * static_cast<size_t>(csa2_cert_max_pages_);
+        const size_t n_pages = static_cast<size_t>(n_ways) * n_src * static_cast<size_t>(csa2_cert_max_pages_);
         const size_t n_super = n_pages / static_cast<size_t>(ds41::csa2_prune::kSuperPagePages);
         if (!alloc_z(&d_csa2_super_c_, n_super * sizeof(ds41::longctx::PackedIndexPage), "d_csa2_super_c") ||
             !alloc_z(&d_csa2_r_lo_, n_pages * sizeof(float), "d_csa2_r_lo") ||
             !alloc_z(&d_csa2_r_hi_, n_pages * sizeof(float), "d_csa2_r_hi")) {
             destroy();
             return false;
+        }
+        kv_pool_.csa2_certs().set_ways(n_ways);
+    }
+    {
+        const int inv_slots = ds41::cold_prefill::inv_rope_cache_slot_count(W);
+        const int inv_cap   = ds41::cold_prefill::inv_rope_cache_slot_cap(max_M, W);
+        const size_t inv_n  = ds41::cold_prefill::inv_rope_cache_total_float2s(max_M, W);
+        if (inv_n > 0) {
+            if (!alloc_z(&d_cqsp64_inv_rope_tab_, inv_n * sizeof(float2), "d_cqsp64_inv_rope_tab")) {
+                destroy();
+                return false;
+            }
+            cqsp64_inv_rope_cache_.configure(inv_slots, inv_cap);
         }
     }
     tp4_idx_max_m_ = 0;
@@ -4868,6 +4881,8 @@ void Ds41Tp4Runtime::destroy() {
     lctx_ws_max_m_ = 0; lctx_ws_max_c_len_ = 0;
     freep(d_csa2_super_c_); freep(d_csa2_r_lo_); freep(d_csa2_r_hi_);
     csa2_cert_max_pages_ = 0;
+    freep(d_cqsp64_inv_rope_tab_);
+    cqsp64_inv_rope_cache_.configure(0, 0);
     freep(d_tp4_idx_local_val_); freep(d_tp4_idx_local_idx_);
     freep(d_tp4_idx_gather_val_); freep(d_tp4_idx_gather_idx_);
     tp4_idx_max_m_ = 0;

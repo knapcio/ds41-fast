@@ -172,7 +172,7 @@ bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out, bool* 
         };
 
         const size_t max_m      = static_cast<size_t>(cfg_.max_batch_tokens);
-        const size_t max_m_pad  = static_cast<size_t>(sp_pad(cfg_.max_batch_tokens));
+        const size_t pm_a_rows  = ds41::paired_32k::pre_mix_a_alloc_rows(cfg_.max_batch_tokens, sp_ranks());
         const size_t max_m_sp   = static_cast<size_t>(sp_stride(cfg_.max_batch_tokens));
         const size_t pairs_2x   = 2u * max_m * static_cast<size_t>(kTopK);
         const size_t i_rank     = static_cast<size_t>(p32k_inter_rank_);
@@ -183,7 +183,7 @@ bool Ds41Tp4Runtime::init_paired_32k_cluster_agreed(std::string* err_out, bool* 
             alloc_z(&txn.moe_ag, sb.moe_ag_bytes, "d_p32k_moe_ag") &&
             alloc_z(&txn.sh_fp8, max_m * i_sh, "d_p32k_shared_act_fp8") &&
             alloc_z(&txn.sh_sc, max_m * (i_sh / 32u), "d_p32k_shared_act_sc") &&
-            alloc_z(&txn.pm_a, max_m_pad * kHcMult * sizeof(float), "d_p32k_pre_mix_a") &&
+            alloc_z(&txn.pm_a, pm_a_rows * kHcMult * sizeof(float), "d_p32k_pre_mix_a") &&
             alloc_z(&txn.pm_b, max_m * kHcMult * sizeof(float), "d_p32k_pre_mix_b") &&
             alloc_z(&txn.hc_post, max_m * kHcMult * sizeof(float), "d_p32k_hc_post") &&
             alloc_z(&txn.hc_comb, max_m * 16u * sizeof(float), "d_p32k_hc_comb") &&
@@ -1093,6 +1093,8 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 ds41::prefill_cqsp64::prepare_swa_bf16(
                     mb.qkv_ag_buf, mb.kv_win_cur, static_cast<int>(mb.ro_local), mb.m_sp, stream_);
             }
+            const float2* inv_rope_tab = get_or_build_cqsp64_inv_rope_tab(
+                dev_pos + mb.ro_global, mb.m_sp, freqs32);
             if (!check_cuda(ds41::prefill_cqsp64::launch_prefill_csa2_flash_attn_cqsp64(
                 d_q_local_, mb.qkv_ag_buf, nullptr, kv_pool_.d_win_ring(), nullptr,
                 kv_pool_.d_comp_kv_fp4_pool(), kv_pool_.d_page_tables(),
@@ -1102,7 +1104,7 @@ bool Ds41Tp4Runtime::forward_prefill_pingpong_paired_32k_range(
                 nullptr, mb.act_fp8, mb.act_sc, attn_scale,
                 mb.m_sp, L, kv_pool_.num_layers(), src_idx, ratio,
                 kv_pool_.max_pages_per_slot(), stream_, 0, mb.inline_p0, cq_phys_ptr,
-                -999, contiguous ? mb.kv_win_cur : nullptr, rope_in_flash), "p32k CQSP64 flash", err_out)) return false;
+                -999, contiguous ? mb.kv_win_cur : nullptr, rope_in_flash, -1, inv_rope_tab), "p32k CQSP64 flash", err_out)) return false;
         }
 
         l20_tap_window(L, slot_ids + mb.global_off, positions + mb.global_off, mb.m, mb.qkv_ag_buf, nullptr);

@@ -936,6 +936,7 @@ public:
     int32_t *d_num_active_ = buf<int32_t>(1), *d_expert_rows_ = buf<int32_t>(kTopK), *d_tok_to_pairs_ = buf<int32_t>(kTopK);
     int32_t *d_pair_slot_ = buf<int32_t>(kTopK);
     float *d_router_rw_ = buf<float>(kTopK), *d_pair_rw_ = buf<float>(kTopK);
+    struct { void bump_epoch() noexcept {} } cqsp64_inv_rope_cache_{};
 
 private:
     size_t cap(int l) const { return tp2_cache_dir_.layer(uint32_t(l)).base_cap() + lends(l); }

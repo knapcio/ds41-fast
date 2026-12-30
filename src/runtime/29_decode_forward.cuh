@@ -1338,6 +1338,7 @@ bool Ds41Tp4Runtime::forward_tokens(
                                         cudaMemcpyHostToDevice, stream_), "H2D positions", err_out)) {
             return false;
         }
+        cqsp64_inv_rope_cache_.bump_epoch();
         if (token_ids) {
             std::memcpy(h_fwd_token_ids_, token_ids, meta_i32_bytes);
             if (!check_cuda(cudaMemcpyAsync(d_token_ids_, h_fwd_token_ids_, meta_i32_bytes,
@@ -1878,12 +1879,11 @@ bool Ds41Tp4Runtime::forward_tokens(
                 lm_head_path(M, keep_full_logits_graph_ok) == ds41::lmhead_g16::HeadPath::kG16 &&
                 !queue_token_lists(sample_params, M, err_out)) return false;
 
-            for (int m = 0; m < M; ++m) {
-                sync_dspark_slot_state(slot_ids[m]);
-                if (positions[m] + 1 > kv_pool_.slot_seq_len(slot_ids[m])) {
-                    kv_pool_.set_slot_seq_len(slot_ids[m], positions[m] + 1);
-                }
-            }
+            ds41::cold_prefill::commit_slot_seq_runs(
+                slot_ids, positions, M,
+                [&](int32_t s) { sync_dspark_slot_state(s); },
+                [&](int32_t s) { return kv_pool_.slot_seq_len(s); },
+                [&](int32_t s, int32_t len) { kv_pool_.set_slot_seq_len(s, len); });
             kv_pool_.disarm_completed_resume_redirects(); // DS41_PREFIX_RESUME (no-op unless armed)
             const bool will_auto_seed =
                 auto_seed_dspark_win && M <= std::min(dspark_max_tap_rows_, kSwaWindow);
@@ -4095,12 +4095,11 @@ bool Ds41Tp4Runtime::forward_tokens(
     ced_view.restore();
 
     // Update committed slot sequence lengths for ALL M rows (even when CED stopped early!)
-    for (int m = 0; m < M; ++m) {
-        sync_dspark_slot_state(slot_ids[m]);
-        if (positions[m] + 1 > kv_pool_.slot_seq_len(slot_ids[m])) {
-            kv_pool_.set_slot_seq_len(slot_ids[m], positions[m] + 1);
-        }
-    }
+    ds41::cold_prefill::commit_slot_seq_runs(
+        slot_ids, positions, M,
+        [&](int32_t s) { sync_dspark_slot_state(s); },
+        [&](int32_t s) { return kv_pool_.slot_seq_len(s); },
+        [&](int32_t s, int32_t len) { kv_pool_.set_slot_seq_len(s, len); });
     kv_pool_.disarm_completed_resume_redirects(); // DS41_PREFIX_RESUME: disarm once the replay chunk committed
 
     // Seed official 128-token DSpark SWA KV cache from the captured tail taps on prefill chunks
@@ -4924,6 +4923,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
                         return false;
                     }
                 }
+                cqsp64_inv_rope_cache_.bump_epoch();
                 return true;
             };
 
@@ -5695,6 +5695,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         !check_cuda(cudaMemcpyAsync(d_p32k_token_ids_, token_ids + M1, bytes2, cudaMemcpyHostToDevice, stream_), "p32k H2D tok1", err_out)) {
         return false;
     }
+    cqsp64_inv_rope_cache_.bump_epoch();
 
     // Start (idempotent if engine already started) 4-way Engram prefetch + arm async RoCE.
     struct EngramPrefetchGuard {
@@ -5896,37 +5897,26 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
         return true;
     }
 
-    // Chunk 1 has surviving decoder rows (or LM head): copy rank-local A2 & B2 shards from
-    // d_h4_b_ -> d_h4_a_ and d_p32k_pre_mix_a_ -> d_pre_mix_a_, then hand off cleanly to stock
-    // forward_tokens at L20 entry (100% shared L20..L39, Cyclic-4 CED, DSpark taps, LM head & sampling)!
-    if (Ma2_sp > 0) {
-        if (!check_cuda(cudaMemcpyAsync(
-                d_h4_a_ + ro_a2 * kHcMult * kHiddenSize,
-                d_h4_b_ + ro_a2 * kHcMult * kHiddenSize,
-                static_cast<size_t>(Ma2_sp) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
-                cudaMemcpyDeviceToDevice, stream_), "p32k handoff h4 A2", err_out) ||
-            !check_cuda(cudaMemcpyAsync(
-                d_pre_mix_a_ + ro_a2 * kHcMult,
-                d_p32k_pre_mix_a_ + ro_a2 * kHcMult,
-                static_cast<size_t>(Ma2_sp) * kHcMult * sizeof(float),
-                cudaMemcpyDeviceToDevice, stream_), "p32k handoff pm A2", err_out)) {
-            return fail_after_kv_mutation();
+    // Chunk 1 has surviving decoder rows (or LM head): hand off cleanly to stock forward_tokens at
+    // L20 entry by swapping (d_h4_a_, d_pre_mix_a_) <-> (d_h4_b_, d_p32k_pre_mix_a_) in O(1) instead
+    // of copying Chunk 1's rank-local A2 & B2 shards (167.8 MiB/rank D2D). Both d_h4_a_ and d_h4_b_
+    // have identical (max_m_pad4 + 8) row capacity, d_p32k_pre_mix_a_ is unused inside forward_tokens,
+    // and RAII restores the original pointers before returning on every exit path.
+    struct P32kHandoffSwapGuard {
+        Ds41Tp4Runtime* rt = nullptr;
+        bool active = false;
+        void restore() noexcept {
+            if (active && rt) {
+                std::swap(rt->d_h4_a_, rt->d_h4_b_);
+                std::swap(rt->d_pre_mix_a_, rt->d_p32k_pre_mix_a_);
+                active = false;
+            }
         }
-    }
-    if (Mb2_sp > 0) {
-        if (!check_cuda(cudaMemcpyAsync(
-                d_h4_a_ + ro_b2 * kHcMult * kHiddenSize,
-                d_h4_b_ + ro_b2 * kHcMult * kHiddenSize,
-                static_cast<size_t>(Mb2_sp) * kHcMult * kHiddenSize * sizeof(__nv_bfloat16),
-                cudaMemcpyDeviceToDevice, stream_), "p32k handoff h4 B2", err_out) ||
-            !check_cuda(cudaMemcpyAsync(
-                d_pre_mix_a_ + ro_b2 * kHcMult,
-                d_p32k_pre_mix_a_ + ro_b2 * kHcMult,
-                static_cast<size_t>(Mb2_sp) * kHcMult * sizeof(float),
-                cudaMemcpyDeviceToDevice, stream_), "p32k handoff pm B2", err_out)) {
-            return fail_after_kv_mutation();
-        }
-    }
+        ~P32kHandoffSwapGuard() noexcept { restore(); }
+    };
+    std::swap(d_h4_a_, d_h4_b_);
+    std::swap(d_pre_mix_a_, d_p32k_pre_mix_a_);
+    P32kHandoffSwapGuard p32k_swap_guard{this, true};
     p32k_handoff_l20_active_ = true;
     p32k_handoff_pp_sel_     = pp_sel2;
     p32k_handoff_glp_folded_ = pp_glp_l20_folded;
@@ -5934,8 +5924,10 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
             slot_ids + M1, token_ids + M1, positions + M1, M2,
             sample_params ? (sample_params + M1) : nullptr, out,
             nullptr, nullptr, err_out, prompt_total_len)) {
+        p32k_swap_guard.restore();
         return fail_after_kv_mutation();
     }
+    p32k_swap_guard.restore();
     log_pair_times(); // here run_ms includes the decoder layers and the head
     paired_32k_diag_.last_l20_disp = ds41::paired_32k::L20Disposition::kChunk1Handoff;
     return true;
