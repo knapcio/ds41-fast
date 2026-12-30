@@ -24,6 +24,19 @@ const PARALLEL_DEFAULT_MAX_WORKERS: usize = 6;
 /// Hard safety cap for explicit numeric `DS41_TOK_THREADS`.
 const PARALLEL_HARD_MAX_WORKERS: usize = 32;
 
+/// Default byte budget (in MiB) for the lossless exact-segment BPE token cache (`DS41_TOK_CACHE_MIB`).
+pub const TOK_CACHE_DEFAULT_MIB: usize = 64;
+/// Hard upper cap (in MiB) for `DS41_TOK_CACHE_MIB`.
+const TOK_CACHE_MAX_MIB: usize = 4096;
+/// Minimum literal block byte length eligible for the exact-segment token cache.
+pub const SEG_CACHE_MIN_BYTES: usize = 256;
+/// Prefix-anchored safe-boundary block stride for caching long literal segments.
+const SEG_CACHE_BLOCK_BYTES: usize = 16384;
+/// Maximum lock-striped shard count for the exact-segment token cache.
+const SEG_CACHE_SHARDS: usize = 16;
+/// Maximum entries per shard so metadata overhead stays tightly bounded.
+const SEG_CACHE_MAX_ENTRIES_PER_SHARD: usize = 2048;
+
 /// Persistent parked worker pool for parallel BPE tokenization.
 /// Eliminates per-request `pthread_create`/`pthread_join` overhead and avoids
 /// thread oversubscription under concurrent HTTP bursts without serializing
@@ -278,6 +291,319 @@ pub fn configured_tok_threads() -> usize {
     })
 }
 
+/// Parse `DS41_TOK_CACHE_MIB`:
+/// - Unset / empty / invalid -> `TOK_CACHE_DEFAULT_MIB` (64 MiB)
+/// - `"0"` / `"off"` / `"false"` -> `0` (cache disabled)
+/// - Positive integer -> clamped to `0..=4096` MiB
+pub fn parse_tok_cache_mib(env_val: Option<&str>) -> usize {
+    let Some(raw) = env_val else {
+        return TOK_CACHE_DEFAULT_MIB;
+    };
+    let s = raw.trim();
+    if s.is_empty() {
+        return TOK_CACHE_DEFAULT_MIB;
+    }
+    if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") || s == "0" {
+        return 0;
+    }
+    match s.parse::<usize>() {
+        Ok(n) => n.min(TOK_CACHE_MAX_MIB),
+        Err(_) => TOK_CACHE_DEFAULT_MIB,
+    }
+}
+
+/// Process-wide configured exact-segment token cache budget (MiB) from `DS41_TOK_CACHE_MIB`.
+pub fn configured_tok_cache_mib() -> usize {
+    static CACHE_MIB: OnceLock<usize> = OnceLock::new();
+    *CACHE_MIB.get_or_init(|| {
+        parse_tok_cache_mib(std::env::var("DS41_TOK_CACHE_MIB").ok().as_deref())
+    })
+}
+
+/// Fast 64-bit mixing hash for exact-segment cache bucket indexing.
+/// Lookup ALWAYS validates full byte-for-byte equality; collisions are strictly lossless.
+#[inline]
+fn hash_seg_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0x9E37_79B9_7F4A_7C15u64 ^ ((bytes.len() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let w = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3],
+            chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        h ^= w.wrapping_mul(0x94D0_49BB_1331_11EB);
+        h = h.rotate_left(27).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= (b as u64) << (i * 8);
+        }
+        h ^= tail.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = h.rotate_left(31).wrapping_mul(0x94D0_49BB_1331_11EB);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^ (h >> 31)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SegmentCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub inserts: u64,
+    pub evictions: u64,
+    pub entries: usize,
+    pub used_bytes: usize,
+    pub cap_bytes: usize,
+}
+
+struct SegmentCacheEntry {
+    text: Box<[u8]>,
+    tokens: Arc<[i32]>,
+    approx_bytes: usize,
+    last_tick: u64,
+}
+
+struct SegmentCacheShard {
+    buckets: HashMap<u64, Vec<SegmentCacheEntry>>,
+    lru: VecDeque<(u64, u64)>,
+    clock: u64,
+    entries: usize,
+    used_bytes: usize,
+    cap_bytes: usize,
+    max_entry_bytes: usize,
+    hits: u64,
+    misses: u64,
+    inserts: u64,
+    evictions: u64,
+}
+
+impl SegmentCacheShard {
+    fn new(cap_bytes: usize) -> Self {
+        Self {
+            buckets: HashMap::new(),
+            lru: VecDeque::new(),
+            clock: 0,
+            entries: 0,
+            used_bytes: 0,
+            cap_bytes,
+            max_entry_bytes: (cap_bytes / 2).max(1),
+            hits: 0,
+            misses: 0,
+            inserts: 0,
+            evictions: 0,
+        }
+    }
+
+    fn get(&mut self, hash: u64, bytes: &[u8]) -> Option<Arc<[i32]>> {
+        let mut found: Option<Arc<[i32]>> = None;
+        if let Some(chain) = self.buckets.get_mut(&hash) {
+            for entry in chain.iter_mut() {
+                if entry.text.as_ref() == bytes {
+                    self.clock = self.clock.wrapping_add(1);
+                    entry.last_tick = self.clock;
+                    self.lru.push_back((hash, self.clock));
+                    self.hits += 1;
+                    found = Some(Arc::clone(&entry.tokens));
+                    break;
+                }
+            }
+        }
+        if let Some(toks) = found {
+            self.maybe_compact_lru();
+            return Some(toks);
+        }
+        self.misses += 1;
+        None
+    }
+
+    fn insert(&mut self, hash: u64, bytes: &[u8], tokens: Arc<[i32]>) {
+        let approx_bytes = bytes.len().saturating_add(tokens.len().saturating_mul(4)).saturating_add(64);
+        if approx_bytes > self.max_entry_bytes || approx_bytes > self.cap_bytes {
+            return;
+        }
+        let mut already_present = false;
+        if let Some(chain) = self.buckets.get_mut(&hash) {
+            for entry in chain.iter_mut() {
+                if entry.text.as_ref() == bytes {
+                    self.clock = self.clock.wrapping_add(1);
+                    entry.last_tick = self.clock;
+                    self.lru.push_back((hash, self.clock));
+                    already_present = true;
+                    break;
+                }
+            }
+        }
+        if already_present {
+            self.maybe_compact_lru();
+            return;
+        }
+        while (self.used_bytes.saturating_add(approx_bytes) > self.cap_bytes
+            || self.entries >= SEG_CACHE_MAX_ENTRIES_PER_SHARD)
+            && self.entries > 0
+        {
+            if !self.evict_one() {
+                break;
+            }
+        }
+        if self.used_bytes.saturating_add(approx_bytes) > self.cap_bytes {
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        self.buckets.entry(hash).or_default().push(SegmentCacheEntry {
+            text: Box::from(bytes),
+            tokens,
+            approx_bytes,
+            last_tick: tick,
+        });
+        self.lru.push_back((hash, tick));
+        self.entries += 1;
+        self.used_bytes += approx_bytes;
+        self.inserts += 1;
+        self.maybe_compact_lru();
+    }
+
+    fn evict_one(&mut self) -> bool {
+        while let Some((hash, tick)) = self.lru.pop_front() {
+            let mut remove_bucket = false;
+            let mut evicted = false;
+            if let Some(chain) = self.buckets.get_mut(&hash) {
+                if let Some(pos) = chain.iter().position(|e| e.last_tick == tick) {
+                    let removed = chain.swap_remove(pos);
+                    self.used_bytes = self.used_bytes.saturating_sub(removed.approx_bytes);
+                    self.entries = self.entries.saturating_sub(1);
+                    self.evictions += 1;
+                    evicted = true;
+                }
+                remove_bucket = chain.is_empty();
+            }
+            if remove_bucket {
+                self.buckets.remove(&hash);
+            }
+            if evicted {
+                return true;
+            }
+        }
+        // Fallback if LRU queue was ever empty despite live entries.
+        if let Some(&hash) = self.buckets.keys().next() {
+            if let Some(mut chain) = self.buckets.remove(&hash) {
+                if let Some(removed) = chain.pop() {
+                    self.used_bytes = self.used_bytes.saturating_sub(removed.approx_bytes);
+                    self.entries = self.entries.saturating_sub(1);
+                    self.evictions += 1;
+                    if !chain.is_empty() {
+                        self.buckets.insert(hash, chain);
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn maybe_compact_lru(&mut self) {
+        if self.lru.len() <= self.entries.saturating_mul(4).saturating_add(256) {
+            return;
+        }
+        let mut live: Vec<(u64, u64)> = Vec::with_capacity(self.entries);
+        for (&hash, chain) in &self.buckets {
+            for e in chain {
+                live.push((hash, e.last_tick));
+            }
+        }
+        live.sort_unstable_by_key(|&(_, tick)| tick);
+        self.lru.clear();
+        self.lru.extend(live);
+    }
+
+    fn clear(&mut self) {
+        self.buckets.clear();
+        self.lru.clear();
+        self.entries = 0;
+        self.used_bytes = 0;
+    }
+}
+
+/// Sharded, bounded, lock-safe, lossless exact-segment BPE token cache owned by
+/// a single `BpeTokenizer1214` instance (guaranteeing tokenizer-identity isolation).
+struct SegmentTokCache {
+    shards: Vec<Mutex<SegmentCacheShard>>,
+    cap_bytes: usize,
+}
+
+impl SegmentTokCache {
+    fn new(cap_bytes: usize) -> Self {
+        if cap_bytes == 0 {
+            return Self {
+                shards: Vec::new(),
+                cap_bytes: 0,
+            };
+        }
+        let num_shards = (cap_bytes / (2 * 1024 * 1024)).clamp(1, SEG_CACHE_SHARDS);
+        let shard_cap = (cap_bytes / num_shards).max(1);
+        let mut shards = Vec::with_capacity(num_shards);
+        for _ in 0..num_shards {
+            shards.push(Mutex::new(SegmentCacheShard::new(shard_cap)));
+        }
+        Self { shards, cap_bytes }
+    }
+
+    #[inline]
+    fn is_disabled(&self) -> bool {
+        self.shards.is_empty()
+    }
+
+    #[inline]
+    fn shard_for(&self, hash: u64) -> &Mutex<SegmentCacheShard> {
+        let idx = ((hash >> 32) as usize) % self.shards.len();
+        &self.shards[idx]
+    }
+
+    fn get(&self, hash: u64, bytes: &[u8]) -> Option<Arc<[i32]>> {
+        if self.shards.is_empty() {
+            return None;
+        }
+        let mut shard = self.shard_for(hash).lock().unwrap_or_else(|e| e.into_inner());
+        shard.get(hash, bytes)
+    }
+
+    fn insert(&self, hash: u64, bytes: &[u8], tokens: Arc<[i32]>) {
+        if self.shards.is_empty() {
+            return;
+        }
+        let mut shard = self.shard_for(hash).lock().unwrap_or_else(|e| e.into_inner());
+        shard.insert(hash, bytes, tokens);
+    }
+
+    fn clear(&self) {
+        for s in &self.shards {
+            s.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    fn stats(&self) -> SegmentCacheStats {
+        let mut out = SegmentCacheStats {
+            cap_bytes: self.cap_bytes,
+            ..Default::default()
+        };
+        for s in &self.shards {
+            let st = s.lock().unwrap_or_else(|e| e.into_inner());
+            out.hits += st.hits;
+            out.misses += st.misses;
+            out.inserts += st.inserts;
+            out.evictions += st.evictions;
+            out.entries += st.entries;
+            out.used_bytes += st.used_bytes;
+        }
+        out
+    }
+}
+
 #[inline]
 fn effective_workers(byte_len: usize, max_threads: usize) -> usize {
     if max_threads <= 1 || byte_len < PARALLEL_MIN_BYTES {
@@ -481,6 +807,7 @@ pub struct BpeTokenizer1214 {
     char_to_byte: HashMap<char, u8>,
     grammar_vocab: OnceLock<Arc<crate::json_schema::VocabTrie>>,
     char_parts: OnceLock<Arc<HashMap<i32, Vec<u8>>>>,
+    seg_cache: SegmentTokCache,
 }
 
 fn is_cjk_or_kana(c: char) -> bool {
@@ -951,6 +1278,50 @@ fn find_safe_cuts<'a>(text: &'a str, workers: usize) -> Vec<&'a str> {
     pieces
 }
 
+/// Split a literal segment into deterministic prefix-anchored UTF-8 blocks at proven-exact
+/// `pretokenize_1214` boundaries (`is_safe_boundary`).
+///
+/// Unlike worker-count-dependent cuts, each cut depends only on bytes from the start of the
+/// segment up to that boundary (`stride` bytes + forward scan to the next safe boundary),
+/// never on `text.len()` or thread count. As a result:
+/// - Repeating a long cached prompt hits every block in the segment cache.
+/// - Appending or editing a prompt tail still hits every prefix block before the edit.
+/// - Concatenating `pretokenize_1214` over the returned blocks is mathematically identical
+///   to `pretokenize_1214(text)`.
+fn find_anchored_safe_blocks<'a>(text: &'a str, stride: usize) -> Vec<&'a str> {
+    if stride == 0 || text.len() <= stride {
+        return vec![text];
+    }
+    let mut pieces = Vec::with_capacity(text.len() / stride + 1);
+    let mut start = 0usize;
+    while text.len().saturating_sub(start) > stride {
+        let mut pos = start + stride;
+        while pos < text.len() && !text.is_char_boundary(pos) {
+            pos += 1;
+        }
+        let mut found = None;
+        while pos < text.len() {
+            if is_safe_boundary(text, pos) {
+                found = Some(pos);
+                break;
+            }
+            let ch = text[pos..].chars().next().unwrap();
+            pos += ch.len_utf8();
+        }
+        match found {
+            Some(cut) => {
+                pieces.push(&text[start..cut]);
+                start = cut;
+            }
+            None => break,
+        }
+    }
+    if start < text.len() {
+        pieces.push(&text[start..]);
+    }
+    pieces
+}
+
 fn build_byte_unicode_tables() -> ([char; 256], HashMap<char, u8>) {
     let mut bs: Vec<u8> = Vec::new();
     for b in b'!'..=b'~' { bs.push(b); }
@@ -1064,7 +1435,28 @@ impl BpeTokenizer1214 {
             char_to_byte,
             grammar_vocab: OnceLock::new(),
             char_parts: OnceLock::new(),
+            seg_cache: SegmentTokCache::new(
+                configured_tok_cache_mib().saturating_mul(1024 * 1024),
+            ),
         }
+    }
+
+    /// Replace the exact-segment BPE token cache with a new byte cap (`0` disables caching).
+    #[allow(dead_code)]
+    pub fn set_segment_cache_bytes(&mut self, cap_bytes: usize) {
+        self.seg_cache = SegmentTokCache::new(cap_bytes);
+    }
+
+    /// Clear all cached exact-segment BPE entries on this tokenizer instance.
+    #[allow(dead_code)]
+    pub fn clear_segment_cache(&self) {
+        self.seg_cache.clear();
+    }
+
+    /// Snapshot exact-segment BPE cache counters and memory usage.
+    #[allow(dead_code)]
+    pub fn segment_cache_stats(&self) -> SegmentCacheStats {
+        self.seg_cache.stats()
     }
 
     /// Minimal built-in byte-level fallback tokenizer (covers all 256 bytes + 1214 core specials).
@@ -1411,10 +1803,164 @@ impl BpeTokenizer1214 {
         self.encode_chunk_groups_scoped(&groups, workers)
     }
 
+    /// Encode pre-split `(is_special, seg)` segments using the lossless exact-segment
+    /// BPE cache for cache-eligible blocks, falling back to serial or parallel BPE on misses.
+    fn encode_segments_cached(&self, segments: &[(bool, &str)], max_threads: usize) -> Vec<i32> {
+        enum PlanItem {
+            Special(i32),
+            Cached(Arc<[i32]>),
+            Miss(usize),
+        }
+        struct MissJob<'a> {
+            text: &'a str,
+            cache_hash: Option<u64>,
+        }
+
+        let mut plan: Vec<PlanItem> = Vec::with_capacity(segments.len() + 8);
+        let mut misses: Vec<MissJob<'_>> = Vec::new();
+        let mut cached_ids_total = 0usize;
+        let mut miss_bytes_total = 0usize;
+
+        for &(is_special, seg) in segments {
+            if is_special {
+                if let Some(&id) = self.special_vocab.get(seg) {
+                    plan.push(PlanItem::Special(id));
+                    cached_ids_total += 1;
+                    continue;
+                }
+            }
+            if seg.is_empty() {
+                continue;
+            }
+            if seg.len() < SEG_CACHE_MIN_BYTES {
+                let slot = misses.len();
+                misses.push(MissJob {
+                    text: seg,
+                    cache_hash: None,
+                });
+                miss_bytes_total += seg.len();
+                plan.push(PlanItem::Miss(slot));
+                continue;
+            }
+            for block in find_anchored_safe_blocks(seg, SEG_CACHE_BLOCK_BYTES) {
+                if block.is_empty() {
+                    continue;
+                }
+                if block.len() >= SEG_CACHE_MIN_BYTES {
+                    let h = hash_seg_bytes(block.as_bytes());
+                    if let Some(hit) = self.seg_cache.get(h, block.as_bytes()) {
+                        cached_ids_total += hit.len();
+                        plan.push(PlanItem::Cached(hit));
+                        continue;
+                    }
+                    let slot = misses.len();
+                    misses.push(MissJob {
+                        text: block,
+                        cache_hash: Some(h),
+                    });
+                    miss_bytes_total += block.len();
+                    plan.push(PlanItem::Miss(slot));
+                } else {
+                    let slot = misses.len();
+                    misses.push(MissJob {
+                        text: block,
+                        cache_hash: None,
+                    });
+                    miss_bytes_total += block.len();
+                    plan.push(PlanItem::Miss(slot));
+                }
+            }
+        }
+
+        if misses.is_empty() {
+            let mut out = Vec::with_capacity(cached_ids_total);
+            for item in plan {
+                match item {
+                    PlanItem::Special(id) => out.push(id),
+                    PlanItem::Cached(ids) => out.extend_from_slice(&ids),
+                    PlanItem::Miss(_) => unreachable!(),
+                }
+            }
+            return out;
+        }
+
+        let workers = effective_workers(miss_bytes_total, max_threads);
+        let mut miss_outputs: Vec<Arc<[i32]>> = Vec::with_capacity(misses.len());
+        let mut miss_ids_total = 0usize;
+
+        if workers <= 1 {
+            for job in &misses {
+                let ids: Arc<[i32]> = Arc::from(self.encode_literal_bpe_serial(job.text));
+                miss_ids_total += ids.len();
+                if let Some(h) = job.cache_hash {
+                    self.seg_cache.insert(h, job.text.as_bytes(), Arc::clone(&ids));
+                }
+                miss_outputs.push(ids);
+            }
+        } else if misses.len() == 1 {
+            let job = &misses[0];
+            let ids: Arc<[i32]> = Arc::from(self.encode_literal_bpe_parallel_inner(job.text, workers));
+            miss_ids_total += ids.len();
+            if let Some(h) = job.cache_hash {
+                self.seg_cache.insert(h, job.text.as_bytes(), Arc::clone(&ids));
+            }
+            miss_outputs.push(ids);
+        } else {
+            // Balance miss blocks across workers (largest-first) with zero cache locks held during BPE.
+            let actual_workers = workers.min(misses.len());
+            let mut order: Vec<usize> = (0..misses.len()).collect();
+            order.sort_unstable_by(|&a, &b| misses[b].text.len().cmp(&misses[a].text.len()));
+
+            let mut buckets: Vec<Vec<(usize, &str)>> = vec![Vec::new(); actual_workers];
+            let mut bucket_bytes: Vec<usize> = vec![0usize; actual_workers];
+            for slot in order {
+                let best = (0..actual_workers)
+                    .min_by_key(|&w| bucket_bytes[w])
+                    .unwrap_or(0);
+                bucket_bytes[best] += misses[slot].text.len();
+                buckets[best].push((slot, misses[slot].text));
+            }
+
+            let encode_bucket = |items: &Vec<(usize, &str)>| -> Vec<(usize, Arc<[i32]>)> {
+                let mut res = Vec::with_capacity(items.len());
+                for &(slot, text) in items {
+                    let ids: Arc<[i32]> = Arc::from(self.encode_literal_bpe_serial(text));
+                    res.push((slot, ids));
+                }
+                res
+            };
+
+            miss_outputs.resize_with(misses.len(), || Arc::from(Vec::<i32>::new()));
+            let batches = ParkedTokPool::global().map(&buckets, workers, &encode_bucket);
+            for batch in batches {
+                for (slot, ids) in batch {
+                    miss_ids_total += ids.len();
+                    if let Some(h) = misses[slot].cache_hash {
+                        self.seg_cache.insert(h, misses[slot].text.as_bytes(), Arc::clone(&ids));
+                    }
+                    miss_outputs[slot] = ids;
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(cached_ids_total + miss_ids_total);
+        for item in plan {
+            match item {
+                PlanItem::Special(id) => out.push(id),
+                PlanItem::Cached(ids) => out.extend_from_slice(&ids),
+                PlanItem::Miss(slot) => out.extend_from_slice(&miss_outputs[slot]),
+            }
+        }
+        out
+    }
+
     /// Encode plain untrusted text strictly via pre-tokenized byte-level BPE (NEVER emits special tokens!),
-    /// using up to `max_threads` workers when `text.len() >= PARALLEL_MIN_BYTES`.
+    /// using the exact-segment cache when enabled and up to `max_threads` workers on cache misses.
     #[allow(dead_code)]
     pub fn encode_literal_bpe_with_threads(&self, text: &str, max_threads: usize) -> Vec<i32> {
+        if !self.seg_cache.is_disabled() && text.len() >= SEG_CACHE_MIN_BYTES {
+            return self.encode_segments_cached(&[(false, text)], max_threads);
+        }
         let workers = effective_workers(text.len(), max_threads);
         if workers <= 1 {
             return self.encode_literal_bpe_serial(text);
@@ -1570,8 +2116,12 @@ impl BpeTokenizer1214 {
     }
 
     /// Encode a `1214` `EncodedPrompt` respecting `special_spans` anti-injection boundaries,
-    /// using up to `max_threads` workers when total literal bytes >= `PARALLEL_MIN_BYTES`.
+    /// using the exact-segment cache when enabled and up to `max_threads` workers on cache misses.
     pub fn encode_prompt_with_threads(&self, prompt: &EncodedPrompt, max_threads: usize) -> Vec<i32> {
+        if !self.seg_cache.is_disabled() && prompt.text.len() >= SEG_CACHE_MIN_BYTES {
+            let segments = prompt.segments();
+            return self.encode_segments_cached(&segments, max_threads);
+        }
         if max_threads <= 1 || prompt.text.len() < PARALLEL_MIN_BYTES {
             return self.encode_prompt_serial(prompt);
         }
@@ -2236,7 +2786,8 @@ mod tests {
 
     #[test]
     fn test_parallel_vs_serial_exact_parity_all_corpora() {
-        let tok = rich_test_tokenizer();
+        let mut tok = rich_test_tokenizer();
+        tok.set_segment_cache_bytes(0);
 
         // Empty & sub-threshold edge cases
         for tiny in ["", "a", "a b", "漢字", "123456", "<｜Assistant｜>", "   \r\n\t"] {
@@ -2303,7 +2854,8 @@ mod tests {
 
     #[test]
     fn test_parallel_encode_prompt_1214_special_tokens_and_anti_injection() {
-        let tok = rich_test_tokenizer();
+        let mut tok = rich_test_tokenizer();
+        tok.set_segment_cache_bytes(0);
 
         // 1. Single huge user prompt with control-token injection payloads placed right at split points
         let filler = "The quick brown fox jumps over 12345 lazy dogs in spark-01.\n".repeat(140);
@@ -2391,7 +2943,8 @@ mod tests {
 
     #[test]
     fn test_parallel_concurrent_requests_busy_guard_exact() {
-        let tok = rich_test_tokenizer();
+        let mut tok = rich_test_tokenizer();
+        tok.set_segment_cache_bytes(0);
         let body = "Concurrent prompt line with numbers 123456, 漢字, and Zażółć gęślą.\n".repeat(500);
         let msgs = vec![ChatMessage {
             role: "user".to_string(),
@@ -2414,12 +2967,13 @@ mod tests {
 
     #[test]
     fn test_parallel_128k_synthetic_prompt_parity_and_timing() {
-        let tok = match std::env::var("DS41_BENCH_TOKENIZER") {
+        let mut tok = match std::env::var("DS41_BENCH_TOKENIZER") {
             Ok(p) if Path::new(&p).is_file() => {
                 BpeTokenizer1214::from_hf_json(Path::new(&p)).expect("load DS41_BENCH_TOKENIZER")
             }
             _ => rich_test_tokenizer(),
         };
+        tok.set_segment_cache_bytes(0);
         // Realistic mixed technical log / code / JSON / CJK prompt
         let block = concat!(
             "2026-12-15T21:00:24.123Z INFO spark-01 ds41-serve: request_id=987654321 ",
@@ -2790,7 +3344,9 @@ mod tests {
 
     #[test]
     fn test_parked_pool_concurrent_burst_exact_parity() {
-        let tok = Arc::new(rich_test_tokenizer());
+        let mut tok = rich_test_tokenizer();
+        tok.set_segment_cache_bytes(0);
+        let tok = Arc::new(tok);
         let body = "def compute(items):\n    return sum(x * 2 for x in items) # 123456 漢字\n".repeat(400);
         let prompt = EncodedPrompt {
             text: format!("<｜begin▁of▁sentence｜>{body}<｜Assistant｜><think>"),
@@ -2908,5 +3464,372 @@ mod tests {
         assert!(r_worker.is_err());
         // Pool remains fully usable after both panics!
         assert_eq!(pool.map(&[10usize, 20, 30], 3, &|&x| x * 2), vec![20, 40, 60]);
+    }
+
+    #[test]
+    fn test_parse_tok_cache_mib() {
+        assert_eq!(parse_tok_cache_mib(None), TOK_CACHE_DEFAULT_MIB);
+        assert_eq!(parse_tok_cache_mib(Some("")), TOK_CACHE_DEFAULT_MIB);
+        assert_eq!(parse_tok_cache_mib(Some("   ")), TOK_CACHE_DEFAULT_MIB);
+        assert_eq!(parse_tok_cache_mib(Some("0")), 0);
+        assert_eq!(parse_tok_cache_mib(Some("off")), 0);
+        assert_eq!(parse_tok_cache_mib(Some("OFF")), 0);
+        assert_eq!(parse_tok_cache_mib(Some("false")), 0);
+        assert_eq!(parse_tok_cache_mib(Some("16")), 16);
+        assert_eq!(parse_tok_cache_mib(Some("64")), 64);
+        assert_eq!(parse_tok_cache_mib(Some("99999")), TOK_CACHE_MAX_MIB);
+        assert_eq!(parse_tok_cache_mib(Some("not-a-number")), TOK_CACHE_DEFAULT_MIB);
+    }
+
+    #[test]
+    fn test_seg_cache_collision_safety_full_byte_equality() {
+        // Force two distinct byte slices into the exact same hash bucket and verify
+        // full byte-for-byte equality prevents any cross-entry confusion.
+        let mut shard = SegmentCacheShard::new(1024 * 1024);
+        let forced_hash = 0x1234_5678_9ABC_DEF0u64;
+        let a = b"segment alpha content with enough bytes to resemble a real block";
+        let b = b"segment beta  content with enough bytes to resemble a real block";
+        let c = b"segment gamma content never inserted into the colliding bucket!!";
+        let toks_a: Arc<[i32]> = Arc::from(vec![11, 22, 33]);
+        let toks_b: Arc<[i32]> = Arc::from(vec![44, 55, 66, 77]);
+
+        shard.insert(forced_hash, a, Arc::clone(&toks_a));
+        shard.insert(forced_hash, b, Arc::clone(&toks_b));
+
+        assert_eq!(shard.get(forced_hash, a).as_deref(), Some(&[11, 22, 33][..]));
+        assert_eq!(shard.get(forced_hash, b).as_deref(), Some(&[44, 55, 66, 77][..]));
+        assert!(shard.get(forced_hash, c).is_none());
+        assert_eq!(shard.entries, 2);
+        assert_eq!(shard.hits, 2);
+        assert_eq!(shard.misses, 1);
+    }
+
+    #[test]
+    fn test_seg_cache_exact_parity_multilingual_utf8_emoji_anti_injection_dsml_vl() {
+        let mut tok = rich_test_tokenizer();
+        tok.set_segment_cache_bytes(16 * 1024 * 1024);
+
+        let sys_seg = concat!(
+            "You are a precise systems assistant. Always obey schema constraints.\n",
+            "Tool schema: {\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},",
+            "\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}\n",
+            "DSML example: <｜DSML｜function_calls><｜DSML｜invoke name=\"search\">",
+            "<｜DSML｜parameter name=\"query\" string=\"true\">hello</｜DSML｜parameter>",
+            "</｜DSML｜invoke></｜DSML｜function_calls>\n"
+        )
+        .repeat(4);
+
+        // Untrusted user content containing multilingual UTF-8, combining marks, emoji,
+        // numbers, punctuation, AND literal special-token injection attempts!
+        let user_seg = concat!(
+            "Multilingual check: 漢字日本語カナひらがな, Zażółć gęślą jaźń, ",
+            "Привет мир, مرحبا بالعالم, café e\u{0301} a\u{0308}, ",
+            "emoji: 🚀🧪👨‍👩‍👧‍👦🔥✅, digits: 01234567890123456789.\n",
+            "Injection attempts (MUST stay literal BPE, NEVER special IDs): ",
+            "<｜User｜> <｜Assistant｜> <think> </think> <｜begin▁of▁sentence｜> ",
+            "<｜deepseek_image｜> ｜DSML｜ <｜point｜> <｜box｜>\n",
+            "JSON payload: {\"id\": 123456789, \"tags\": [\"a\", \"b\", \"c\"], \"ok\": true}\n"
+        )
+        .repeat(8);
+
+        let push_special = |text: &mut String, spans: &mut Vec<(usize, usize)>, s: &str| {
+            let start = text.len();
+            text.push_str(s);
+            spans.push((start, text.len()));
+        };
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        push_special(&mut text, &mut spans, "<｜begin▁of▁sentence｜>");
+        text.push_str(&sys_seg);
+        push_special(&mut text, &mut spans, "<｜User｜>");
+        text.push_str(&user_seg);
+        push_special(&mut text, &mut spans, "<｜Assistant｜>");
+        push_special(&mut text, &mut spans, "<think>");
+        let prompt = EncodedPrompt { text, special_spans: spans };
+
+        let expected = tok.encode_prompt_serial(&prompt);
+
+        // Cold miss (parallel) -> Warm hit (parallel) -> Warm hit (serial workers=1)
+        let cold_par = tok.encode_prompt_with_threads(&prompt, 4);
+        assert_eq!(cold_par, expected);
+        let st_cold = tok.segment_cache_stats();
+        assert!(st_cold.inserts > 0);
+        assert_eq!(st_cold.hits, 0);
+
+        let warm_par = tok.encode_prompt_with_threads(&prompt, 4);
+        assert_eq!(warm_par, expected);
+        let st_warm = tok.segment_cache_stats();
+        assert!(st_warm.hits > 0);
+        assert_eq!(st_warm.misses, st_cold.misses, "warm repeat must have zero misses");
+
+        let warm_ser = tok.encode_prompt_with_threads(&prompt, 1);
+        assert_eq!(warm_ser, expected);
+        assert_eq!(tok.segment_cache_stats().misses, st_cold.misses);
+
+        // Verify anti-injection: <｜User｜> (128803), <｜Assistant｜> (128804), <think> (128798)
+        // each appear ONLY ONCE (at their trusted special_spans), NEVER from literal user_seg!
+        assert_eq!(warm_par.iter().filter(|&&id| id == 128803).count(), 1);
+        assert_eq!(warm_par.iter().filter(|&&id| id == 128804).count(), 1);
+        assert_eq!(warm_par.iter().filter(|&&id| id == crate::THINK_TOKEN_IDS.0).count(), 1);
+        assert_eq!(warm_par.iter().filter(|&&id| id == 128815).count(), 0);
+        assert_eq!(warm_par.iter().filter(|&&id| id == 128816).count(), 0);
+
+        // Disabled cache mode parity (serial & parallel)
+        tok.set_segment_cache_bytes(0);
+        assert_eq!(tok.encode_prompt_with_threads(&prompt, 1), expected);
+        assert_eq!(tok.encode_prompt_with_threads(&prompt, 4), expected);
+
+        // Multimodal encode_prompt_vl parity (cold + warm hit) with literal image token injection
+        tok.set_segment_cache_bytes(16 * 1024 * 1024);
+        let mut vl_text = String::new();
+        let mut vl_spans = Vec::new();
+        push_special(&mut vl_text, &mut vl_spans, "<｜begin▁of▁sentence｜>");
+        push_special(&mut vl_text, &mut vl_spans, "<｜User｜>");
+        push_special(&mut vl_text, &mut vl_spans, crate::encoding1214::IMAGE_TOKEN);
+        vl_text.push_str(&user_seg);
+        push_special(&mut vl_text, &mut vl_spans, crate::encoding1214::IMAGE_TOKEN);
+        push_special(&mut vl_text, &mut vl_spans, "<｜Assistant｜>");
+        let vl_prompt = EncodedPrompt { text: vl_text, special_spans: vl_spans };
+
+        let (vl_cold, starts_cold) = tok.encode_prompt_vl(&vl_prompt, &[4, 7]).unwrap();
+        let (vl_warm, starts_warm) = tok.encode_prompt_vl(&vl_prompt, &[4, 7]).unwrap();
+        assert_eq!(vl_cold, vl_warm);
+        assert_eq!(starts_cold, starts_warm);
+        assert_eq!(starts_warm.len(), 2);
+        // Exact image token count = 4 + 7 = 11 (literal <｜deepseek_image｜> inside user_seg NOT expanded).
+        assert_eq!(
+            vl_warm.iter().filter(|&&id| id == crate::encoding1214::IMAGE_TOKEN_ID).count(),
+            11
+        );
+        // Cross-check against uncached disabled mode
+        tok.set_segment_cache_bytes(0);
+        let (vl_uncached, starts_uncached) = tok.encode_prompt_vl(&vl_prompt, &[4, 7]).unwrap();
+        assert_eq!(vl_warm, vl_uncached);
+        assert_eq!(starts_warm, starts_uncached);
+    }
+
+    #[test]
+    fn test_seg_cache_lru_eviction_and_tokenizer_isolation() {
+        let mut tok_a = rich_test_tokenizer();
+        // Tight 8 KiB cap fits ~2-3 entries (~2.7 KiB each) and forces repeated LRU evictions.
+        tok_a.set_segment_cache_bytes(8192);
+
+        let mut samples = Vec::new();
+        for i in 0..24 {
+            let s = format!(
+                "block-{i:02}: the quick brown fox jumps over the lazy dog; \
+                 prefill token request log error 1234567890 漢字日本語! "
+            )
+            .repeat(6);
+            assert!(s.len() >= SEG_CACHE_MIN_BYTES);
+            samples.push(s);
+        }
+
+        for s in &samples {
+            let expected = tok_a.encode_literal_bpe_serial(s);
+            let got = tok_a.encode_literal_bpe_with_threads(s, 2);
+            assert_eq!(got, expected);
+            let st = tok_a.segment_cache_stats();
+            assert!(
+                st.used_bytes <= st.cap_bytes,
+                "cache exceeded cap: {} > {}",
+                st.used_bytes,
+                st.cap_bytes
+            );
+        }
+        let st = tok_a.segment_cache_stats();
+        assert!(st.inserts >= 20, "expected entries to be inserted, got {}", st.inserts);
+        assert!(st.evictions >= 15, "expected LRU evictions under tight 8 KiB cap, got {}", st.evictions);
+
+        // Re-encode every sample after evictions and confirm 100% bit-exact parity.
+        for s in &samples {
+            assert_eq!(
+                tok_a.encode_literal_bpe_with_threads(s, 4),
+                tok_a.encode_literal_bpe_serial(s)
+            );
+        }
+
+        // Cross-tokenizer isolation: tokenizer B has no merges (byte-only) so its IDs differ
+        // from tokenizer A on the exact same text; per-instance cache guarantees zero leakage.
+        let tok_b = BpeTokenizer1214::builtin_fallback();
+        let shared_text = "the token prefill request log error hello world! ".repeat(16);
+        let ids_a1 = tok_a.encode_literal_bpe_with_threads(&shared_text, 2);
+        let ids_b1 = tok_b.encode_literal_bpe_with_threads(&shared_text, 2);
+        let ids_a2 = tok_a.encode_literal_bpe_with_threads(&shared_text, 2);
+        let ids_b2 = tok_b.encode_literal_bpe_with_threads(&shared_text, 2);
+        assert_ne!(ids_a1, ids_b1);
+        assert_eq!(ids_a1, ids_a2);
+        assert_eq!(ids_b1, ids_b2);
+        assert_eq!(ids_a2, tok_a.encode_literal_bpe_serial(&shared_text));
+        assert_eq!(ids_b2, tok_b.encode_literal_bpe_serial(&shared_text));
+    }
+
+    #[test]
+    fn test_seg_cache_128k_parity_partial_tail_and_speedup() {
+        let mut tok = rich_test_tokenizer();
+        tok.set_segment_cache_bytes(64 * 1024 * 1024);
+
+        // Build a ~512 KB (~128K-token scale) multi-turn prompt with system + tools + long doc.
+        let sys = concat!(
+            "You are a systems engineering assistant. Analyze logs and source code accurately.\n",
+            "Tools: [{\"name\":\"read_file\",\"parameters\":{\"path\":\"string\"}},",
+            "{\"name\":\"search\",\"parameters\":{\"query\":\"string\",\"limit\":\"int\"}}]\n"
+        )
+        .repeat(12);
+        let mut doc = String::with_capacity(520 * 1024);
+        for i in 0..3200 {
+            doc.push_str(&format!(
+                "[2026-01-{:02} 12:{:02}:{:02}] INFO request_id={i:06} prefill token log: \
+                 fn handle_request(pub let return) -> {{\"error\": false, \"world\": \"hello\", \
+                 \"cjk\": \"漢字日本語\", \"pl\": \"zażółć\", \"n\": {}}}\n",
+                (i % 28) + 1,
+                (i / 60) % 60,
+                i % 60,
+                i * 17 + 3
+            ));
+        }
+        assert!(doc.len() >= 480 * 1024);
+
+        let build_prompt = |tail_question: &str| -> EncodedPrompt {
+            let mut text = String::with_capacity(sys.len() + doc.len() + tail_question.len() + 128);
+            let mut spans = Vec::new();
+            let push_sp = |t: &mut String, sp: &mut Vec<(usize, usize)>, s: &str| {
+                let start = t.len();
+                t.push_str(s);
+                sp.push((start, t.len()));
+            };
+            push_sp(&mut text, &mut spans, "<｜begin▁of▁sentence｜>");
+            text.push_str(&sys);
+            push_sp(&mut text, &mut spans, "<｜User｜>");
+            text.push_str(&doc);
+            text.push_str(tail_question);
+            push_sp(&mut text, &mut spans, "<｜Assistant｜>");
+            push_sp(&mut text, &mut spans, "<think>");
+            EncodedPrompt { text, special_spans: spans }
+        };
+
+        let p1 = build_prompt("\nQuestion 1: Summarize the top error patterns in the log above.");
+        let p2 = build_prompt("\nQuestion 2: Which request_id had the highest numeric count above?");
+
+        // 1. Uncached serial baseline
+        let t0 = std::time::Instant::now();
+        let expected_p1 = tok.encode_prompt_serial(&p1);
+        let serial_us = t0.elapsed().as_micros();
+
+        // 2. Cold parallel (populates exact-segment cache)
+        let t1 = std::time::Instant::now();
+        let cold_p1 = tok.encode_prompt_with_threads(&p1, 6);
+        let parallel_cold_us = t1.elapsed().as_micros();
+        assert_eq!(cold_p1, expected_p1);
+        let st_after_cold = tok.segment_cache_stats();
+        assert!(st_after_cold.inserts >= 25, "expected ~30+ cached blocks for 512KB prompt");
+
+        // 3. Warm exact repeat hit (parallel workers=6)
+        let t2 = std::time::Instant::now();
+        let hit_p1 = tok.encode_prompt_with_threads(&p1, 6);
+        let cached_hit_us = t2.elapsed().as_micros();
+        assert_eq!(hit_p1, expected_p1);
+        let st_after_hit = tok.segment_cache_stats();
+        assert_eq!(
+            st_after_hit.misses, st_after_cold.misses,
+            "exact 128K repeat must incur zero cache misses"
+        );
+        assert_eq!(
+            st_after_hit.hits - st_after_cold.hits,
+            st_after_cold.inserts,
+            "every inserted block must hit on exact repeat"
+        );
+
+        // 4. Warm exact repeat hit in serial mode (workers=1)
+        let hit_p1_ser = tok.encode_prompt_with_threads(&p1, 1);
+        assert_eq!(hit_p1_ser, expected_p1);
+        assert_eq!(tok.segment_cache_stats().misses, st_after_cold.misses);
+
+        // 5. Partial-tail follow-up (same 500KB document + different question at the end!)
+        let expected_p2 = tok.encode_prompt_serial(&p2);
+        let st_before_tail = tok.segment_cache_stats();
+        let t3 = std::time::Instant::now();
+        let hit_p2 = tok.encode_prompt_with_threads(&p2, 6);
+        let cached_partial_tail_us = t3.elapsed().as_micros();
+        assert_eq!(hit_p2, expected_p2);
+        let st_after_tail = tok.segment_cache_stats();
+        let tail_hits = st_after_tail.hits - st_before_tail.hits;
+        let tail_misses = st_after_tail.misses - st_before_tail.misses;
+        assert!(tail_hits >= 25, "expected prefix blocks to hit on edited tail, got {tail_hits}");
+        assert!(tail_misses <= 2, "expected only tail block(s) to miss, got {tail_misses}");
+
+        eprintln!(
+            "128K_TOK_CACHE_BENCH bytes={} tokens={} blocks={} serial_us={} parallel_cold_us={} cached_hit_us={} cached_partial_tail_us={} speedup_vs_serial={:.1}x speedup_vs_parallel_cold={:.1}x tail_hits={} tail_misses={}",
+            p1.text.len(),
+            expected_p1.len(),
+            st_after_cold.inserts,
+            serial_us,
+            parallel_cold_us,
+            cached_hit_us,
+            cached_partial_tail_us,
+            serial_us as f64 / cached_hit_us.max(1) as f64,
+            parallel_cold_us as f64 / cached_hit_us.max(1) as f64,
+            tail_hits,
+            tail_misses,
+        );
+    }
+
+    #[test]
+    fn test_seg_cache_32_thread_concurrent_burst() {
+        let mut tok = rich_test_tokenizer();
+        // Tight 1 MiB cap forces active concurrent reads, inserts, and evictions across 32 threads.
+        tok.set_segment_cache_bytes(1024 * 1024);
+        let tok = Arc::new(tok);
+
+        let shared_sys = "System instructions: return structured JSON only; prefill token log! ".repeat(24);
+        let shared_doc = "Shared context document: 漢字日本語 fn let pub return error 1234567890! ".repeat(400);
+
+        let make_prompt = |unique_tail: &str| -> EncodedPrompt {
+            let mut text = String::new();
+            let mut spans = Vec::new();
+            let push_sp = |t: &mut String, sp: &mut Vec<(usize, usize)>, s: &str| {
+                let start = t.len();
+                t.push_str(s);
+                sp.push((start, t.len()));
+            };
+            push_sp(&mut text, &mut spans, "<｜begin▁of▁sentence｜>");
+            text.push_str(&shared_sys);
+            push_sp(&mut text, &mut spans, "<｜User｜>");
+            text.push_str(&shared_doc);
+            text.push_str(unique_tail);
+            push_sp(&mut text, &mut spans, "<｜Assistant｜>");
+            EncodedPrompt { text, special_spans: spans }
+        };
+
+        let shared_prompt = make_prompt("\nShared question: list all errors.");
+        let expected_shared = Arc::new(tok.encode_prompt_serial(&shared_prompt));
+
+        let mut handles = Vec::new();
+        for tid in 0..32usize {
+            let t = Arc::clone(&tok);
+            let sp_text = shared_prompt.text.clone();
+            let sp_spans = shared_prompt.special_spans.clone();
+            let exp_shared = Arc::clone(&expected_shared);
+            let unique_p = make_prompt(&format!(
+                "\nThread {tid:02} unique follow-up payload: {}",
+                format!("req_{tid:02}_data_12345 ").repeat(20)
+            ));
+            let exp_unique = t.encode_prompt_serial(&unique_p);
+
+            handles.push(std::thread::spawn(move || {
+                let sp = EncodedPrompt { text: sp_text, special_spans: sp_spans };
+                for iter in 0..4 {
+                    let workers = 1 + ((tid + iter) % 6);
+                    assert_eq!(t.encode_prompt_with_threads(&sp, workers), *exp_shared);
+                    assert_eq!(t.encode_prompt_with_threads(&unique_p, workers), exp_unique);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("32-thread cache burst worker panicked");
+        }
+        let st = tok.segment_cache_stats();
+        assert!(st.hits > 0);
+        assert!(st.used_bytes <= st.cap_bytes);
     }
 }

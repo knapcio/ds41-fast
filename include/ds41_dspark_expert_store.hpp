@@ -15,6 +15,7 @@
 // refused heap request would cost the answer. An exception ends the thread with a fault, not the process. Reads of the
 // main model that the GPU waits for go first.
 
+#include "ds41_arm64_wfet.hpp"
 #include "ds41_dspark_expert_cache.hpp"
 #include "ds41_embed_nvme_cache.hpp"
 #include "ds41_engram_uring.hpp"
@@ -328,7 +329,10 @@ private:
         return (p.offset + p.nbytes + Geometry::kPage - 1u) / Geometry::kPage * Geometry::kPage;
     }
 
-    void latch(uint32_t f) noexcept { __atomic_fetch_or(&page_->fault, f, __ATOMIC_RELEASE); }
+    void latch(uint32_t f) noexcept {
+        __atomic_fetch_or(&page_->fault, f, __ATOMIC_RELEASE);
+        ds41::arm64_dsb_sy();
+    }
     void fail(const char* why, const char* what = "", const char* then = "") noexcept {
         std::fprintf(stderr, "[ds41_dspark] FATAL: %s%s%s ('%s')\n", why, what, then, path_.c_str());
         latch(kFaultRead);
@@ -417,6 +421,7 @@ private:
         }
         ds41::engram::host_to_gpu_dma_fence();
         __atomic_store_n(&page_->done_seq, seq, __ATOMIC_RELEASE);
+        ds41::arm64_dsb_sy();
 
         const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
         n_requests_.fetch_add(1u, std::memory_order_relaxed);

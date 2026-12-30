@@ -6,8 +6,10 @@
 #include "ds41_arm64_wfet.hpp"
 #include "ds41_block_verify.hpp"
 #include "ds41_cert_head_tc.hpp"
+#include "ds41_gpu_direct_ring.hpp"
 #include "ds41_gumbel_top8_switch.hpp"
 #include "ds41_sampler.hpp"
+#include "ds41_tp2_doorbell_abi.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -275,6 +277,38 @@ void test_arm64_wfet_parsers_and_math() {
     CHECK(a32.load(std::memory_order_acquire) == 0);
 }
 
+void test_arm64_dsb_sy_and_doorbell_stores() {
+    // Verify ds41::arm64_dsb_sy() and hardened CPU->GPU release helpers compile and execute cleanly.
+    ds41::arm64_dsb_sy();
+
+    uint64_t seq64 = 0ull;
+    ds41::comm::ring_host_store_release(&seq64, 17ull);
+    CHECK(ds41::comm::ring_host_load_acquire(&seq64) == 17ull);
+
+    uint32_t word32 = 0u;
+    ds41::comm::ring_host_store_release_u32(&word32, 3u);
+    CHECK(ds41::comm::ring_host_load_acquire_u32(&word32) == 3u);
+    CHECK(ds41::comm::ring_host_or_release_u32(&word32, 4u) == 3u);
+    CHECK(ds41::comm::ring_host_load_acquire_u32(&word32) == 7u);
+
+    uint32_t fault32 = 0u;
+    CHECK(ds41::comm::ring_host_latch_fault_release_u32(&fault32, 2u) == 0u);
+    CHECK(ds41::comm::ring_host_latch_fault_release_u32(&fault32, 5u) == 2u);
+    CHECK(ds41::comm::ring_host_load_acquire_u32(&fault32) == 2u);
+
+    ds41::tp2::Tp2DoorbellAbi db{};
+    db.store_w13_done_seq_release(9ull);
+    db.store_done_seq_release(9ull);
+    db.store_fault_release(1u);
+    CHECK(db.load_w13_done_seq_acquire() == 9ull);
+    CHECK(db.load_done_seq_acquire() == 9ull);
+    CHECK(db.load_fault_acquire() == 1u);
+
+    uint32_t tp2_ring_fault = 0u;
+    ds41::tp2::latch_ring_fault(&tp2_ring_fault);
+    CHECK(__atomic_load_n(&tp2_ring_fault, __ATOMIC_ACQUIRE) == ds41::tp2::kTp2RingStatusTransportFailed);
+}
+
 } // namespace
 
 int main() {
@@ -282,6 +316,7 @@ int main() {
     test_ds41_52bit_gumbel_endpoints();
     test_ds41_full_vocab_gumbel_sweep();
     test_arm64_wfet_parsers_and_math();
+    test_arm64_dsb_sy_and_doorbell_stores();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_wfet_gumbel_host: %d FAILURE(S)\n", g_failures);

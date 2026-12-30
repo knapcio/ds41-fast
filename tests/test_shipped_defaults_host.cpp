@@ -189,6 +189,7 @@ std::vector<Row> table() {
         {"DS41_PREFIX_XMODAL", "1", kOn, [] { return b(ds41::prefix_image::enabled_from_env()); }},
         {"DS41_PREFIX_CLASS_MIN_M", "1025", kValue, [] { return n(ds41::prefix_resume::class_min_override_from_env()); }},
         {"DS41_VISION_CACHE_MIB", "256", kOn, {}, "front/src/vision_cache.rs", "env_mib(\"DS41_VISION_CACHE_MIB\", 256)"},
+        {"DS41_TOK_CACHE_MIB", "64", kOn, {}, "front/src/tokenizer1214.rs", "pub const TOK_CACHE_DEFAULT_MIB: usize = 64;"},
         // Serving
         {"DS41_USAGE_LOG", "0", kOptIn, {}, "front/src/usage.rs", R"(value == Some("1"))"},
         {"DS41_EARLY_PUBLISH", "1", kOn, [] { return b(ds41::early_publish::parse_env(std::getenv("DS41_EARLY_PUBLISH"))); }},

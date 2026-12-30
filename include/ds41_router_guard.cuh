@@ -24,6 +24,7 @@
 // numbers when they come out of the buffer: a row that no router can have written gets experts of its
 // own and weight 0 (rt_moe_pack_csr_kernel leaves the weight). The pass ends, and the host then fails it with the ring's fault.
 // If the ring has no fault yet, the row itself raises one (kBadRowFault), so no answer goes on with stand-ins.
+#include "ds41_arm64_wfet.hpp"
 #include "ds41_config.h"
 
 #if defined(__CUDACC__)
@@ -132,6 +133,9 @@ inline void clear_slot_fault(FaultSink* low, FaultSinkExt* ext,
     if (uint32_t* const fp = fault_slot_pos_arr(low, ext)) {
         __atomic_store_n(fp + slot_id, UINT32_MAX, __ATOMIC_RELEASE);
     }
+    if (low != nullptr || ext != nullptr) {
+        ds41::arm64_dsb_sy();
+    }
 }
 inline bool clear_rolled_back_slot_fault(FaultSink* low, FaultSinkExt* ext,
                                          uint32_t* cleared_seq, int slot_id,
@@ -151,6 +155,7 @@ inline void record_host_slot_fault(FaultSink* low, FaultSinkExt* ext,
     if (arr == nullptr || slot_id < 0 || slot_id >= fault_slot_cap(ext)) return;
     ++fault_seq;
     __atomic_store_n(arr + slot_id, fault_seq, __ATOMIC_RELEASE);
+    ds41::arm64_dsb_sy();
 }
 
 // Several nodes without the GPU ring still exchange the experts of a long prompt, over the host. The word for a

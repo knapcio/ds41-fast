@@ -560,7 +560,10 @@ bool Ds41Tp4Runtime::forward_tokens_tp1_layer_major(
     }
     log_new_faults();
     ++fault_seq_;
-    if (h_fault_sink_ != nullptr) __atomic_store_n(&h_fault_sink_->current_fault_seq, fault_seq_, __ATOMIC_RELEASE);
+    if (h_fault_sink_ != nullptr) {
+        __atomic_store_n(&h_fault_sink_->current_fault_seq, fault_seq_, __ATOMIC_RELEASE);
+        ds41::arm64_dsb_sy();
+    }
 
     // Nothing may read or fill a resident slot while the slots change hands.
     if (!drain_tp2_pf_prestream(err_out) || !tp2_quiesce_decode(err_out)) return false;

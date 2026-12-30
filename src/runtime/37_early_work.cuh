@@ -343,7 +343,10 @@ void Ds41Tp4Runtime::clear_seed_graphs() noexcept {
 }
 
 void Ds41Tp4Runtime::destroy_early_work() noexcept {
-    if (h_early_stop_) __atomic_store_n(h_early_stop_, early_gen_, __ATOMIC_RELEASE);
+    if (h_early_stop_) {
+        __atomic_store_n(h_early_stop_, early_gen_, __ATOMIC_RELEASE);
+        ds41::arm64_dsb_sy();
+    }
     if (s_early_) { (void)cudaStreamSynchronize(s_early_); (void)cudaStreamDestroy(s_early_); s_early_ = nullptr; }
     clear_seed_graphs();
     staged_seed_.clear();
@@ -374,7 +377,10 @@ bool Ds41Tp4Runtime::start_early_prefetch(const ew::PfSpan (&s)[3], std::string*
 }
 
 void Ds41Tp4Runtime::stop_early_prefetch() noexcept {
-    if (h_early_stop_) __atomic_store_n(h_early_stop_, early_gen_, __ATOMIC_RELEASE);
+    if (h_early_stop_) {
+        __atomic_store_n(h_early_stop_, early_gen_, __ATOMIC_RELEASE);
+        ds41::arm64_dsb_sy();
+    }
 }
 
 bool Ds41Tp4Runtime::join_early_work(std::string* err_out) {

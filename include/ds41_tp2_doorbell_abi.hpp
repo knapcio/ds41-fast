@@ -38,6 +38,7 @@
 //     the same raw blob, or a compact slot when bit 0 is set (`ds41_tp2_compact_slot.hpp`).
 // ============================================================================
 
+#include "ds41_arm64_wfet.hpp"
 #include "ds41_config.h"
 
 #include <atomic>
@@ -69,6 +70,7 @@ inline constexpr uint32_t kTp2RingStatusTransportFailed = 3u;
 inline void latch_ring_fault(uint32_t* word) noexcept {
     uint32_t none = 0u;
     (void)__atomic_compare_exchange_n(word, &none, kTp2RingStatusTransportFailed, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    ds41::arm64_dsb_sy();
 }
 
 // Uniform 9.000 MiB Role-Major W13/W2 raw-UE8M0 expert blob geometry (packer, kernels, NVMe proxy).
@@ -149,6 +151,7 @@ inline uint64_t abi_host_load_acquire_u64(const uint64_t* ptr) noexcept {
 
 inline void abi_host_store_release_u64(uint64_t* ptr, uint64_t val) noexcept {
     __atomic_store_n(ptr, val, __ATOMIC_RELEASE);
+    ds41::arm64_dsb_sy();
 }
 
 inline uint64_t abi_host_load_relaxed_u64(const uint64_t* ptr) noexcept {
@@ -165,6 +168,7 @@ inline uint32_t abi_host_load_acquire_u32(const uint32_t* ptr) noexcept {
 
 inline void abi_host_store_release_u32(uint32_t* ptr, uint32_t val) noexcept {
     __atomic_store_n(ptr, val, __ATOMIC_RELEASE);
+    ds41::arm64_dsb_sy();
 }
 
 inline uint32_t abi_host_load_relaxed_u32(const uint32_t* ptr) noexcept {
@@ -181,6 +185,7 @@ inline int32_t abi_host_load_acquire_i32(const int32_t* ptr) noexcept {
 
 inline void abi_host_store_release_i32(int32_t* ptr, int32_t val) noexcept {
     __atomic_store_n(ptr, val, __ATOMIC_RELEASE);
+    ds41::arm64_dsb_sy();
 }
 
 inline const uint8_t* abi_host_load_acquire_ptr(const uint8_t* const* ptr) noexcept {
@@ -189,6 +194,7 @@ inline const uint8_t* abi_host_load_acquire_ptr(const uint8_t* const* ptr) noexc
 
 inline void abi_host_store_release_ptr(const uint8_t** ptr, const uint8_t* val) noexcept {
     __atomic_store_n(ptr, val, __ATOMIC_RELEASE);
+    ds41::arm64_dsb_sy();
 }
 
 #ifdef __CUDACC__
@@ -506,22 +512,23 @@ struct alignas(kTp2DoorbellCacheLine) Tp2SplitSlotTable {
 
     void publish_cold_staging(uint32_t layer, uint16_t eid, const uint8_t* ptr, int32_t staging_slot) noexcept {
         if (layer >= kTp2DoorbellNumLayers || eid >= kTp2DoorbellNumExperts) return;
-        abi_host_store_release_i32(&cold_staging_slots[layer][eid], staging_slot);
-        abi_host_store_release_ptr(&cold_staging_ptrs[layer][eid], ptr);
+        // Plain release stores: dmb osh + hardened w13_done_seq / done_seq follow the loop.
+        __atomic_store_n(&cold_staging_slots[layer][eid], staging_slot, __ATOMIC_RELEASE);
+        __atomic_store_n(&cold_staging_ptrs[layer][eid], ptr, __ATOMIC_RELEASE);
     }
 
     void clear_cold_staging(uint32_t layer, uint16_t eid) noexcept {
         if (layer >= kTp2DoorbellNumLayers || eid >= kTp2DoorbellNumExperts) return;
-        abi_host_store_release_ptr(&cold_staging_ptrs[layer][eid], nullptr);
-        abi_host_store_release_i32(&cold_staging_slots[layer][eid], -1);
+        __atomic_store_n(&cold_staging_ptrs[layer][eid], nullptr, __ATOMIC_RELEASE);
+        __atomic_store_n(&cold_staging_slots[layer][eid], -1, __ATOMIC_RELEASE);
     }
 
     void clear_layer_cold_staging(uint32_t layer) noexcept {
         if (layer >= kTp2DoorbellNumLayers) return;
         for (uint32_t e = 0u; e < kTp2DoorbellNumExperts; ++e) {
             if (abi_host_load_acquire_ptr(&cold_staging_ptrs[layer][e]) != nullptr) {
-                abi_host_store_release_ptr(&cold_staging_ptrs[layer][e], nullptr);
-                abi_host_store_release_i32(&cold_staging_slots[layer][e], -1);
+                __atomic_store_n(&cold_staging_ptrs[layer][e], nullptr, __ATOMIC_RELEASE);
+                __atomic_store_n(&cold_staging_slots[layer][e], -1, __ATOMIC_RELEASE);
             }
         }
     }

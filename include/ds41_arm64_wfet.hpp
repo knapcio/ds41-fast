@@ -40,6 +40,21 @@
 #include <sys/auxv.h>
 #endif
 
+namespace ds41 {
+
+// Defensive full-system barrier paired with mapped-host CPU->GPU release stores
+// on ARM64 Grace/GB10. It does not by itself order payload stores before a flag
+// (use an explicit outer-shareable DMA fence before the release store for that)
+// or force cache writes out; it hardens sequence/fault visibility boundaries on
+// host passes and compiles to a no-op in device code and on non-aarch64 hosts.
+inline void arm64_dsb_sy() noexcept {
+#if defined(__aarch64__) && !defined(__CUDA_ARCH__)
+    asm volatile("dsb sy" ::: "memory");
+#endif
+}
+
+} // namespace ds41
+
 namespace ds41::arm64_wfet {
 
 inline constexpr uint32_t kBitProxy    = 1u << 0; // GpuDirectRingProxy & RsagPool

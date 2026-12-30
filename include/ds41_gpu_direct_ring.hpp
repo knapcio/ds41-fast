@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ds41_arm64_wfet.hpp"
 #include "ds41_early_work.hpp"
 #include "ds41_rdma.hpp"
 #include "ds41_tp_layout.hpp"
@@ -1098,7 +1099,7 @@ DS41_RING_HD inline bool ring3_rsag_fits(size_t num_elems, size_t rx_capacity_by
 
 // Outer-shareable DMA barrier for ARM64 Grace/GB10 host->GPU visibility.
 inline void ring_host_to_gpu_dma_fence() noexcept {
-#if defined(__aarch64__) && !defined(__CUDACC__)
+#if defined(__aarch64__) && !defined(__CUDA_ARCH__)
     asm volatile("dmb osh" ::: "memory");
 #else
     std::atomic_thread_fence(std::memory_order_release);
@@ -1112,6 +1113,7 @@ inline uint64_t ring_host_load_acquire(const uint64_t* ptr) noexcept {
 
 inline void ring_host_store_release(uint64_t* ptr, uint64_t val) noexcept {
     __atomic_store_n(ptr, val, __ATOMIC_RELEASE);
+    ds41::arm64_dsb_sy();
 }
 
 inline uint32_t ring_host_load_acquire_u32(const uint32_t* ptr) noexcept {
@@ -1120,10 +1122,13 @@ inline uint32_t ring_host_load_acquire_u32(const uint32_t* ptr) noexcept {
 
 inline void ring_host_store_release_u32(uint32_t* ptr, uint32_t val) noexcept {
     __atomic_store_n(ptr, val, __ATOMIC_RELEASE);
+    ds41::arm64_dsb_sy();
 }
 
 inline uint32_t ring_host_or_release_u32(uint32_t* ptr, uint32_t mask) noexcept {
-    return __atomic_fetch_or(ptr, mask, __ATOMIC_RELEASE);
+    const uint32_t prev = __atomic_fetch_or(ptr, mask, __ATOMIC_RELEASE);
+    ds41::arm64_dsb_sy();
+    return prev;
 }
 
 // Latch the first non-zero fault code (1..5) atomically without bitwise-ORing distinct codes.
@@ -1131,6 +1136,7 @@ inline uint32_t ring_host_latch_fault_release_u32(uint32_t* ptr, uint32_t code) 
     if (code == 0u) return ring_host_load_acquire_u32(ptr);
     uint32_t expected = 0u;
     if (__atomic_compare_exchange_n(ptr, &expected, code, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+        ds41::arm64_dsb_sy();
         return 0u;
     }
     return expected;

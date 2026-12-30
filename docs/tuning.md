@@ -80,6 +80,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_PREFIX_XMODAL` | `1` | on | Reuse across text and image turns (with `--vision`) |
 | `DS41_PREFIX_CLASS_MIN_M` | `1025` | value | Smallest chunk that may continue a cached prefix |
 | `DS41_VISION_CACHE_MIB` | `256` | on | Image feature cache (with `--vision`) |
+| `DS41_TOK_CACHE_MIB` | `64` | on | Lossless exact-segment BPE token cache on the HTTP front |
 | `DS41_USAGE_LOG` | `0` | opt-in | [Server usage totals](#server-usage-totals) once a minute |
 | `DS41_EARLY_PUBLISH` | `1` | on | First tokens leave before the rest of the step |
 | `DS41_FIRST_TOKEN_FIRST` | `1` | on | First tokens leave before the draft state learns the prompt |
@@ -417,6 +418,7 @@ What a server does with none of these set (`0` also stands for unset, except whe
 | `DS41_PREFIX_DIGEST` | `0` | Debug. `1` prints hashes of the slot state at every prompt end on every rank (`prefix_digest` log lines), also with `DS41_PREFIX_PARK=0`. Compare two boots to tell a prefill difference from a decode difference. The line `index_spread` has the largest spread of the four block scales inside one index key and inside one query since the start, in powers of two. [More](#ds41_prefix_digest) |
 | `DS41_PREFIX_XMODAL` | `1` | Set `0` to prefill image requests cold and leave nothing cached after them, as before. With `1` (and `--vision`) text and image prompts reuse each other's prefix up to the first differing image; see [vision.md](vision.md#prefix-reuse-and-feature-cache). Rank 0 only. |
 | `DS41_VISION_CACHE_MIB` | `256` | RAM on rank 0 for encoded image features (10&nbsp;KiB per image token, 1.8–10&nbsp;MiB per image). `0` = off, maximum 4096. |
+| `DS41_TOK_CACHE_MIB` | `64` | RAM on the HTTP front for the lossless exact-segment BPE token cache (prefix-anchored safe blocks with full byte-equality validation; bit-identical to uncached tokenization). `0` = off, maximum 4096. |
 | `DS41_VISION_CACHE_RESERVE_MIB` | `DS41_MIN_FREE_MIB` + 1536 | The feature cache only uses `MemAvailable` above this. It shrinks to zero under pressure (checked on every insert and every 2&nbsp;s). |
 | `DS41_VISION_CACHE_VERIFY` | `0` | Diagnostic: `1` encodes cached images again and compares the bytes (`vision_feature_verify ... match`). They need as much memory as new ones. |
 | `DS41_VISION_ROCE_BCAST` | `0` | Opt-in (`1`), no effect with two or three nodes, which have their own switches below: broadcasts Vision BF16 chunk embeddings from rank 0 to workers over the registered Direct-MR RoCE ring (`BCAST_ROOT0_BYTES_1HOP`). The positions and the `vision_chunk_seq` then go over the RDMA control channel, or over TCP if a message there would have to wait. Bit-identical to TCP (`0`). [More](#ds41_vision_roce_bcast) |

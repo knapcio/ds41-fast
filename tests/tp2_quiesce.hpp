@@ -5,6 +5,7 @@
 
 // The runtime's two waits on the real doorbell, with a clock we can stop between loads.
 namespace quiesce {
+namespace ds41 { using ::ds41::arm64_dsb_sy; }
 namespace ds41::tp2 {
 using ::ds41::tp2::abi_host_load_acquire_u64;
 using ::ds41::tp2::kTp2FaultTimeout;

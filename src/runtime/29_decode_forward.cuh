@@ -763,6 +763,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     ++fault_seq_;
     if (h_fault_sink_ != nullptr) {
         __atomic_store_n(&h_fault_sink_->current_fault_seq, fault_seq_, __ATOMIC_RELEASE);
+        ds41::arm64_dsb_sy();
     }
 #ifdef DS41_TEST_POISON
     if (test_poison.on && !from_l20) poison_checked_buffers(/*latents_only=*/false);

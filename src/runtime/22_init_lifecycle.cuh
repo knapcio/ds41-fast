@@ -3163,6 +3163,7 @@ bool Ds41Tp4Runtime::init_nvme_offload(std::string* err_out) {
     new (tp2_doorbell_host_) ds41::tp2::Tp2DoorbellAbi{};
     new (tp2_slot_table_host_) ds41::tp2::Tp2SplitSlotTable{};
     __atomic_store_n(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultNone, __ATOMIC_RELEASE);
+    ds41::arm64_dsb_sy();
 
     // Device & pinned scratch for TP=2 Split-MoE decode and prefill cold bank sweeps
     auto alloc_dev_z = [&](auto** ptr, size_t bytes, const char* tag) -> bool {

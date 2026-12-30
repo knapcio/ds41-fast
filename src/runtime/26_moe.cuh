@@ -202,6 +202,7 @@ void Ds41Tp4Runtime::poison_nvme_offload() noexcept {
     if (tp2_gpu_fault_host_ != nullptr &&
         __atomic_load_n(tp2_gpu_fault_host_, __ATOMIC_ACQUIRE) == ds41::tp2::kTp2FaultNone) {
         __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultIoError, __ATOMIC_RELEASE);
+        ds41::arm64_dsb_sy();
     }
     if (comm_.ring_fault_host != nullptr) {
         ds41::tp2::latch_ring_fault(comm_.ring_fault_host);
@@ -314,6 +315,7 @@ bool Ds41Tp4Runtime::tp2_quiesce_decode(std::string* err_out) {
             if (link_guard_ && tp2_doorbell_host_->load_done_seq_acquire() >= req_s && !nvme_offload_is_faulted()) break;
             if (tp2_gpu_fault_host_ != nullptr) {
                 __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
+                ds41::arm64_dsb_sy();
             }
             poison_nvme_offload();
             if (err_out) *err_out = "NVMe proxy quiesce timeout before prefill cold sweep";
@@ -332,6 +334,7 @@ bool Ds41Tp4Runtime::tp2_quiesce_decode(std::string* err_out) {
             if (link_guard_ && tp2_doorbell_host_->load_promo_done_seq_acquire() >= promo_target && !nvme_offload_is_faulted()) break;
             if (tp2_gpu_fault_host_ != nullptr) {
                 __atomic_fetch_or(tp2_gpu_fault_host_, ds41::tp2::kTp2FaultTimeout, __ATOMIC_RELEASE);
+                ds41::arm64_dsb_sy();
             }
             poison_nvme_offload();
             if (err_out) *err_out = "NVMe decode staging release timeout before prefill cold sweep";
