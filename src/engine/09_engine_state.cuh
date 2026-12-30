@@ -500,6 +500,7 @@ struct ds41_engine_t {
     bool                            vision_enabled = false;
     bool                            vision_tp_enabled = false;
     bool                            vision_dp_enabled = false;
+    ds41::vision_dp::Mode           vision_dp_mode = ds41::vision_dp::Mode::Off;
     bool                            vision_vit_mma = false; // DS41_VISION_VIT_MMA
     bool                            vision_pack_sharded = false;
     bool                            has_all_bias_vl = false;

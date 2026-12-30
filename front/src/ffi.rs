@@ -23,6 +23,8 @@ pub const DS41_CAP_VISION_ASYNC: u64 = 1u64 << 10;
 pub const DS41_CAP_PER_REQ_GLP: u64 = 1u64 << 11;
 /// The engine serves top_p, top_k and `Ds41SubmitOpts::min_p` at temperature > 0.
 pub const DS41_CAP_TOKEN_FILTER: u64 = 1u64 << 13;
+/// Idle-cluster multi-image Vision DP coexists with `DS41_CAP_VISION_ASYNC`.
+pub const DS41_CAP_VISION_DP_AUTO: u64 = 1u64 << 14;
 pub const DS41_REQ_FLAG_GLP_DISABLE: u8 = 1u8 << 0;
 pub const DS41_REQ_FLAG_GLP_ENABLE: u8 = 1u8 << 1;
 #[allow(dead_code)]
@@ -1159,6 +1161,17 @@ impl LoadedEngine {
             let p = dlsym(self.lib, c"ds41_mock_vision_async".as_ptr());
             assert!(!p.is_null(), "not the mock library");
             std::mem::transmute::<*mut c_void, FnMock>(p)(self.eng, set)
+        }
+    }
+
+    /// Hook of the mock library: toggles `DS41_CAP_VISION_DP_AUTO` to exercise frontend `direct_dp` routing.
+    #[cfg(test)]
+    pub fn mock_vision_dp_auto(&self, on: bool) -> i32 {
+        type FnMock = unsafe extern "C" fn(*mut c_void, u32) -> i32;
+        unsafe {
+            let p = dlsym(self.lib, c"ds41_mock_vision_dp_auto".as_ptr());
+            assert!(!p.is_null(), "not the mock library");
+            std::mem::transmute::<*mut c_void, FnMock>(p)(self.eng, u32::from(on))
         }
     }
 

@@ -3467,6 +3467,9 @@ fn driver_loop(
     let vision_step = std::env::var("DS41_VISION_STEP").as_deref() == Ok("1")
         && engine.supports_vision_async() && engine.info().vision_weights_zero_copy == 1
         && !vision_cache::global().verify();
+    let vision_dp_auto = (engine.info().capabilities & ffi::DS41_CAP_VISION_DP_AUTO) != 0
+        && engine.supports_vision_async() && engine.info().vision_weights_zero_copy == 1
+        && !vision_cache::global().verify();
     let waiting = RefCell::new(waiting);
     let mut room = false; // a place got free since the waiting list was last served
     // Split terminal fault publication from potentially blocking native cleanup so `/health`
@@ -3821,11 +3824,31 @@ fn driver_loop(
         // Those in the waiting list go first, but not before a scoring that waits for the engine to drain.
         waiting.borrow_mut().sweep();
         // A request that is alone, with one new picture or with all of them ready, can skip the round trip
-        // through the job queue. A paused job owns the encoder until service releases it.
-        let direct = vision_step && solo && encodes.borrow().is_empty() && waiting.borrow().is_empty() && {
+        // through the job queue (DS41_VISION_STEP=1). With automatic idle Vision DP (`DS41_CAP_VISION_DP_AUTO`),
+        // a lone request with >= 2 ready uncached images within the DP wire limits also submits directly so all
+        // ranks encode the images in parallel; any busy cluster stays on sliced DS41_VISION_ASYNC.
+        let idle_no_jobs = solo && encodes.borrow().is_empty() && waiting.borrow().is_empty();
+        let direct_step = vision_step && idle_no_jobs && {
             let mut fresh = pending_submits.iter().flat_map(|j| &j.images).filter(|i| i.features.is_none());
             fresh.clone().nth(1).is_none() || fresh.all(|i| !i.patches_f32.is_empty())
         };
+        let direct_dp = !direct_step && vision_dp_auto && idle_no_jobs && {
+            let mut fresh_count: usize = 0;
+            let mut fresh_tokens: u64 = 0;
+            let mut all_ready = true;
+            for img in pending_submits.iter().flat_map(|j| &j.images).filter(|i| i.features.is_none()) {
+                fresh_count += 1;
+                fresh_tokens = fresh_tokens.saturating_add(img.span_tokens as u64);
+                if img.patches_f32.is_empty() {
+                    all_ready = false;
+                    break;
+                }
+            }
+            all_ready
+                && (2..=vision::MAX_NEW_IMAGES).contains(&fresh_count)
+                && fresh_tokens <= vision::MAX_DP_IMAGE_TOKENS_PER_REQ
+        };
+        let direct = direct_step || direct_dp;
         loop {
             let serve_list = room && !scoring_waiting_for_drain && !waiting.borrow().is_empty();
             if serve_list {
@@ -3856,7 +3879,7 @@ fn driver_loop(
                 continue;
             }
             let req_id = job.params.request_id;
-            if vision_step && !job.images.is_empty() {
+            if (vision_step || vision_dp_auto) && !job.images.is_empty() {
                 // Recheck on every admission attempt, including a retry from the waiting list.
                 for img in &mut job.images {
                     img.prepare_submit(vision_cache::global(), !direct || from_list);
@@ -13303,7 +13326,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     /// 8-bit RGB PNG from raw scanlines of at most 64 KiB, stored uncompressed.
-    pub(crate) fn png_base64(width: u8, height: u8, raw: &[u8]) -> String {
+    pub(crate) fn png_base64(width: u32, height: u32, raw: &[u8]) -> String {
         fn crc32(data: &[u8]) -> u32 {
             let mut c: u32 = 0xFFFF_FFFF;
             for &b in data {
@@ -13331,7 +13354,11 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             out.extend_from_slice(&crc.to_be_bytes());
         }
         let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-        let ihdr = [0, 0, 0, width, 0, 0, 0, height, 8, 2, 0, 0, 0];
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = 2;
         chunk(b"IHDR", &ihdr, &mut png);
         let mut z = vec![0x78, 0x01, 0x01]; // zlib header + final uncompressed block
         let len = raw.len() as u16;
@@ -13657,6 +13684,116 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         }).unwrap();
         assert_eq!(tries, 3);
         assert!(cached_rows(pair[0]).as_ref() == Some(&expected[0]));
+        driver.shutdown();
+    }
+
+    #[test]
+    fn vision_dp_auto_routes_idle_multi_image_direct_and_slices_others() {
+        if std::env::var_os("OWN_TEST_PROCESS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::vision_dp_auto_routes_idle_multi_image_direct_and_slices_others"])
+                .envs([("OWN_TEST_PROCESS", "1"), ("DS41_VISION_STEP", "0"), ("DS41_VISION_CACHE_VERIFY", "0"),
+                       ("DS41_VISION_CACHE_MIB", "256"), ("DS41_VISION_CACHE_RESERVE_MIB", "0")])
+                .output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let cache = vision_cache::global();
+        let make_pictures = |driver: &EngineDriver, id: u64, tags: &[&str]| {
+            let mut prompt = vec![0, id as i32];
+            let images = tags.iter().map(|tag| {
+                let raw = vision::parse_data_image_url(&tagged_png_url(tag)).unwrap();
+                let mut img = vision::resolve_image(raw, cache).unwrap();
+                img.span_start = prompt.len() as u32;
+                prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, img.span_tokens as usize));
+                prompt.push(20);
+                img
+            }).collect();
+            driver.submit_vl(&short_req(id, 3), prompt, images)
+        };
+
+        // 0. Negative control: without DS41_CAP_VISION_DP_AUTO, even idle >= 2 uncached images go through
+        //    the sliced async job queue and hit the planted `fail_unit: 0` failure.
+        {
+            let (_eng_off, driver_off) = vision_async_driver(ffi::MockVision { fail_unit: 0, ..Default::default() });
+            assert_eq!(make_pictures(&driver_off, 1, &["dp-off-a", "dp-off-b"]).unwrap_err(), ffi::DS41_ERR_INTERNAL);
+            assert!(cached_rows("dp-off-a").is_none());
+            driver_off.shutdown();
+        }
+
+        // Enable DS41_CAP_VISION_DP_AUTO alongside DS41_CAP_VISION_ASYNC (with fail_unit: 0 on job queue).
+        let cfg = ffi::EngineLoadConfig { max_slots: 8, enable_vision: true, ..Default::default() };
+        let engine = Arc::new(ffi::LoadedEngine::load_with_cfg(default_lib_path(), &cfg).unwrap());
+        assert_eq!(engine.mock_vision_async(&ffi::MockVision { fail_unit: 0, ..Default::default() }), ffi::DS41_OK);
+        assert_eq!(engine.mock_vision_dp_auto(true), ffi::DS41_OK);
+        assert_ne!(engine.info().capabilities & ffi::DS41_CAP_VISION_DP_AUTO, 0);
+        vision_cache::global().activate(b"test-weights");
+        let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
+        assert!(driver.vision_async);
+
+        // 1. Idle + >= 2 uncached images within wire limits -> `direct_dp` bypasses job queue (no fail_unit hit)
+        //    and populates exact cached features.
+        let pair = ["dp-a", "dp-b"];
+        assert_eq!(read_all(&make_pictures(&driver, 10, &pair).unwrap()).unwrap(), 3);
+        let expected = pair.map(|tag| cached_rows(tag).unwrap());
+        assert!(expected[0] != expected[1]);
+
+        // 2. Idle + 1 uncached image -> `direct_dp` stays false -> routes via sliced async job queue -> hits fail_unit: 0.
+        cache.forget_all();
+        assert_eq!(make_pictures(&driver, 11, &["dp-one"]).unwrap_err(), ffi::DS41_ERR_INTERNAL);
+        assert!(cached_rows("dp-one").is_none());
+
+        // 3. Idle + oversized batch (> MAX_DP_IMAGE_TOKENS_PER_REQ = 26,214) -> `direct_dp` stays false ->
+        //    routes via sliced async job queue -> hits fail_unit: 0.
+        //    Use 36 tall (1x800) images (~736 tokens and ~4.93 MiB each -> ~26,496 tokens, ~177.5 MiB < 256 MiB)
+        //    so ALL 36 images carry decoded pixels and ONLY the >26,214 token cap keeps `direct_dp` false.
+        limits::set_row_limit(32);
+        let tall_png = vision::decode_base64(&png_base64(1, 800, &[0; 800 * 4])).unwrap();
+        let over_files: Vec<String> = (0..36u32)
+            .map(|i| to_base64(&[&tall_png[..], &i.to_be_bytes()].concat()))
+            .collect();
+        let over_refs: Vec<&str> = over_files.iter().map(String::as_str).collect();
+        let mut over_imgs = vision::prepare_images(&over_refs, cache, &vision::Preparing::new(&|| false, 0)).unwrap();
+        assert_eq!(over_imgs.len(), 36);
+        assert!(over_imgs.len() <= vision::MAX_NEW_IMAGES);
+        assert!(
+            over_imgs.iter().all(|i| i.features.is_none() && !i.patches_f32.is_empty()),
+            "all 36 images must carry decoded pixels (non-empty: {}/{})",
+            over_imgs.iter().filter(|i| !i.patches_f32.is_empty()).count(),
+            over_imgs.len()
+        );
+        let mut over_prompt = vec![0, 12];
+        let mut over_tokens = 0u64;
+        for img in &mut over_imgs {
+            img.span_start = over_prompt.len() as u32;
+            over_tokens += img.span_tokens as u64;
+            over_prompt.extend(std::iter::repeat_n(encoding1214::IMAGE_TOKEN_ID, img.span_tokens as usize));
+            over_prompt.push(20);
+        }
+        assert!(over_tokens > vision::MAX_DP_IMAGE_TOKENS_PER_REQ, "{over_tokens}");
+        assert_eq!(driver.submit_vl(&short_req(12, 3), over_prompt, over_imgs).unwrap_err(), ffi::DS41_ERR_INTERNAL);
+
+        // 4. Busy cluster (1 active text stream) + >= 2 uncached images -> `direct_dp` stays false ->
+        //    routes via sliced async job queue (hits fail_unit: 0, then succeeds with identical features once fault clears).
+        cache.forget_all();
+        engine.mock_steps(1);
+        let text = driver.submit(&short_req(13, 10), vec![0, 13]).unwrap();
+        assert_eq!(text.recv_timeout(LONG).unwrap().unwrap().len(), 1);
+        std::thread::scope(|s| {
+            let busy_fail = s.spawn(|| make_pictures(&driver, 14, &pair));
+            wait_for("busy DP-auto request queued as async job", || engine.vision_poll(3, &mut []).is_ok());
+            engine.mock_steps(1);
+            assert_eq!(busy_fail.join().unwrap().unwrap_err(), ffi::DS41_ERR_INTERNAL);
+            assert!(pair.iter().all(|tag| cached_rows(tag).is_none()));
+
+            // Clear injected failure and verify busy multi-image completes cleanly via sliced async alongside decode.
+            assert_eq!(engine.mock_vision_async(&ffi::MockVision { unit_us: 8_000, ..Default::default() }), ffi::DS41_OK);
+            engine.mock_steps(u32::MAX);
+            let busy_ok = s.spawn(|| make_pictures(&driver, 15, &pair));
+            assert_eq!(read_all(&text).unwrap(), 9);
+            assert_eq!(read_all(&busy_ok.join().unwrap().unwrap()).unwrap(), 3);
+        });
+        assert!(pair.map(|tag| cached_rows(tag).unwrap()) == expected);
         driver.shutdown();
     }
 

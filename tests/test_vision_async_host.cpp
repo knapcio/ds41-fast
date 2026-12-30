@@ -1044,7 +1044,7 @@ void test_engine_order() {
                    "engine->parked_mgr.expect_use(prefix_slot);", "};"});
     assert(api.find("vision_waiting_prefixes.put(") == api.rfind("vision_waiting_prefixes.put("));
     // Both defaults follow the number of Sparks.
-    in_order(api, {"ds41::vision_job::effective(", ".picture_defaults,", "eng->vision_enabled, eng->vision_tp_enabled, eng->vision_dp_enabled);", ".picture_defaults) {",
+    in_order(api, {"ds41::vision_job::effective(", ".picture_defaults,", "eng->vision_enabled, eng->vision_tp_enabled, vis_dp_exclusive);", ".picture_defaults) {",
                    "eng->vision_row_limit_bytes = ds41::vision::vision_row_limit("});
     // Parked prompts make room for an image on any number of ranks.
     // What a refused image needed belongs to its request attempt: concurrent or later requests cannot clobber it.

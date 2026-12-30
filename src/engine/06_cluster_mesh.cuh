@@ -33,6 +33,7 @@ public:
         ring_fault_logged_ = false;
         worker_shutdown_ = false;
         tcp_barrier_needed_ = false;
+        ring4_peers_wired_fabric_ = false;
         worker_evict_vmm_tx_id_ = 0u;
         worker_kv_vmm_last_tx_id_ = 0u;
         tcp_sync_deadline_ = {};
@@ -398,6 +399,49 @@ public:
                 }
                 read_ring4_ag_env();
                 ring4_opt_ = ds41::ring4_opt::from_env(true); // the only read of the environment
+
+                // Fail-closed Linux route/NIC check for DS41_VISION_DP=auto on switchless ring4:
+                // verify every connected control socket and every 2-hop relay stays on active
+                // >=25 Gb/s RDMA-backed wired NICs across all four ranks.
+                namespace r4f = ds41::vision_dp::ring4_fabric;
+                int ctrl_fds[ds41::kWorldSize]{-1, -1, -1, -1};
+                size_t n_ctrl_fds = 0u;
+                if (rank_ == 0) {
+                    for (int r = 1; r < world_size_; ++r) {
+                        ctrl_fds[n_ctrl_fds++] = worker_ctrl_fds_[static_cast<size_t>(r)];
+                    }
+                } else {
+                    ctrl_fds[n_ctrl_fds++] = rank0_ctrl_fd_;
+                }
+                std::string local_reason;
+                const r4f::Ring4FabricRankMsg local_fab =
+                    r4f::probe_local_ring4_fabric(ctrl_fds, n_ctrl_fds, &local_reason);
+                r4f::Ring4FabricRankMsg all_fab[ds41::kWorldSize]{};
+                if (!tcp_allgather(&local_fab, all_fab, sizeof(local_fab))) {
+                    shutdown_and_close(false);
+                    return false;
+                }
+                const uint32_t local_relay_mask =
+                    r4f::verify_local_ring4_relay_hops(rank_, all_fab, world_size_);
+                uint32_t all_relay_masks[ds41::kWorldSize]{};
+                if (!tcp_allgather(&local_relay_mask, all_relay_masks, sizeof(local_relay_mask))) {
+                    shutdown_and_close(false);
+                    return false;
+                }
+                ring4_peers_wired_fabric_ =
+                    r4f::evaluate_ring4_fabric_agreement(all_fab, all_relay_masks, world_size_);
+                if (!local_fab.local_ok) {
+                    std::fprintf(stderr,
+                        "[ds41_engine] rank=%d ring4 DS41_PEERS wired-fabric check: unverified (%s); "
+                        "DS41_VISION_DP=auto stays off\n",
+                        rank_, local_reason.c_str());
+                } else if (rank_ == 0) {
+                    std::fprintf(stderr,
+                        "[ds41_engine] rank=0 ring4 DS41_PEERS wired-fabric check: %s\n",
+                        ring4_peers_wired_fabric_
+                            ? "verified on all 4 ranks (wired RDMA netdevs)"
+                            : "unverified on >=1 rank or relay hop; DS41_VISION_DP=auto stays off");
+                }
             }
             if (!exchange_and_agree_wire_thresholds()) {
                 std::fprintf(stderr, "[ds41_engine] rank=%d sparknet wire threshold agreement failed\n", rank);
@@ -1042,6 +1086,9 @@ public:
 #else
         return false;
 #endif
+    }
+    bool ring4_peers_wired_fabric() const noexcept {
+        return sparknet_ring4() && ring4_peers_wired_fabric_;
     }
     bool ring4_paired_rs_enabled() const noexcept { return ring4_paired_rs_enabled_; }
     // True if the reduce-scatter of `q_elems` per rank runs as two neighbour exchanges. Signal and reduce
@@ -5223,6 +5270,7 @@ public:
             worker_shutdown_ = false;
             worker_clean_shutdown_ = false;
             tcp_barrier_needed_ = false;
+            ring4_peers_wired_fabric_ = false;
             worker_evict_vmm_tx_id_ = 0u;
             worker_kv_vmm_last_tx_id_ = 0u;
             tcp_sync_deadline_ = {};
@@ -5363,6 +5411,7 @@ public:
         worker_shutdown_ = false;
         worker_clean_shutdown_ = false;
         tcp_barrier_needed_ = false;
+        ring4_peers_wired_fabric_ = false;
         worker_evict_vmm_tx_id_ = 0u;
         worker_kv_vmm_last_tx_id_ = 0u;
         tcp_sync_deadline_ = {};
@@ -11044,6 +11093,7 @@ private:
     bool                               vision_roce_bcast_enabled_   = false;
     bool                               ring_prefill_rs_enabled_ = true;
     bool                               ring4_paired_rs_enabled_ = false; // switchless four-rank ring only
+    bool                               ring4_peers_wired_fabric_ = false; // all 4 ring4 ranks verified wired RDMA DS41_PEERS routes
     bool                               cdfp16_rs_enabled_       = true;
     bool                               w2_direct_mr_cdfp16_enabled_ = false;
     size_t                             cdfp16_rs_min_elems_     = ds41::cdfp16::kMinElemsPerRankDefault;

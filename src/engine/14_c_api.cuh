@@ -852,6 +852,13 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
             eng->tp4_runtime.set_vision_enabled(eng->vision_enabled);
             if (prefix_digest_enabled()) eng->tp4_runtime.record_index_query_spread();
             eng->engram_store.set_vision_enabled(eng->vision_enabled);
+            std::string explicit_vpath;
+            bool vis_sec_skipped = false;
+            ds41::vision_tp::VisionWeightLayout pack_vis_layout = ds41::vision_tp::VisionWeightLayout::None;
+            bool pack_is_sharded = false;
+            ds41::vision_dp::Setting vis_dp_req = ds41::vision_dp::Setting::Off;
+            int32_t agreed_auto_dp = 0;
+            int auto_dp_rank = static_cast<int>(cfg->rank);
             if (eng->vision_enabled) {
                 if (!eng->has_all_bias_vl) {
                     std::fprintf(stderr,
@@ -859,24 +866,23 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         cfg->rank, cfg->pack_path);
                     return DS41_ERR_INVALID_ARG;
                 }
-                std::string explicit_vpath;
                 if (cfg->vision_pack_path && cfg->vision_pack_path[0] != '\0') {
                     explicit_vpath = cfg->vision_pack_path;
                 } else if (const char* vp_env = std::getenv("DS41_VISION_PACK"); vp_env && vp_env[0] != '\0') {
                     explicit_vpath = vp_env;
                 }
                 const bool vis_tp_req = ds41::vision_tp::env_vision_tp();
-                const bool vis_sec_skipped =
+                vis_sec_skipped =
                     (eng->vmm_loader.skip_section_mask() &
                      (1u << static_cast<uint32_t>(ds41::pack::SEC_VISION_VIT))) != 0u;
                 std::string layout_err;
-                const ds41::vision_tp::VisionWeightLayout pack_vis_layout =
+                pack_vis_layout =
                     explicit_vpath.empty()
                         ? (vis_sec_skipped
                                ? ds41::vision::detect_pack_vision_layout_metadata(eng->vmm_loader, &layout_err)
                                : ds41::vision::detect_pack_vision_layout(eng->vmm_loader, &layout_err))
                         : ds41::vision_tp::VisionWeightLayout::None;
-                const bool pack_is_sharded =
+                pack_is_sharded =
                     (pack_vis_layout == ds41::vision_tp::VisionWeightLayout::ShardedTp4);
                 if (pack_is_sharded && cfg->world_size != ds41::vision_tp::kVisionTpWorldSize) {
                     std::fprintf(stderr,
@@ -887,7 +893,7 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 eng->vision_pack_sharded = pack_is_sharded;
                 eng->vision_tp_enabled = ds41::vision_tp::effective_vision_tp(
                     vis_tp_req, pack_is_sharded, cfg->world_size);
-                const bool vis_dp_req = ds41::vision_dp::env_enabled();
+                vis_dp_req = ds41::vision_dp::env_setting();
                 if (ds41::vision_dp::conflicts_with_tp(vis_dp_req, eng->vision_tp_enabled)) {
                     std::fprintf(stderr,
                         "[ds41_engine] rank=%u FATAL: DS41_VISION_DP=1 needs the full vision weights on every rank, but "
@@ -895,17 +901,55 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         cfg->rank, pack_is_sharded ? "a --shard-vision pack" : "DS41_VISION_TP=1");
                     return DS41_ERR_INVALID_ARG;
                 }
-                eng->vision_dp_enabled =
-                    ds41::vision_dp::effective(vis_dp_req, eng->vision_tp_enabled, vis_sec_skipped, cfg->world_size);
-                if (vis_dp_req && vis_sec_skipped && cfg->rank == 0) {
+                const bool pack_is_replicated =
+                    (pack_vis_layout == ds41::vision_tp::VisionWeightLayout::Replicated);
+                size_t vis_avail_mib = 0u;
+                const bool vis_avail_known = read_proc_memavailable_mib(vis_avail_mib);
+                const bool vis_headroom_ok = ds41::vision_dp::auto_headroom_ok(
+                    cfg->rank, vis_avail_known, vis_avail_mib, static_cast<size_t>(eff_min_free_mib));
+                agreed_auto_dp = ds41::vision_dp::auto_rank_eligible(
+                    eng->vision_enabled, eng->vision_tp_enabled, vis_sec_skipped,
+                    pack_is_replicated, !explicit_vpath.empty(), vis_headroom_ok,
+                    cfg->world_size, eng->cluster.sparknet_ring4(),
+                    eng->cluster.ring4_peers_wired_fabric()) ? 1 : 0;
+            }
+            // All ranks agree unconditionally on automatic Vision DP eligibility BEFORE workers
+            // reserve the 211.30 MiB encoder workspace (handling rank-0-only `--vision-pack` and
+            // tight worker headroom cleanly). Pass `want_guard` so `DS41_LINK_GUARD` is preserved.
+            if (!eng->cluster.agree_on_smallest(agreed_auto_dp, auto_dp_rank, "vision dp auto", want_guard)) {
+                return DS41_ERR_INTERNAL;
+            }
+            if (eng->vision_enabled) {
+                eng->vision_dp_mode = ds41::vision_dp::effective_mode(
+                    vis_dp_req, eng->vision_tp_enabled, vis_sec_skipped,
+                    agreed_auto_dp != 0, cfg->world_size);
+                eng->vision_dp_enabled = ds41::vision_dp::mode_active(eng->vision_dp_mode);
+                if (vis_dp_req == ds41::vision_dp::Setting::On && vis_sec_skipped && cfg->rank == 0) {
                     std::fprintf(stderr,
                         "[ds41_engine] rank=0 DS41_VISION_DP=1 ignored: the vision weights are loaded on demand, so rank 0 "
                         "encodes every image. DS41_TP2_VISION_OFFLOAD=0 keeps them in memory on every rank\n");
                 }
                 if (eng->vision_dp_enabled && cfg->rank == 0) {
+                    if (eng->vision_dp_mode == ds41::vision_dp::Mode::AutoIdle) {
+                        std::fprintf(stderr,
+                            "[ds41_engine] rank=0 data-parallel vision AUTO: %u ranks share >=2 uncached images when idle "
+                            "(sliced async vision active when busy)\n", cfg->world_size);
+                    } else {
+                        std::fprintf(stderr,
+                            "[ds41_engine] rank=0 data-parallel vision ON: %u ranks share the images of a request with "
+                            "2 or more images to encode\n", cfg->world_size);
+                    }
+                } else if (vis_dp_req == ds41::vision_dp::Setting::Auto && cfg->rank == 0 &&
+                           ds41::vision_dp::auto_world_supported(cfg->world_size) &&
+                           !eng->vision_tp_enabled && !vis_sec_skipped) {
                     std::fprintf(stderr,
-                        "[ds41_engine] rank=0 data-parallel vision ON: %u ranks share the images of a request with "
-                        "2 or more images to encode\n", cfg->world_size);
+                        "[ds41_engine] rank=0 data-parallel vision AUTO off (rank %d ineligible: %s)\n",
+                        auto_dp_rank,
+                        eng->cluster.sparknet_ring4()
+                            ? (eng->cluster.ring4_peers_wired_fabric()
+                                ? "external pack or low free RAM"
+                                : "unverified ring4 wired DS41_PEERS routes (use DS41_VISION_DP=1 to opt in)")
+                            : "external pack or low free RAM");
                 }
                 // Same kernel on any number of ranks: rank-0 vision, DS41_VISION_DP, DS41_VISION_TP, and DS41_VISION_ASYNC.
                 eng->vision_vit_mma = ds41::vision_vit_mma::env_enabled();
@@ -923,9 +967,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         cfg->rank, pack_is_sharded ? "a --shard-vision pack" : "DS41_VISION_TP=1");
                     return DS41_ERR_INVALID_ARG;
                 }
+                const bool vis_dp_exclusive = ds41::vision_dp::mode_suppresses_async(eng->vision_dp_mode);
                 eng->vision_async_enabled = ds41::vision_job::effective(
                     vis_async_req, ds41::tp::tp_feature_policy(static_cast<int>(cfg->world_size)).picture_defaults,
-                    eng->vision_enabled, eng->vision_tp_enabled, eng->vision_dp_enabled);
+                    eng->vision_enabled, eng->vision_tp_enabled, vis_dp_exclusive);
                 eng->vision_async_quantum_ms = ds41::vision_job::env_quantum_ms();
                 if (cfg->rank == 0 && !ds41::vision_job::recognised(std::getenv(ds41::vision_job::kEnv))) {
                     std::fprintf(stderr, "[ds41_engine] rank=0 WARNING: %s='%s' not recognised (expected 0 or 1), off\n",
@@ -1929,7 +1974,9 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                     static_cast<uint8_t>(eng->vision_tp_enabled ? cfg->world_size : 1u),
                     eng->vision_enabled && eng->vision_pack_sharded);
                 local_agree.binary_digest_u64 = ds41::vision_dp::fold_startup_agreement(
-                    local_agree.binary_digest_u64, eng->vision_enabled && eng->vision_dp_enabled, cfg->world_size);
+                    local_agree.binary_digest_u64,
+                    eng->vision_enabled ? eng->vision_dp_mode : ds41::vision_dp::Mode::Off,
+                    cfg->world_size);
                 local_agree.binary_digest_u64 = ds41::vision_vit_mma::fold_startup_agreement(
                     local_agree.binary_digest_u64, eng->vision_enabled && eng->vision_vit_mma);
                 local_agree.binary_digest_u64 = ds41::vision_job::fold_startup_agreement(
@@ -2183,8 +2230,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                         static_cast<unsigned long long>(eff_min_free_mib));
                     return DS41_ERR_OOM_FLOOR;
                 }
-                // The headers of DS41_VISION_DP know the smallest limit only.
-                if (cfg->rank == 0 && eng->vision_enabled && !eng->vision_dp_enabled &&
+                // The headers of DS41_VISION_DP know the smallest limit only; in AutoIdle mode,
+                // DP skips batches exceeding kVisionMaxTokensPerReq while async vision keeps the larger cap.
+                if (cfg->rank == 0 && eng->vision_enabled &&
+                    !ds41::vision_dp::mode_suppresses_async(eng->vision_dp_mode) &&
                     ds41::tp::tp_feature_policy(static_cast<int>(cfg->world_size)).picture_defaults) {
                     eng->vision_row_limit_bytes = ds41::vision::vision_row_limit(ready_avail_mib - eff_min_free_mib);
                 }
@@ -2501,7 +2550,9 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                              (engine->use_tp4_runtime && engine->tp4_runtime.masked_draws_ready() ? DS41_CAP_GRAMMAR_MASK : 0ULL) |
                              (serves_token_filters(engine) ? DS41_CAP_TOKEN_FILTER : 0ULL) |
                              (vis_cap ? DS41_CAP_VISION_PACK_1214 : 0ULL) |
-                             (vis_cap && engine->vision_async_enabled && engine->cfg.rank == 0 ? DS41_CAP_VISION_ASYNC : 0ULL);
+                             (vis_cap && engine->vision_async_enabled && engine->cfg.rank == 0 ? DS41_CAP_VISION_ASYNC : 0ULL) |
+                             (vis_cap && engine->vision_dp_mode == ds41::vision_dp::Mode::AutoIdle && engine->cfg.rank == 0
+                                  ? DS41_CAP_VISION_DP_AUTO : 0ULL);
     out_info->startup_digest = engine->startup_digest;
     out_info->cache_namespace_id = engine->cache_namespace_id;
     out_info->max_model_len = engine->cfg.max_model_len ? engine->cfg.max_model_len : ds41::kMaxCtx;
@@ -3584,11 +3635,20 @@ static ds41_status_t ds41_engine_submit_internal(
                                  same ? "match" : "MISMATCH");
                 };
                 std::vector<size_t> dp_images;
+                uint64_t dp_tokens = 0ULL;
                 if (engine->vision_dp_enabled && engine->cluster.is_active()) {
                     for (size_t i = 0u; i < num_images; ++i) {
                         const auto& im = images[i];
                         const bool verify = im.patches_f32 && (im.flags & DS41_IMAGE_FLAG_VERIFY);
-                        if (image_needed(i, start) && (!im.features_bf16 || verify)) dp_images.push_back(i);
+                        if (image_needed(i, start) && (!im.features_bf16 || verify)) {
+                            dp_images.push_back(i);
+                            dp_tokens += im.span_len;
+                        }
+                    }
+                    if (!ds41::vision_dp::should_use_dp_for_request(
+                            engine->vision_dp_mode, engine->cfg.world_size,
+                            dp_images.size(), dp_tokens, engine->reqs.size())) {
+                        dp_images.clear();
                     }
                 }
                 const ds41::vision_dp::Plan dp_plan{engine->cfg.world_size, static_cast<uint32_t>(dp_images.size())};

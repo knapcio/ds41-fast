@@ -26,6 +26,8 @@ pub const VISION_MIN_PIXELS: u32 = 295_936; // 544 * 544
 pub const MAX_IMAGES_PER_REQUEST: usize = 1024;
 /// Of them so many can lie behind the reused prefix, with `limits::new_vision_tokens` together.
 pub const MAX_NEW_IMAGES: usize = 128;
+/// Wire limit of `CMD_VISION_ENCODE_DP` (`ds41::vision::kVisionMaxTokensPerReq`).
+pub const MAX_DP_IMAGE_TOKENS_PER_REQ: u64 = 26_214;
 pub const MAX_CONCURRENT_IMAGE_DECODES: usize = 2;
 pub const MAX_BASE64_BYTES: usize = 24 * 1024 * 1024; // 24 MiB base64 (~18 MiB raw)
 pub const MAX_RAW_IMAGE_BYTES: usize = 18 * 1024 * 1024;

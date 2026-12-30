@@ -90,6 +90,7 @@ struct ds41_engine_t {
     ds41_prefix_stats_t prefix_stats{};
     // DS41_VISION_ASYNC: the scheduler of the real engine on an encoder that only counts units.
     bool vision_async_enabled = false;
+    bool vision_dp_auto_enabled = false;
     int vision_async_quantum_ms = ds41::vision_job::kQuantumDefaultMs;
     ds41::vision_job::JobTable vision_jobs;
     ds41::vision_job::CostModel vision_job_cost;
@@ -177,6 +178,14 @@ ds41_status_t ds41_mock_vision_async(ds41_engine_t* engine, const ds41_mock_visi
     std::lock_guard<std::mutex> lk(engine->mu);
     engine->vision_mock = *set;
     if (set->enable != 0u) mock_enable_vision_async(engine);
+    return DS41_OK;
+}
+
+// Not in ds41_fast.h: toggles DS41_CAP_VISION_DP_AUTO on the mock engine for frontend routing tests.
+ds41_status_t ds41_mock_vision_dp_auto(ds41_engine_t* engine, uint32_t on) {
+    if (!engine || engine->cfg.enable_vision == 0u) return DS41_ERR_INVALID_ARG;
+    std::lock_guard<std::mutex> lk(engine->mu);
+    engine->vision_dp_auto_enabled = (on != 0u);
     return DS41_OK;
 }
 
@@ -317,7 +326,8 @@ ds41_status_t ds41_engine_info(const ds41_engine_t* engine, ds41_engine_info_t* 
                              DS41_CAP_PER_REQ_GLP |
                              DS41_CAP_GRAMMAR_MASK | DS41_CAP_TOKEN_FILTER |
                              (engine->cfg.enable_vision ? DS41_CAP_VISION_PACK_1214 : 0ULL) |
-                             (engine->vision_async_enabled ? DS41_CAP_VISION_ASYNC : 0ULL);
+                             (engine->vision_async_enabled ? DS41_CAP_VISION_ASYNC : 0ULL) |
+                             (engine->cfg.enable_vision && engine->vision_dp_auto_enabled ? DS41_CAP_VISION_DP_AUTO : 0ULL);
     out_info->startup_digest = engine->startup_digest;
     out_info->cache_namespace_id = engine->cache_namespace_id;
     out_info->max_model_len = engine->cfg.max_model_len ? engine->cfg.max_model_len : ds41::kMaxCtx;

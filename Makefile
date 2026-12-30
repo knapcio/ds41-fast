@@ -1041,6 +1041,9 @@ $(BUILD)/test_vision_vit_mma_host: tests/test_vision_vit_mma_host.cpp include/ds
 $(BUILD)/test_vision_async_host: tests/test_vision_async_host.cpp src/engine/10c_vision_async.cuh src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh src/runtime/37_early_work.cuh $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_sched.hpp include/ds41_vision_job.hpp include/ds41_spec.hpp include/ds41_kv_make_room.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_startup_agree.hpp include/ds41_fast.h include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_vision_async_host.cpp $(BUILD)/host/src/mock_engine.o $(BUILD)/host/src/ds41_glp.o -lpthread -o $@
 
+$(BUILD)/test_vision_dp_auto_host: tests/test_vision_dp_auto_host.cpp include/ds41_vision_dp.hpp include/ds41_vision_job.hpp include/ds41_vision_tp.hpp include/ds41_vision_inject.hpp include/ds41_tp_layout.hpp include/ds41_startup_agree.hpp include/ds41_fast.h include/ds41_config.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_vision_dp_auto_host.cpp -o $@
+
 $(BUILD)/test_vision_roce_bcast_host: tests/test_vision_roce_bcast_host.cpp $(BUILD)/host/src/gpu_direct_ring.o include/ds41_vision_roce_bcast.hpp include/ds41_ctrl_fastpath.hpp include/ds41_gpu_direct_ring.hpp include/ds41_startup_agree.hpp include/ds41_vision_inject.hpp include/ds41_gb10_affinity.hpp include/ds41_rdma.hpp include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) -pthread tests/test_vision_roce_bcast_host.cpp $(BUILD)/host/src/gpu_direct_ring.o -o $@
 
@@ -1457,6 +1460,7 @@ test-host: $(BUILD)/test_vision_host
 test-host: $(BUILD)/test_vision_tp_host
 test-host: $(BUILD)/test_vision_vit_mma_host
 test-host: $(BUILD)/test_vision_async_host
+test-host: $(BUILD)/test_vision_dp_auto_host
 test-host: $(BUILD)/test_vision_roce_bcast_host
 test-host: $(BUILD)/test_sync_a4_a6_a7_a8_host
 test-host: $(BUILD)/test_f4_ytree_host
@@ -1696,6 +1700,7 @@ HOST_TESTS += ./$(BUILD)/test_vision_host
 HOST_TESTS += ./$(BUILD)/test_vision_tp_host
 HOST_TESTS += ./$(BUILD)/test_vision_vit_mma_host
 HOST_TESTS += ./$(BUILD)/test_vision_async_host
+HOST_TESTS += ./$(BUILD)/test_vision_dp_auto_host
 HOST_TESTS += ./$(BUILD)/test_vision_roce_bcast_host
 HOST_TESTS += ./$(BUILD)/test_sync_a4_a6_a7_a8_host
 HOST_TESTS += ./$(BUILD)/test_default_flags_parity_host
@@ -1782,6 +1787,9 @@ $(ASAN_BUILD)/test_vision_vit_mma_host: tests/test_vision_vit_mma_host.cpp inclu
 
 $(ASAN_BUILD)/test_vision_async_host: tests/test_vision_async_host.cpp src/engine/10c_vision_async.cuh src/engine/12_step_tp4.cuh src/engine/14_c_api.cuh src/runtime/37_early_work.cuh $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_glp.o vision/ds41_vision.hpp vision/ds41_vision_cpu_ref.hpp include/ds41_sched.hpp include/ds41_vision_job.hpp include/ds41_spec.hpp include/ds41_kv_make_room.hpp include/ds41_vision_inject.hpp include/ds41_vision_tp.hpp include/ds41_startup_agree.hpp include/ds41_fast.h include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) tests/test_vision_async_host.cpp $(ASAN_BUILD)/host/src/mock_engine.o $(ASAN_BUILD)/host/src/ds41_glp.o -lpthread -o $@
+
+$(ASAN_BUILD)/test_vision_dp_auto_host: tests/test_vision_dp_auto_host.cpp include/ds41_vision_dp.hpp include/ds41_vision_job.hpp include/ds41_vision_tp.hpp include/ds41_vision_inject.hpp include/ds41_tp_layout.hpp include/ds41_startup_agree.hpp include/ds41_fast.h include/ds41_config.h | $(ASAN_BUILD)
+	$(CXX) $(ASAN_FLAGS) tests/test_vision_dp_auto_host.cpp -o $@
 
 $(ASAN_BUILD)/test_vision_roce_bcast_host: tests/test_vision_roce_bcast_host.cpp $(ASAN_BUILD)/host/src/gpu_direct_ring.o include/ds41_vision_roce_bcast.hpp include/ds41_ctrl_fastpath.hpp include/ds41_gpu_direct_ring.hpp include/ds41_startup_agree.hpp include/ds41_vision_inject.hpp include/ds41_gb10_affinity.hpp include/ds41_rdma.hpp include/ds41_config.h | $(ASAN_BUILD)
 	$(CXX) $(ASAN_FLAGS) -pthread tests/test_vision_roce_bcast_host.cpp $(ASAN_BUILD)/host/src/gpu_direct_ring.o -o $@
@@ -2158,6 +2166,7 @@ ASAN_BINS := \
 	$(ASAN_BUILD)/test_vision_tp_host \
 	$(ASAN_BUILD)/test_vision_vit_mma_host \
 	$(ASAN_BUILD)/test_vision_async_host \
+	$(ASAN_BUILD)/test_vision_dp_auto_host \
 	$(ASAN_BUILD)/test_vision_roce_bcast_host \
 	$(ASAN_BUILD)/test_sync_a4_a6_a7_a8_host \
 	$(ASAN_BUILD)/test_spec_oracle_host \

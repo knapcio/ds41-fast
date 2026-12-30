@@ -360,7 +360,9 @@ std::vector<Row> table() {
              return b(ds41::attn_shard_load::decide(2, std::getenv("DS41_SHARD_ATTN_DECODER"), false).on);
          }},
         {"DS41_VISION_TP", "0", kOptIn, [] { return b(ds41::vision_tp::env_vision_tp()); }},
-        {"DS41_VISION_DP", "0", kOptIn, [] { return b(ds41::vision_dp::env_enabled()); }},
+        {"DS41_VISION_DP", "auto", kOn, [] {
+            return ds41::vision_dp::env_setting() == ds41::vision_dp::Setting::Auto ? std::string("auto") : std::string("other");
+        }},
         {"DS41_VISION_VIT_MMA", "1", kOn, [] { return b(ds41::vision_vit_mma::env_enabled()); }},
         {"DS41_VISION_ASYNC", "1", kOn, [] {
             // On at two and four nodes.

@@ -53,7 +53,7 @@ scripts/cluster_start.sh --config cluster.conf --vision-pack ~/models/ds41-pack-
 ```
 
 - `--vision-pack` requires Vision to be enabled and conflicts with `--no-vision` or `DS41_VISION=0`. Without it, the engine falls back to `<pack_dir>/vision_1214.ds41` when the main pack has no vision tensors.
-- The launcher passes `--vision-pack` to rank 0 only. With `DS41_VISION_TP=1` or `DS41_VISION_DP=1` every rank needs the tensors, so for stripped packs copy the file to `<pack_dir>/vision_1214.ds41` on all four nodes instead. A rank that finds no vision tensors stops the launch.
+- The launcher passes `--vision-pack` to rank 0 only. With `DS41_VISION_DP=auto` (default), all ranks automatically agree to keep DP off so startup succeeds with rank-0 vision only. With explicit `DS41_VISION_TP=1` or `DS41_VISION_DP=1` every rank needs the tensors, so for stripped packs copy the file to `<pack_dir>/vision_1214.ds41` on all four nodes instead. A rank that finds no vision tensors stops the launch.
 - The file's `checkpoint_sha256` must match the loaded model pack.
 - Synthetic packs are rejected unless `DS41_ALLOW_SYNTHETIC_VISION_PACK=1` is set for unit tests.
 
@@ -74,9 +74,9 @@ Keep any entries that are already in `DS41_ENV=(...)` rather than adding a secon
 - **Exact collectives:** Row-parallel projections (`wo`, `mlp.w2`, `aligner.w2`) reduce FP32 partials through `ClusterMesh::hypercube_allreduce_f32` in canonical `((r0 + r1) + (r2 + r3))` order over Direct-MR RoCE (switched or switchless `sparknet` ring4), followed by fused residual + RMSNorm epilogues. Startup agreement folds `(vision_tp_enabled, tp_size, pack_sharded)` so mixed ranks fail closed.
 - **Worker acknowledgment:** After each image every worker reports to rank 0 that its GPU stream and ring finished without a fault. Rank 0 uses the features only when all three reports match the image; otherwise the request fails and the cluster connection is closed.
 
-### Several images at once on three or four nodes (`DS41_VISION_DP=1`)
+### Several images at once on two, three or four nodes (`DS41_VISION_DP`)
 
-Opt-in, default `0`. Each node encodes whole images with its own copy of the ViT, so a request with several images no longer waits for rank 0 to encode them one after the other:
+Default `auto` (idle DP on 2-node, switched 4-node, and wired-fabric-verified switchless `ring4` clusters while keeping `DS41_VISION_ASYNC=1` when busy; set `0` to disable, or `1` to force always-on DP on 2, 3, or 4 nodes). Each node encodes whole images with its own copy of the ViT, so a request with several images no longer waits for rank 0 to encode them one after the other:
 
 ```bash
 DS41_ENV=(DS41_VISION_DP=1)
@@ -84,13 +84,16 @@ DS41_ENV=(DS41_VISION_DP=1)
 
 Add `DS41_VISION_DP=1` inside your existing `DS41_ENV=(...)` list (do not add a second `DS41_ENV=(...)` line, which replaces the first; `DS41_ENV+=(...)` is rejected).
 
+- **Default (`auto`):** active on **two** (with `DS41_TP2_VISION_OFFLOAD=0`), **switched four-node**, and **wired-fabric-verified switchless `ring4`** clusters when every rank has replicated in-pack vision weights in memory, no rank passed `--vision-pack`, and every worker has at least `512 MiB` free above `DS41_MIN_FREE_MIB`. All ranks agree on eligibility before workers reserve the workspace, so if any rank is ineligible `auto` cleanly turns off on all ranks. When the cluster is idle (no active streams) and a request brings two or more uncached images within the wire limits (`<= 128` images, `<= 26,214` image tokens), all ranks encode in parallel; whenever any stream is active, or for single-image / oversized batches, sliced `DS41_VISION_ASYNC=1` stays active with zero decode stalls.
+- **Switchless four-node ring (`ring4`):** at startup all four ranks check that their `DS41_PEERS` TCP control sockets (using addresses assigned directly on ConnectX-7 cable interfaces or VLAN/bond uppers over them) and any opposite-rank relay hops stay strictly on active `>= 25 Gb/s` wired RDMA-backed (ConnectX-7) interfaces (no Wi-Fi, Tailscale, loopback/`lo` VIPs, management RJ-45, or external router). Both per-cable `/30` subnet rings and `/32` host addresses on ConnectX-7 ports verify cleanly. If all four ranks verify their wired routes, `auto` enables idle DP alongside busy `DS41_VISION_ASYNC=1`; if any rank cannot verify its routes, `auto` fails closed to off on all four ranks (explicit `DS41_VISION_DP=1` still opts in).
+- **Three nodes (`W=3`):** `auto` resolves to off because `DS41_PEERS` TCP control traffic may cross management LAN or Wi-Fi; set `DS41_VISION_DP=1` explicitly to opt in.
 - **Which images:** a request with two or more images to encode. Image `i` goes to rank `i % world_size`, counting only images that are not cached and not inside a reused prefix. A single image stays on rank 0, as without the switch. Large and small images are not balanced against each other.
 - **Same features:** the nodes run the rank-0 encoder on the same weights and on the BF16 patches that it makes from its input as its first step. The GPU test compares the bytes (`make test-vision-gpu VISION_PACK=<pack_dir>/vision_1214.ds41`).
 - **Memory:** no extra weights, because every default `rank{r}.ds41` already holds all vision tensors. Ranks 1 and up reserve the encoder workspace that rank 0 has anyway (`211.30 MiB` each), and need up to about 95 MiB of host RAM for the pixels while they encode, on two nodes up to 128 MiB.
-- **Transport:** patches (up to 10.3 MiB per image) and features (up to 10 MiB) use the control connection. On the three-node ring that is the management LAN, so the gain depends on it.
+- **Transport:** patches (up to 10.3 MiB per image) and features (up to 10 MiB) use the control connection. On the three-node ring and on switchless four-node rings with unverified/management `DS41_PEERS` routes that is often the management LAN, so `auto` stays off there and the gain with `DS41_VISION_DP=1` depends on it.
 - **Failures:** if a node fails or stays silent, the request fails and the cluster connection is closed, as with `DS41_VISION_TP`.
-- All ranks need the same value; ranks that differ do not start. It cannot be combined with `DS41_VISION_TP=1` or a `--shard-vision` pack, where each rank holds only a slice of the weights.
-- **Two nodes:** they load the vision weights on demand by default (`DS41_TP2_VISION_OFFLOAD=1`). The switch is then ignored, with one line in the log, and rank 0 encodes every image: a worker short of memory could only close the cluster connection, while rank 0 refuses just the one request.
+- All ranks need the same value; ranks that differ do not start. Explicit `DS41_VISION_DP=1` cannot be combined with `DS41_VISION_TP=1` or a `--shard-vision` pack, where each rank holds only a slice of the weights (`auto` disables DP cleanly instead of failing).
+- **Two nodes:** they load the vision weights on demand by default (`DS41_TP2_VISION_OFFLOAD=1`). DP is then inactive (with one log line if `1` was requested), and rank 0 encodes every image: a worker short of memory could only close the cluster connection, while rank 0 refuses just the one request.
 
 Not measured on real nodes yet. The log line `data-parallel vision req=... images on ... ranks in ... ms` shows the time from sending the patches to having all features.
 
@@ -142,7 +145,7 @@ Add `DS41_VISION_ASYNC=0` inside your existing `DS41_ENV=(...)` list rather than
 - **Memory:** nothing extra on the GPU. Each image needs up to about 20 MiB of host RAM while it is encoded, at most four at once; further images wait in line. If that is not free, an idle server first drops stored conversations. Otherwise the request gets the `503` and decoding goes on. A request with many new images needs up to about 140&nbsp;MiB more free memory than with `0`, on one and two Sparks only if another image came within the last minute. On one Spark that can be too much: twelve full HD images beside a stored chat got a `503`, 48&nbsp;MiB short.
 - **Failures:** if the client disconnects or its timeout passes, the job ends shortly after. A failed job fails only its own request and is not retried. Features reach the request and the cache only after the whole image is encoded. If a GPU wait fails, the engine stops, as after any other GPU fault.
 - All ranks need the same two values; ranks that differ do not start.
-- **Off** beside `DS41_VISION_TP=1`, a `--shard-vision` pack and `DS41_VISION_DP=1`, which encode the images in their own way. With `DS41_VISION_ASYNC=1` in the list, the first two do not start, and beside `DS41_VISION_DP=1` all images go through rank 0's slices.
+- **Coexistence:** runs alongside default `DS41_VISION_DP=auto` (on eligible two-node, switched four-node, and wired-fabric-verified `ring4` clusters, idle multi-image requests within wire limits use DP across all ranks; busy clusters, single images, unverified switchless rings, and oversized batches stay on rank 0's slices). **Off** beside `DS41_VISION_TP=1`, a `--shard-vision` pack and explicit `DS41_VISION_DP=1`, which encode the images in their own way. With `DS41_VISION_ASYNC=1` in the list, the first two do not start, and beside `DS41_VISION_DP=1` all images go through rank 0's slices.
 - `DS41_VISION_CACHE_VERIFY=1` still encodes inside the submit. Such a request gets HTTP 503 while a job is half done.
 
 The log line `vision job=... done: ... units in ... slices, gpu ... ms, wall ... ms` shows the encoder time and how long the image took in total.
