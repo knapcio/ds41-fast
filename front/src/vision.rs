@@ -103,17 +103,43 @@ pub fn new_can_fit<'a>(images: impl Iterator<Item = &'a PreparedImage>) -> Resul
     if count > MAX_NEW_IMAGES || tokens > crate::limits::new_vision_tokens() { Err(TOO_MANY_NEW) } else { Ok(()) }
 }
 
+// Only successfully decoded files from this preparation pass can supply a grid.
+#[derive(Default)]
+struct BatchGrids {
+    decoded: std::collections::HashMap<SourceId, Grid>,
+    deferred: bool,
+}
+
 /// Prepares the images of a request. `files`: their base64 texts in the order of the prompt. The last one comes first, because only
 /// the last images can be new if the request is to go through: MAX_NEW_IMAGES with `limits::new_vision_tokens` together. The ones before
 /// them need only their size and identity. So a request never holds more than one with nothing but new images, and no more images
 /// are decoded. An error comes with the index of the image.
 pub fn prepare_images(files: &[&str], cache: &FeatureCache, request: &Preparing) -> Result<Vec<PreparedImage>, (usize, String)> {
+    if files.len() > 1 && cache.is_active() && !cache.verify() {
+        let mut batch = BatchGrids::default();
+        let result = prepare_batch(files, cache, request, Some(&mut batch));
+        // Keeping compressed copies can exhaust a different budget from holding
+        // patches. Drop all reservations on failure and try the original path once.
+        if !batch.deferred || !matches!(&result, Err((_, msg)) if is_overload(msg)) {
+            return result;
+        }
+    }
+    prepare_batch(files, cache, request, None)
+}
+
+fn prepare_batch(
+    files: &[&str], cache: &FeatureCache, request: &Preparing, mut batch: Option<&mut BatchGrids>,
+) -> Result<Vec<PreparedImage>, (usize, String)> {
     let (mut images, mut tokens, mut can_be_new) = (Vec::with_capacity(files.len()), 0, true);
     for (i, file) in files.iter().enumerate().rev() {
         can_be_new &= images.len() < MAX_NEW_IMAGES;
         let mut prepare = || {
             request.check()?;
-            let mut img = if can_be_new { resolve_image_until(file, cache, request)? } else { resolve_size(file, cache, request)? };
+            let mut img = if can_be_new {
+                resolve_image_until(file, cache, request, batch.as_deref_mut())?
+            } else {
+                resolve_size(file, cache, request)?
+            };
             tokens += img.span_tokens;
             if can_be_new && tokens > crate::limits::new_vision_tokens() {
                 can_be_new = false;
@@ -662,7 +688,9 @@ impl<'a> Preparing<'a> {
 
 /// Resolve a file in base64 to an image: cached features, a deferred decode for an image of an earlier
 /// admitted request, or a full decode, unless the client is gone.
-pub fn resolve_image_until(base64: &str, cache: &FeatureCache, request: &Preparing) -> Result<PreparedImage, String> {
+fn resolve_image_until(
+    base64: &str, cache: &FeatureCache, request: &Preparing, mut batch: Option<&mut BatchGrids>,
+) -> Result<PreparedImage, String> {
     if !cache.is_active() {
         let decoder = request.place(&DECODERS)?;
         return prepare_image_from_bytes_with_permit(decoder.file(base64)?, decoder);
@@ -680,6 +708,13 @@ pub fn resolve_image_until(base64: &str, cache: &FeatureCache, request: &Prepari
         Lookup::Known(grid) => PreparedImage::from_grid(grid, id, None, raw),
         Lookup::Unknown => {
             request.check()?;
+            if let Some(grids) = batch.as_deref_mut() {
+                if let Some(&grid) = grids.decoded.get(&id) {
+                    // Keep independent bytes in case a prefix shrinks before submission.
+                    grids.deferred = true;
+                    return PreparedImage::from_grid(grid, id, None, raw);
+                }
+            }
             let (raw, decoder) = match DECODERS.try_acquire() {
                 Some(free) => (raw, free),
                 None => {
@@ -692,6 +727,11 @@ pub fn resolve_image_until(base64: &str, cache: &FeatureCache, request: &Prepari
             };
             let mut img = prepare_image_from_bytes_with_permit(raw, decoder)?;
             img.source_id = id;
+            if let Some(grids) = batch {
+                if id != [0; 32] && !img.patches_f32.is_empty() {
+                    grids.decoded.insert(id, img.grid());
+                }
+            }
             Ok(img)
         }
     }
@@ -714,7 +754,7 @@ fn resolve_size(base64: &str, cache: &FeatureCache, request: &Preparing) -> Resu
 
 #[cfg(test)]
 pub fn resolve_image(raw: Vec<u8>, cache: &FeatureCache) -> Result<PreparedImage, String> {
-    resolve_image_until(&crate::tests::to_base64(&raw), cache, &Preparing::new(&|| false, 0))
+    resolve_image_until(&crate::tests::to_base64(&raw), cache, &Preparing::new(&|| false, 0), None)
 }
 
 /// Patches for one encoder job (DS41_VISION_ASYNC=1) and the buffer for its rows.
@@ -1941,6 +1981,112 @@ mod tests {
         let bad = [file(13, 13, false, 0), "AAAA".to_string(), file(13, 13, false, 1)];
         let bad: Vec<_> = bad.iter().map(String::as_str).collect();
         assert_eq!(prepare_images(&bad, &cache, &Preparing::new(&|| false, 0)).unwrap_err().0, 1);
+    }
+
+    #[test]
+    fn duplicate_files_fall_back_when_kept_bytes_are_full() {
+        // Exercise the global reservation limit without disturbing parallel tests.
+        if std::env::var_os("OWN_TEST_PROCESS").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "vision::tests::duplicate_files_fall_back_when_kept_bytes_are_full"])
+                .env("OWN_TEST_PROCESS", "1")
+                .output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let cache = FeatureCache::new(0, 0, false, Box::new(|| None));
+        cache.activate(b"fixture");
+        let file = crate::tests::tiny_valid_png_base64();
+        let bytes = decode_base64(&file).unwrap().len();
+        let request = Preparing::new(&|| false, 0);
+        for remaining in [0, bytes] {
+            let held = count_kept(MAX_KEPT_FILE_BYTES - remaining);
+            let images = prepare_images(&[file.as_str(); 3], &cache, &request).unwrap();
+            assert!(images.iter().all(|img| !img.patches_f32.is_empty() && img.raw.bytes.is_empty()));
+            drop(images);
+            drop(held);
+            assert_eq!(kept_file_bytes(), 0);
+        }
+        let cancelled = Preparing::new(&|| true, 0);
+        assert!(prepare_images(&[file.as_str(); 2], &cache, &cancelled).is_err());
+        assert_eq!(kept_file_bytes(), 0);
+    }
+
+    #[test]
+    fn a_deferred_duplicate_can_still_supply_pixels_without_encoder_jobs() {
+        let cache = FeatureCache::new(0, 0, false, Box::new(|| None));
+        cache.activate(b"fixture");
+        let file = crate::tests::tiny_valid_png_base64();
+        let request = Preparing::new(&|| false, 0);
+        let images = prepare_images(&[file.as_str(); 2], &cache, &request).unwrap();
+        let mut attempts = 0;
+        let result = submit_resolving(&cache, vec![1], images, |prompt, mut images| {
+            attempts += 1;
+            let rc = if attempts == 1 {
+                assert!(images[0].patches_f32.is_empty());
+                images[0].result = ffi::DS41_IMAGE_NEEDED;
+                ffi::DS41_ERR_IMAGE_DATA
+            } else {
+                assert!(!images[0].patches_f32.is_empty());
+                assert_eq!(images[0].patches_f32, images[1].patches_f32);
+                for img in &mut images {
+                    img.result = ffi::DS41_IMAGE_ENCODED;
+                }
+                ffi::DS41_OK
+            };
+            (rc, (), prompt, images)
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn defer_only_exact_cold_repeats() {
+        let a = crate::tests::tiny_valid_png_base64();
+        let b = crate::tests::png_base64(1, 1, &[0, 22, 55, 77]);
+        assert_ne!(a, b);
+        let request = Preparing::new(&|| false, 0);
+        for (active, verify) in [(true, false), (true, true), (false, false)] {
+            let cache = FeatureCache::new(0, 0, verify, Box::new(|| None));
+            if active {
+                cache.activate(b"fixture");
+            }
+            let images = prepare_images(&[&a, &b, &a, &b], &cache, &request).unwrap();
+            assert_eq!(images.len(), 4);
+            for (i, img) in images.iter().enumerate() {
+                // Preparation walks backwards. Each file is decoded at its last position.
+                let deferred = active && !verify && i < 2;
+                assert_eq!(img.patches_f32.is_empty(), deferred);
+                assert_eq!(!img.raw.bytes.is_empty(), deferred);
+                assert_eq!(img.grid(), images[i % 2].grid());
+                assert_eq!(img.source_id, images[i % 2].source_id);
+            }
+            if active && !verify {
+                let mut jobs = 0;
+                let result = submit_resolving_with(
+                    &cache, vec![1], images, None, &|| false,
+                    Some(&mut |input| {
+                        jobs += 1;
+                        Ok(input.rows)
+                    }),
+                    |prompt, mut images| {
+                        let mut rc = ffi::DS41_OK;
+                        for img in &mut images {
+                            if img.features.is_some() {
+                                img.result = ffi::DS41_IMAGE_CACHED;
+                            } else {
+                                img.result = ffi::DS41_IMAGE_NEEDED;
+                                rc = ffi::DS41_ERR_IMAGE_DATA;
+                            }
+                        }
+                        (rc, (), prompt, images)
+                    },
+                );
+                assert_eq!(result, Ok(()));
+                assert_eq!(jobs, 2);
+                assert_eq!(cache.counters.late_decodes.load(Ordering::Relaxed), 0);
+            }
+        }
     }
 
     #[test]
