@@ -5,7 +5,9 @@
 // exchange_round call, then status, rounds, completion flags, transport stats and a hash of the
 // receive and aux buffers. Rejected descriptors are recorded as well. The four-rank digests below
 // were taken from the code before the three-rank ring shared its dispatch, so any change to what
-// four ranks put on the wire fails here.
+// four ranks put on the wire fails here. The five from "direct ring4 ag_bytes" on are newer: they are from the two-hop
+// all-gather of the native ring4. Only the large byte all-gathers post something else there; the sections behind them
+// changed with the running totals in the stats.
 //
 // Three ranks and four ranks behind a switch are traced once more with the settings of the native ring4 all-gather
 // (DS41_RING4_AG_*) in the proxy config. They must not change a byte of the trace there.
@@ -346,11 +348,11 @@ constexpr Golden kGolden4[] = {
     {"direct ring4 ar_bf16", 0x51dd1575894686f9ull},
     {"direct ring4 ag_bf16", 0xbc6a4816f4ea77acull},
     {"direct ring4 rs", 0x9998979438cdb1fcull},
-    {"direct ring4 ag_bytes", 0xb9313a9054a8b027ull},
-    {"direct ring4 bcast", 0x0ecd7a1f56f5f88aull},
-    {"direct ring4 a2a", 0x57c07f6212fba7e8ull},
-    {"direct ring4 ag_fp8", 0xa8d537c8d0b3024aull},
-    {"direct ring4 rsag", 0x9ac13bb094b3e4b1ull},
+    {"direct ring4 ag_bytes", 0xd0a712705adc79e5ull},
+    {"direct ring4 bcast", 0x697d94bd7a277d65ull},
+    {"direct ring4 a2a", 0x05a44fb626eb5bc2ull},
+    {"direct ring4 ag_fp8", 0x91df9319db20cf71ull},
+    {"direct ring4 rsag", 0xa2bf4c027e54306full},
     {"two-sided rejected", 0xa688628ae9f8a77dull},
     {"direct rejected", 0xfb27cdae6b3ef87full},
 };

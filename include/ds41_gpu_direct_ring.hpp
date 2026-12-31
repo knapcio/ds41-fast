@@ -987,9 +987,10 @@ DS41_RING_HD inline constexpr bool ring_use_quad_rail(
 }
 
 // ---- Native byte all-gather of the switchless four-rank ring (IRingTransport::is_ring4) ----
-// Every rank sends the first half of its part clockwise and the rest counterclockwise, three hops each, so nothing
-// needs the relay to the opposite rank. On a ring4, min_bytes defaults to 131072 and arrival_unpack defaults to on;
-// waves remain opt-in (0). All three are ignored on switched clusters and three-rank rings.
+// Every rank sends its whole part to both neighbors, and each neighbor passes one half on to the opposite rank from where
+// it landed: the first half clockwise, the second counterclockwise. That is two hops, and nothing needs the relay to the
+// opposite rank. Halves in waves still take three hops. On a ring4, min_bytes defaults to 131072 and arrival_unpack
+// defaults to on; waves remain opt-in (0). All three are ignored on switched clusters and three-rank rings.
 inline constexpr size_t kRing4AgDefaultMinBytes      = 131072u;
 inline constexpr bool   kRing4AgDefaultArrivalUnpack = true;
 
@@ -1001,14 +1002,28 @@ struct Ring4AgConfig {
     // DS41_RING4_AG_WAVE_KB * 1024: each half goes out in waves of this size, and a wave is forwarded as soon as
     // it is here. 0: a half is forwarded once it is complete.
     size_t wave_bytes     = 0u;
-    // DS41_RING4_AG_ARRIVAL_UNPACK: unpack the opposite rank first (default 1 on ring4). Its two halves land after
-    // the second hop, those of the neighbors after the third.
+    // DS41_RING4_AG_ARRIVAL_UNPACK: unpack in the order of arrival (default 1 on ring4), see ring4_ag_unpack_peer().
     bool   arrival_unpack = false;
+    // There is a ring4 transport, so parts above the threshold take this path, whatever the settings are.
+    bool   ring4          = false;
 };
 
 inline constexpr size_t   kRing4AgMinWaveBytes  = 4096u;
 inline constexpr size_t   kRing4AgMaxWaves      = 4096u; // per half; far below the 2^15 a wave flag can count
 inline constexpr uint32_t kRing4AgWavesInFlight = 4u;    // unacknowledged waves per direction and rail
+
+// In smaller parts a half leaves as soon as it can, which hides a hop. From here on the rails would drift apart and move
+// less, so a half leaves when the one before it has arrived on both.
+inline constexpr size_t kRing4AgStepFrom  = 1024u * 1024u;
+// A large write that starts off a 512-byte boundary is slower: the card's PCIe packets then straddle the boundaries.
+inline constexpr size_t kRing4AgAlign     = 512u;
+inline constexpr size_t kRing4AgAlignFrom = 32u * 1024u;
+
+// The first of two pieces of `bytes`: half of them, in whole PCIe packets if that is worth it. Cuts a part into its
+// halves and a half into its rails.
+inline constexpr size_t ring4_ag_first(size_t bytes) noexcept {
+    return bytes < kRing4AgAlignFrom ? bytes / 2u : (bytes / 2u) & ~(kRing4AgAlign - 1u);
+}
 
 // Decimal digits only. Unset, empty, 0 or anything else: 0. Other values are clamped to [lo, hi].
 inline size_t ring4_ag_parse(const char* env, size_t lo, size_t hi) noexcept {
@@ -1026,6 +1041,7 @@ inline Ring4AgConfig ring4_ag_config(bool is_ring4, const char* min_bytes_env, c
                                      const char* arrival_env) noexcept {
     Ring4AgConfig c{};
     if (!is_ring4) return c;
+    c.ring4     = true;
     c.min_bytes = (!min_bytes_env || min_bytes_env[0] == '\0')
         ? kRing4AgDefaultMinBytes
         : ring4_ag_parse(min_bytes_env, 4096u, 16u * 1024u * 1024u);
@@ -1040,16 +1056,11 @@ inline constexpr bool ring4_ag_native(bool is_ring4, size_t part_bytes, bool dua
     return is_ring4 && dual && part_bytes >= 64u && part_bytes > (ag_min_bytes != 0u ? ag_min_bytes : pairwise_min_bytes);
 }
 
-// Peer index (ring_peer_index) whose rows are unpacked i-th.
-inline constexpr int ring4_ag_unpack_peer(int i, bool arrival) noexcept {
-    return arrival && i < 2 ? 1 - i : i;
-}
-
-// The ranks must cut and count waves alike and take the same path, so both values are part of the startup agreement.
-// Off leaves the digest as it was. The unpack order is local to a rank.
+// The ranks must cut and count waves alike and take the same path, so both values are part of the startup agreement, and
+// so is the schedule itself. The unpack order is local to a rank.
 inline constexpr uint64_t ring4_ag_fold_startup_agreement(uint64_t digest, const Ring4AgConfig& c) noexcept {
-    if (c.min_bytes == 0u && c.wave_bytes == 0u) return digest;
-    for (const uint64_t v : {uint64_t{0x52344147'30303031ull}, uint64_t{c.min_bytes}, uint64_t{c.wave_bytes}}) { // "R4AG0001"
+    if (!c.ring4) return digest;
+    for (const uint64_t v : {uint64_t{0x52344147'30303032ull}, uint64_t{c.min_bytes}, uint64_t{c.wave_bytes}}) { // "R4AG0002"
         for (int i = 0; i < 8; ++i) {
             digest ^= (v >> (8 * i)) & 0xFFull;
             digest *= 1099511628211ull;
@@ -1073,6 +1084,19 @@ inline constexpr Ring4AgWaves ring4_ag_waves(size_t half_bytes, size_t wave_byte
     if (half_bytes - (count - 1u) * wave_bytes < kRing4AgMinWaveBytes) --count;
     if (count > kRing4AgMaxWaves) return {half_bytes, half_bytes, 1u};
     return {half_bytes, wave_bytes, count};
+}
+
+// Whether a part goes around in waves. The proxy and the launcher ask the same question.
+inline constexpr bool ring4_ag_in_waves(size_t part_bytes, size_t wave_bytes) noexcept {
+    const size_t first = ring4_ag_first(part_bytes);
+    return ring4_ag_waves(first, wave_bytes).count > 1u || ring4_ag_waves(part_bytes - first, wave_bytes).count > 1u;
+}
+
+// Peer index (ring_peer_index: rank^1, rank^2, rank^3) whose rows are unpacked i-th. In order of arrival the opposite
+// rank comes last, one hop after both neighbors. In waves it comes first, one hop before them.
+inline constexpr int ring4_ag_unpack_peer(int i, bool arrival, bool in_waves) noexcept {
+    if (!arrival) return i;
+    return in_waves ? (i < 2 ? 1 - i : i) : (i == 0 ? 0 : 3 - i);
 }
 
 // All waves of one half share a flag per rail. The last wave writes `seq`, the value every other op expects there.
@@ -2368,7 +2392,8 @@ private:
         uint32_t slot_idx, int peer_rank, size_t local_off, size_t remote_off,
         size_t nbytes, size_t flag0_off, size_t flag1_off,
         uint64_t seq, bool dual, bool inl, bool count_round,
-        size_t waves_left = 0u // more waves for the same flags follow, see ring4_ag_wave_flag
+        size_t waves_left = 0u, // more waves for the same flags follow, see ring4_ag_wave_flag
+        size_t rail0_bytes = 0u // what rail 0 carries of `nbytes`, 0: half of it
     ) noexcept;
     bool     post_direct_peer_quad(
         uint32_t slot_idx, int peer_rank, size_t local_off, size_t remote_off,
@@ -2397,7 +2422,7 @@ private:
         GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq,
         size_t tx_off, const Ring4AgWaves& cw, const Ring4AgWaves& ccw
     ) noexcept;
-    uint32_t finish_ring4_allgather(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq) noexcept;
+    uint32_t finish_ring4_allgather(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, uint32_t hops) noexcept;
     uint32_t run_ring4_paired_rs(GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, size_t nbytes) noexcept;
     uint32_t run_direct_ring4_bcast(
         GpuDirectRingSlot& slot, uint32_t slot_idx, uint64_t seq, size_t chunk_bytes

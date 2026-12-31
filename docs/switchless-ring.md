@@ -111,11 +111,11 @@ Since v0.10.0 the six fast-profile flags (`DS41_C1_MOE_PDL_REDASYNC`, `DS41_DSPA
 
 ## Prefill all-gather tuning (default ON on `ring4`)
 
-Large prefill all-gathers go around the ring in both directions, three hops each. Three settings control how (`DS41_RING4_AG_MIN_BYTES=131072` and `DS41_RING4_AG_ARRIVAL_UNPACK=1` are default ON on `ring4`; `DS41_RING4_AG_WAVE_KB` stays opt-in `0`). They give the same output bits and do nothing with three nodes or behind a switch:
+Large prefill all-gathers use only the cables between neighbors, in both directions at once. Every rank sends its whole part to both neighbors, and each of them passes one half on to the opposite rank, so everything arrives after two hops. Three settings control how (`DS41_RING4_AG_MIN_BYTES=131072` and `DS41_RING4_AG_ARRIVAL_UNPACK=1` are default ON on `ring4`; `DS41_RING4_AG_WAVE_KB` stays opt-in `0`). They give the same output bits and do nothing with three nodes or behind a switch:
 
 - `DS41_RING4_AG_MIN_BYTES=131072` (default on `ring4`; `0` restores `DS41_ROCE_PAIRWISE_MIN_BYTES`) lets all-gathers above 128&nbsp;KiB per rank take the native two-way ring, sparing them the relay to the opposite rank. Reduce-scatter, all-to-all and W2 keep their limit.
-- `DS41_RING4_AG_ARRIVAL_UNPACK=1` (default on `ring4`; `0` disables) unpacks the rows of the opposite rank first. They land after the second hop, those of the neighbors after the third.
-- `DS41_RING4_AG_WAVE_KB=0` (opt-in) forwards parts above twice this size in waves instead of whole halves; `2048` helped 32K/64K slightly but regressed 128K/256K by 1.2–1.7%, so it remains off by default.
+- `DS41_RING4_AG_ARRIVAL_UNPACK=1` (default on `ring4`; `0` disables) unpacks in the order of arrival: the rows of both neighbors land after two thirds of the time, those of the opposite rank at the end. With waves the opposite rank comes first.
+- `DS41_RING4_AG_WAVE_KB=0` (opt-in) sends parts above twice this size around the ring in three hops and in waves instead of whole halves; `2048` helped 32K/64K slightly but regressed 128K/256K by 1.2–1.7%, so it remains off by default.
 
 The first and the last must be equal on all four ranks, otherwise startup fails. Details are in [tuning.md](tuning.md#rocev2-transport).
 

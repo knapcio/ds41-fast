@@ -9114,17 +9114,19 @@ private:
                         static_cast<uint64_t>(off), seq_lag, first, last, d_ds);
                 });
             };
-            // DS41_RING4_AG_ARRIVAL_UNPACK: on the native ring the opposite rank lands first, one hop before the neighbors.
-            const bool opposite_first = ring4_ag_.arrival_unpack && ds41::comm::ring4_ag_native(
+            // DS41_RING4_AG_ARRIVAL_UNPACK: on the native ring both neighbors land one hop before the opposite rank, or
+            // one hop after it with waves.
+            const bool by_arrival = ring4_ag_.arrival_unpack && ds41::comm::ring4_ag_native(
                 sparknet_ring4(), cnt, ds41::comm::ring_use_dual_rail(cnt, flags, rsbal_enabled_, ring_rsbal_min_bytes_),
                 ring_pairwise_min_bytes_, ring4_ag_.min_bytes);
             // Pairwise phases land one peer at a time (peer index k is phase k).
             if (wide && skip_self != 0u && ds41::comm::ring_wide_copy_mode() >= 2 &&
-                ring_proxy_.direct_mr_active() && (cnt > ring_pairwise_min_bytes_ || opposite_first)) {
+                ring_proxy_.direct_mr_active() && (cnt > ring_pairwise_min_bytes_ || by_arrival)) {
                 const unsigned int blocks = static_cast<unsigned int>(
                     std::min<size_t>(block_cap, std::max<size_t>(1u, ((cnt >> 4) + 255u) / 256u)));
+                const bool in_waves = ds41::comm::ring4_ag_in_waves(cnt, ring4_ag_.wave_bytes);
                 for (int i = 0; i < world_size_ - 1; ++i) {
-                    const int k = ds41::comm::ring4_ag_unpack_peer(i, opposite_first);
+                    const int k = ds41::comm::ring4_ag_unpack_peer(i, by_arrival, in_waves);
                     ds41::comm::ring_dispatch_world(world_size_, [&](auto w) {
                         ds41::comm::ds41_ring_wait_one_peer_kernel<decltype(w)::value><<<1, 32, 0, stream>>>(
                             d_ctrl, static_cast<uint64_t>(cnt), k, 40000000u, seq_lag, d_ds);

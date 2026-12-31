@@ -4575,7 +4575,7 @@ void test_ring4_native_allgather_and_pairwise_exact() {
               "ring4 proxy start failed rank=%d", r);
     }
 
-    // 1. Native 3-step 1-hop 400G Ring AllGather: strictly 0 opposite-rank writes, 0 byte diffs!
+    // 1. Native 2-hop AllGather over neighbor cables: strictly 0 opposite-rank writes, 0 byte diffs!
     const size_t ag_sizes[] = {512u * 1024u + 1u, 768u * 1024u + 17u, 1024u * 1024u, 1536u * 1024u + 3u};
     for (int rep = 0; rep < 3; ++rep) {
         for (size_t si = 0; si < sizeof(ag_sizes) / sizeof(ag_sizes[0]); ++si) {
