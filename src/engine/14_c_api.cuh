@@ -528,6 +528,14 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                              cfg->rank, bind_err.c_str());
                 return DS41_ERR_INVALID_ARG;
             }
+            if (ds41::non_bos::env_on() && cfg->rank == 0u) {
+                const int masked = eng->tp4_weights.non_bos_guard_masked();
+                if (masked > 0) {
+                    std::fprintf(stderr, "[ds41_engine] DS41_NON_BOS_GUARD=1: %d BOS experts are masked for all other tokens\n", masked);
+                } else {
+                    std::fprintf(stderr, "[ds41_engine] DS41_NON_BOS_GUARD=1 has no effect: it needs four Sparks\n");
+                }
+            }
             const auto* const embed_e = eng->vmm_loader.find(ds41::embed_offload::kTensorName);
             if (embed_plan.offload && embed_e && eng->vmm_loader.is_tensor_skipped(embed_e)) {
                 std::string embed_err;
@@ -1672,6 +1680,10 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
                 // DS41_PRE_THINK_CKPT: all ranks must capture and restore the P-1 carry delta identically.
                 if (const uint64_t pt_tag = eng->tp4_runtime.pre_think_ckpt_startup_tag(); pt_tag != 0ULL) {
                     local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &pt_tag, sizeof(pt_tag));
+                }
+                // DS41_NON_BOS_GUARD: all ranks must route a token to the same experts, and take the same path for BOS.
+                if (const uint64_t nb_tag = ds41::non_bos::startup_tag(eng->tp4_weights.non_bos_guard_masked()); nb_tag != 0ULL) {
+                    local_agree.binary_digest_u64 = fnv1a_update(local_agree.binary_digest_u64, &nb_tag, sizeof(nb_tag));
                 }
                 // DS41_FOLLOWUP_SHARED: all ranks must run the same search over the cached keys in a split pass.
                 if (const uint64_t fp_tag = ds41::followup_pass::startup_tag(eng->followup_shared); fp_tag != 0ULL) {

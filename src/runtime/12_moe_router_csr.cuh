@@ -156,7 +156,10 @@ __global__ void rt_router_topk6_canonical_kernel(
     const uint8_t* __restrict__ row_image_mask = nullptr, // optional full-chunk [M_orig] mask
     int row_mask_base = 0,
     int row_mask_stride = 1,
-    const uint8_t* __restrict__ row_dead_mask = nullptr   // Stage B W3: optional [M] Pre-L0 dead_rows_tau mask
+    const uint8_t* __restrict__ row_dead_mask = nullptr,   // Stage B W3: optional [M] Pre-L0 dead_rows_tau mask
+    const void* __restrict__ gate_bias_bos = nullptr,  // DS41_NON_BOS_GUARD: optional [384] bias of the pack for position 0
+    uint32_t bias_bos_dtype = 0u,
+    const uint8_t* __restrict__ bos_row_mask = nullptr  // optional full-chunk [M_orig] mask, 1 = position 0
 ) {
     const int m = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x); // 32 lanes, 12 experts/lane = 384
@@ -186,11 +189,14 @@ __global__ void rt_router_topk6_canonical_kernel(
         return;
     }
 
-    const bool use_vl_bias =
+    const int mask_row = row_mask_base + m * row_mask_stride;
+    const bool use_bos_bias =
+        (gate_bias_bos != nullptr && bos_row_mask != nullptr && bos_row_mask[mask_row] != 0u);
+    const bool use_vl_bias = !use_bos_bias &&
         (gate_bias_vl != nullptr && row_image_mask != nullptr &&
-         row_image_mask[row_mask_base + m * row_mask_stride] != 0u);
-    const void* __restrict__ eff_bias = use_vl_bias ? gate_bias_vl : gate_bias;
-    const uint32_t eff_bias_dtype = use_vl_bias ? bias_vl_dtype : bias_dtype;
+         row_image_mask[mask_row] != 0u);
+    const void* __restrict__ eff_bias = use_bos_bias ? gate_bias_bos : (use_vl_bias ? gate_bias_vl : gate_bias);
+    const uint32_t eff_bias_dtype = use_bos_bias ? bias_bos_dtype : (use_vl_bias ? bias_vl_dtype : bias_dtype);
 
     const float* rs = raw_scores + static_cast<size_t>(m) * kNumRoutedExperts;
     float r_reg[12];

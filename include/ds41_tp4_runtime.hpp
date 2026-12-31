@@ -1044,6 +1044,7 @@ inline bool preload_mode_b_residency_from_expb(
 #include "ds41_multislot_sync.hpp"
 #include "ds41_moe_tetris.hpp"
 #include "ds41_moe_w2_geom.hpp"
+#include "ds41_non_bos_guard.hpp"
 #include "ds41_numeric_guard.hpp"
 #include "ds41_ot_fork_exact.hpp"
 #include "ds41_pack.h"
@@ -1316,6 +1317,9 @@ struct LayerWeights {
     DenseTensorView  ffn_gate_weight; // [384, 5120]
     DenseTensorView  ffn_gate_bias;   // [384]
     DenseTensorView  ffn_gate_bias_vl; // [384] optional VL routing bias (1214 native VL)
+    // DS41_NON_BOS_GUARD=1: in a layer with masked experts, ffn_gate_bias and ffn_gate_bias_vl point at
+    // masked copies, and this view keeps the bias of the pack for the row at position 0. Else invalid.
+    DenseTensorView  ffn_gate_bias_bos;
     ds41::p20bd::CertInt8RouterView cert_router; // per-row INT8 + certified L2 residual bound
     Fp8WeightView    shared_w1;       // [I_shared, 5120]
     Fp8WeightView    shared_w3;       // [I_shared, 5120]
@@ -1577,6 +1581,9 @@ public:
     void release();
 
     int rank() const noexcept { return rank_; }
+    // DS41_NON_BOS_GUARD: how many experts were masked at bind time (0 = guard off).
+    int non_bos_guard_masked() const noexcept { return non_bos_guard_masked_; }
+    bool non_bos_guard_active() const noexcept { return non_bos_guard_masked_ > 0; }
     int world_size() const noexcept { return world_size_; }
     int num_bound_layers() const noexcept { return num_bound_layers_; }
     int head_vocab_offset() const noexcept { return head_vocab_offset_; }
@@ -1668,6 +1675,7 @@ private:
     );
 
     int rank_ = 0;
+    int non_bos_guard_masked_ = 0;
     int world_size_ = 1;
     int num_bound_layers_ = 0;
     int head_vocab_offset_ = 0;
@@ -5890,6 +5898,13 @@ private:
     uint8_t*  h_vis_row_mask_   = nullptr;
     int       vis_buf_cap_      = 0;
     bool      vis_chunk_active_ = false;
+    // DS41_NON_BOS_GUARD: set for a forward with a row at absolute position 0 (BOS).
+    // d_bos_row_mask_cur_ is its full-chunk [M] mask (1 = position 0), written on stream_.
+    // Buffer [1] belongs to a forward that runs while a sliced prefill is parked.
+    bool      bos_chunk_active_     = false;
+    uint8_t*  d_bos_row_mask_[2]    = {nullptr, nullptr};
+    int       bos_mask_cap_[2]      = {0, 0};
+    uint8_t*  d_bos_row_mask_cur_   = nullptr;
 
     // GPU-HBM self-resetting / monotonic wave sync for Wormhole 4-Wave RoCE (`wo_b`, `shared_w2`, `W2`).
     void*           d_wormhole_wave_sync_       = nullptr;

@@ -20,6 +20,7 @@ static_assert(ds41::shared_prefill::kMinCut == ds41::prefill_slice::kMinCutLayer
 struct Ds41Tp4Runtime::ShareState {
     static auto refs(Ds41Tp4Runtime& r) noexcept {
         return std::tie(r.inline_win_p0_, r.force_prefill_class_active_, r.forward_is_prefill_, r.vis_chunk_active_,
+                        r.bos_chunk_active_, r.d_bos_row_mask_cur_,
                         r.l20_cap_, r.c4_local_topk_ptr_, r.c4_local_topk_n_ptr_, r.c4_local_topk_l0_, r.c4_local_topk_m_sp_,
                         r.c4_local_topk_src_layer_, r.c4_local_cand_blk_ptr_, r.c4_local_cand_cnt_ptr_,
                         r.c4_local_cand_l0_, r.c4_local_cand_m_sp_, r.c4_local_cand_valid_,

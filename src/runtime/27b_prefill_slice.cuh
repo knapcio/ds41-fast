@@ -517,6 +517,8 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     const int   s_inline_p0    = inline_win_p0_;
     const bool  s_vis_active   = vis_chunk_active_;
     const bool  s_force_class  = force_prefill_class_active_;
+    const bool  s_bos_active   = bos_chunk_active_;
+    uint8_t* const s_bos_mask  = d_bos_row_mask_cur_;
     const int   s_topk_src     = topk_phys_resolved_src_;
     const int   s_cq_src       = cqsp64_phys_resolved_src_;
     const int   s_cq_rows      = cqsp64_phys_resolved_m_sp_;
@@ -533,6 +535,8 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     const bool  s_fork         = kv_pool_.has_active_fork();
     inline_win_p0_    = -1;
     vis_chunk_active_ = false;
+    bos_chunk_active_ = false;
+    d_bos_row_mask_cur_ = nullptr;
     reset_w2_l2_pin_limit();
 
     prefill_parked_ = true;
@@ -551,6 +555,8 @@ bool Ds41Tp4Runtime::prefill_slice_point(
     inline_win_p0_             = s_inline_p0;
     vis_chunk_active_          = s_vis_active;
     force_prefill_class_active_ = s_force_class; // decode steps in between clear it
+    bos_chunk_active_          = s_bos_active;
+    d_bos_row_mask_cur_        = s_bos_mask;
     topk_phys_resolved_src_    = s_topk_src;
     cqsp64_phys_resolved_src_  = s_cq_src;
     cqsp64_phys_resolved_m_sp_ = s_cq_rows;

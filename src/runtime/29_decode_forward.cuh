@@ -718,6 +718,20 @@ bool Ds41Tp4Runtime::forward_tokens(
             return false;
         }
     }
+    // DS41_NON_BOS_GUARD: does this forward hold a row at absolute position 0 (BOS)?
+    struct BosChunkScopeGuard {
+        Ds41Tp4Runtime* rt;
+        bool prev_active;
+        uint8_t* prev_mask;
+        ~BosChunkScopeGuard() noexcept { rt->bos_chunk_active_ = prev_active; rt->d_bos_row_mask_cur_ = prev_mask; }
+    } bos_chunk_scope{this, bos_chunk_active_, d_bos_row_mask_cur_};
+    bos_chunk_active_ = false;
+    d_bos_row_mask_cur_ = nullptr;
+    if (weights_->non_bos_guard_active()) {
+        for (int m = 0; m < M; ++m) {
+            if (positions[m] == 0) { bos_chunk_active_ = true; break; }
+        }
+    }
 
     TcDecodeGemvScopeGuard tc_gemv_guard(freeze_tc_decode_gemv(), tc_decode_gemv_, batch_invariant_exact_);
     InflightDsparkWinGuard inflight_win_guard{this, true};
@@ -875,7 +889,7 @@ bool Ds41Tp4Runtime::forward_tokens(
     gin.ring_max_elems        = comm_.graph_max_allreduce_elems;
     gin.hidden_size           = static_cast<size_t>(kHiddenSize);
     gin.profile_step          = (op_prof_ != nullptr);
-    gin.has_custom_init_state = (d_init_streams4 != nullptr) || vis_chunk_active_;
+    gin.has_custom_init_state = (d_init_streams4 != nullptr) || vis_chunk_active_ || bos_chunk_active_;
     gin.run_embed             = cfg_.run_embed;
     const bool want_keep_full_logits = (out != nullptr && out->keep_full_logits);
     const bool keep_full_logits_graph_ok = want_keep_full_logits && (M <= logits_buf_rows_);
@@ -1388,6 +1402,27 @@ bool Ds41Tp4Runtime::forward_tokens(
                                         cudaMemcpyHostToDevice, stream_), "H2D tap_slot_dst", err_out)) {
             return false;
         }
+    }
+
+    if (bos_chunk_active_) {
+        // DS41_NON_BOS_GUARD: [M] mask of the rows at position 0.
+        const int bi = prefill_parked_ ? 1 : 0;
+        if (bos_mask_cap_[bi] < M) {
+            if (d_bos_row_mask_[bi]) { cudaFree(d_bos_row_mask_[bi]); d_bos_row_mask_[bi] = nullptr; }
+            bos_mask_cap_[bi] = 0;
+            const int new_cap = std::max(M, 256);
+            if (!check_cuda(cudaMalloc(&d_bos_row_mask_[bi], static_cast<size_t>(new_cap)), "malloc d_bos_row_mask", err_out)) {
+                return false;
+            }
+            bos_mask_cap_[bi] = new_cap;
+        }
+        // Written from the host's positions, so it does not depend on which buffer holds d_positions_.
+        if (!check_cuda(cudaMemsetAsync(d_bos_row_mask_[bi], 0, static_cast<size_t>(M), stream_), "clear bos_row_mask", err_out)) return false;
+        for (int m = 0; m < M; ++m) {
+            if (positions[m] == 0 &&
+                !check_cuda(cudaMemsetAsync(d_bos_row_mask_[bi] + m, 1, 1, stream_), "set bos_row_mask", err_out)) return false;
+        }
+        d_bos_row_mask_cur_ = d_bos_row_mask_[bi];
     }
 
     if (hfd_upd_pending_ && ev_hfd_upd_done_ != nullptr) {
@@ -2182,7 +2217,7 @@ bool Ds41Tp4Runtime::forward_tokens(
         int32_t  agreed_pp_scratch_mb = 0;
         bool probed_pp_mem = false;
         pp_sel = ds41::pingpong::select_pingpong_mode_lazy_probe(
-            pp_cfg, vis_chunk_active_, cfg_.start_layer, pp_end_layer, pp_range_min_rows,
+            pp_cfg, vis_chunk_active_ || bos_chunk_active_, cfg_.start_layer, pp_end_layer, pp_range_min_rows,
             [&](uint64_t& out_free_mib, int32_t& out_pp_mb) {
                 probed_pp_mem = true;
                 // Cluster-wide min(MemAvailable, preallocated_pp_mb) agreement across all ranks
@@ -2193,7 +2228,7 @@ bool Ds41Tp4Runtime::forward_tokens(
             });
         bool local_alloc_ok =
             probed_pp_mem &&
-            !vis_chunk_active_ &&
+            !vis_chunk_active_ && !bos_chunk_active_ &&
             M >= pp_range_min_rows &&
             (pp_sel.selected_mode != ds41::pingpong::PingPongMode::kSingleBatch) &&
             pp_sel.split.valid && (pp_end_layer > cfg_.start_layer);
@@ -5287,6 +5322,7 @@ bool Ds41Tp4Runtime::forward_tokens_paired_32k(
     reject_if(!contiguous_single_slot, "not_contiguous_single_slot");
     reject_if((positions[0] % ds41::paired_32k::kFullChunkTokens) != 0, "unaligned_pos0");
     reject_if(has_pending_vis, "vision_active");
+    reject_if(weights_->non_bos_guard_active() && positions[0] == 0, "non_bos_guard_bos_chunk");
     reject_if(has_diag_out, "diag_output_requested");
     reject_if(prefill_slice_cuts_, "slice_active");
     reject_if(kv_pool_.has_active_fork(), "fork_active");

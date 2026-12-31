@@ -895,6 +895,10 @@ $(BUILD)/test_m32_fast_host: tests/test_m32_fast_host.cpp include/ds41_decode_m3
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 test-host: $(BUILD)/test_m32_fast_host
+$(BUILD)/test_non_bos_guard_host: tests/test_non_bos_guard_host.cpp include/ds41_non_bos_guard.hpp include/ds41_wide_csr.cuh include/ds41_router_guard.cuh include/ds41_config.h include/ds41_pack.h src/runtime/26_moe.cuh src/runtime/29_decode_forward.cuh | $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test-host: $(BUILD)/test_non_bos_guard_host
 $(BUILD)/test_m192_fast_host: tests/test_m192_fast_host.cpp include/ds41_decode_m192_fast.hpp include/ds41_conc_unify.hpp include/ds41_lmhead_g16.hpp include/ds41_lmhead_g16_rt.hpp include/ds41_tp_layout.hpp include/ds41_profiled_budget.hpp include/ds41_sharded_reads.cuh include/ds41_config.h | $(BUILD)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -1695,6 +1699,7 @@ HOST_TESTS += ./$(BUILD)/test_page_kinds_host
 HOST_TESTS += ./$(BUILD)/test_pack_ahead_host
 HOST_TESTS += ./$(BUILD)/test_page_sort_host
 HOST_TESTS += ./$(BUILD)/test_m32_fast_host
+HOST_TESTS += ./$(BUILD)/test_non_bos_guard_host
 HOST_TESTS += ./$(BUILD)/test_m192_fast_host
 HOST_TESTS += ./$(BUILD)/test_decode_evict_first_host
 HOST_TESTS += ./$(BUILD)/test_force_prefill_fast_host
@@ -2715,6 +2720,14 @@ $(BUILD)/test_numeric_quarantine_gpu: tests/test_numeric_quarantine_gpu.cu $(QUA
 	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) $(QUARANTINE_GPU_DEFS) $< $(QUARANTINE_GPU_OBJS) -libverbs -lcuda -lpthread -ldl -o $@
 
 test-numeric-quarantine-gpu: $(BUILD)/test_numeric_quarantine_gpu
+	./$<
+
+# DS41_NON_BOS_GUARD in the per-row router. Compiles the runtime TU into the test.
+.PHONY: test-non-bos-guard-gpu
+$(BUILD)/test_non_bos_guard_gpu: tests/test_non_bos_guard_gpu.cu $(QUARANTINE_GPU_OBJS) $(wildcard src/runtime/*.cuh) $(LIB_CUDA_HDRS) | $(BUILD)
+	$(NVCC) $(NVCC_FLAGS) $(LIB_CUDA_DEFS) $< $(QUARANTINE_GPU_OBJS) -libverbs -lcuda -lpthread -ldl -o $@
+
+test-non-bos-guard-gpu: $(BUILD)/test_non_bos_guard_gpu
 	./$<
 
 # The masked draw behind a pass against a mask inside the pass. Compiles the runtime TU into the test.

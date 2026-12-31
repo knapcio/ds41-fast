@@ -1502,12 +1502,17 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     // neither RIDES nor BINV co-scheduled routers silently bypass `bias_vl`!
     const bool vl_bias_active =
         vis_chunk_active_ && (d_vis_row_mask_ != nullptr) && lw.ffn_gate_bias_vl.valid();
+    // DS41_NON_BOS_GUARD: a chunk with a row at position 0 takes the per-row canonical router in a masked
+    // layer, as a vision chunk does. That row keeps the bias of the pack, every other row the masked one.
+    const bool bos_bias_active =
+        bos_chunk_active_ && (d_bos_row_mask_cur_ != nullptr) && lw.ffn_gate_bias_bos.valid();
+    const bool alt_bias_active = vl_bias_active || bos_bias_active;
 
     // RIDES: Co-schedule shared_w1w3 (144C) + router_gemv (96C) = 240 CTAs (5.00x48 SMs!)
     // in ONE PDL grid on stream_ for M = 1..6 (0 register spill: -0.240 ms @ M=1, -0.149 ms @ M=6!),
     // then overlap shared_w2 (Z2B ODD_P) on s_aux_ with MoE W1W3! (M = 7..16 uses s_aux_ + RIDES96C.)
     const bool use_rides_sh_router =
-        !vl_bias_active &&
+        !alt_bias_active &&
         ds41::decode_fused::decode_rides_enabled() && env_decode_fused() &&
         (env_batch_invariant_exact() == 0) && !sp_active && !force_prefill_kernels &&
         wide_sh && run_shared && can_fuse_sh_dec_outer && (M >= 1 && M <= 6) &&
@@ -1521,7 +1526,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
     // in ONE PDL grid on stream_ for M = 1..16 (0-ULP bit-identical to M=1 BINV=1!),
     // then overlap shared_w2 on s_aux_ with router CSR and any standalone W1W3.
     const bool binv_cosched_sh_router_ok =
-        !vl_bias_active &&
+        !alt_bias_active &&
         ds41::decode_fused::binv_cosched_router_shared_enabled() && env_decode_fused() &&
         env_tc_decode_gemv() && (env_batch_invariant_exact() > 0) &&
         !sp_active && !force_prefill_kernels &&
@@ -1613,20 +1618,20 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
         : 0;
 
     const bool can_rides_router =
-        !vl_bias_active &&
+        !alt_bias_active &&
         ds41::decode_fused::decode_rides_enabled() && env_decode_fused() &&
         (env_batch_invariant_exact() == 0) &&
         (!sp_active) && (!force_prefill_kernels) && (M >= 1 && M <= 16) && (csr_tile_m == 0) &&
         (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) && ((H & 31) == 0) &&
         ((reinterpret_cast<uintptr_t>(lw.ffn_gate_weight.data) & 15u) == 0u);
     const bool can_fuse_router_all =
-        !vl_bias_active &&
+        !alt_bias_active &&
         (env_batch_invariant_exact() == 0) &&
         (!sp_active) && (!force_prefill_kernels) && (M >= 1 && M <= 8) && (csr_tile_m == 0) &&
         (lw.ffn_gate_weight.dtype == ds41::pack::DTYPE_BF16) && ((H & 31) == 0) &&
         ((reinterpret_cast<uintptr_t>(lw.ffn_gate_weight.data) & 15u) == 0u);
     const bool cert_router_eligible =
-        !vl_bias_active &&
+        !alt_bias_active &&
         ds41::p20bd::env_cert_int8_router() &&
         !sp_active && !force_prefill_kernels && (csr_tile_m == 0) &&
         (M >= 1 && M <= ds41::p20bd::env_cert_int8_router_max_m()) &&
@@ -1877,18 +1882,18 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     M_router, kNumRoutedExperts, H);
             }
         }
-        if (!vl_bias_active && !sp_active && csr_tile_m == 0 && env_decode_fused() &&
+        if (!alt_bias_active && !sp_active && csr_tile_m == 0 && env_decode_fused() &&
             (M <= 16 || (!force_prefill_kernels && M <= m192::max_m(router192) && env_batch_invariant_exact() > 0))) {
             // Wire PDL TopK-6 + CSR kernel (M <= 16, preloads gate_bias before pdl_wait
             // and wakes downstream Decode MoE W1W3 via pdl_launch_dependents, 0-ULP bit-exact!)
             launch_topk_csr();
-        } else if (!vl_bias_active && !sp_active && M <= 128) {
+        } else if (!alt_bias_active && !sp_active && M <= 128) {
             rt_router_topk6_pack_csr_fused_kernel<<<1, kNumRoutedExperts, 0, stream_>>>(
                 d_router_raw_, lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype, M,
                 d_router_eids_, d_router_rw_,
                 d_active_exp_, d_expert_offs_, d_expert_rows_, d_pair_rw_, d_tok_to_pairs_, d_pair_slot_, num_active,
                 csr_tile_m, d_moe_tile_ei_, d_moe_tile_moff_, d_moe_num_tiles_, d_moe_work_ctr_);
-        } else if (ds41::wide_csr::eligible(M, sp_active, vl_bias_active, d_wide_csr_tile_counts_ != nullptr)) {
+        } else if (ds41::wide_csr::eligible(M, sp_active, alt_bias_active, d_wide_csr_tile_counts_ != nullptr)) {
             if (!check_cuda(ds41::wide_csr::launch_wide_router_topk6_csr(
                     d_router_raw_, lw.ffn_gate_bias.data, lw.ffn_gate_bias.dtype, M,
                     d_router_eids_, d_router_rw_, d_wide_csr_tile_counts_,
@@ -1916,7 +1921,7 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
             uint8_t* const sp_packed_q   = sp_packed_moe_ag_ok ? (sp_packed_all + static_cast<size_t>(R) * moe_q_bytes) : nullptr;
             const bool use_direct_ag_tail = sp_packed_moe_ag_ok && direct_moe_ag_ready;
             if (M_router > 0) {
-                const ds41::vision::VisionRouterMaskMap vl_map = vl_bias_active
+                const ds41::vision::VisionRouterMaskMap vl_map = alt_bias_active
                     ? ds41::vision::compute_vision_router_mask_map(
                           sp_active, sp_cyclic4, c4_trim_off, activation_row, static_cast<int>(sp_ro), R, sp_ranks())
                     : ds41::vision::VisionRouterMaskMap{};
@@ -1928,7 +1933,11 @@ bool Ds41Tp4Runtime::run_moe_sublayer(
                     vl_bias_active ? lw.ffn_gate_bias_vl.dtype : 0u,
                     vl_bias_active ? d_vis_row_mask_ : nullptr,
                     vl_map.base,
-                    vl_map.stride);
+                    vl_map.stride,
+                    nullptr,  // row_dead_mask
+                    bos_bias_active ? lw.ffn_gate_bias_bos.data : nullptr,
+                    bos_bias_active ? lw.ffn_gate_bias_bos.dtype : 0u,
+                    bos_bias_active ? d_bos_row_mask_cur_ : nullptr);
             }
             if (sp_active) {
                 if (sp_packed_moe_ag_ok) {

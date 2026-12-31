@@ -4862,6 +4862,10 @@ void Ds41Tp4Runtime::destroy() {
     freep(d_cand_blocks_); freep(d_cand_count_);
     freep(d_router_raw_); freep(d_router_eids_); freep(d_tetris_eids_); freep(d_router_rw_);
     freep(d_vis_chunk_rows_); freep(d_vis_embed_idx_); freep(d_vis_row_mask_);
+    freep(d_bos_row_mask_[0]); freep(d_bos_row_mask_[1]);
+    bos_mask_cap_[0] = bos_mask_cap_[1] = 0;
+    d_bos_row_mask_cur_ = nullptr;
+    bos_chunk_active_ = false;
     freeh(h_vis_chunk_rows_); freeh(h_vis_embed_idx_); freeh(h_vis_row_mask_);
     vis_buf_cap_ = 0;
     vis_chunk_active_ = false;

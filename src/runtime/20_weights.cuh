@@ -47,6 +47,7 @@ void Ds41ModelWeights::release() {
         if (p) cudaFree(p);
     }
     owned_gpu_allocs_.clear();
+    non_bos_guard_masked_ = 0;
     if (registered_host_slab_) {
         (void)cudaHostUnregister(registered_host_slab_);
         registered_host_slab_ = nullptr;
@@ -485,6 +486,34 @@ void Ds41ModelWeights::set_manual_layer(int layer_id, const LayerWeights& lw) {
 
 void Ds41ModelWeights::set_manual_dspark(const Ds41DsparkWeights& dw) {
     dspark_ = dw;
+}
+
+// DS41_NON_BOS_GUARD: device copy of a [384] gate bias with the BOS experts of `layer` masked.
+static bool make_non_bos_bias(const DenseTensorView& src, int layer, std::vector<void*>& owned,
+                              DenseTensorView& out, std::string* err_out) {
+    const size_t need = ds41::non_bos::bias_bytes(src.dtype);
+    if (need == 0u || src.data == nullptr || src.nbytes < need) {
+        if (err_out) *err_out = "DS41_NON_BOS_GUARD: layer " + std::to_string(layer) + " has a gate bias of an unknown type or size";
+        return false;
+    }
+    std::vector<uint8_t> host(need);
+    if (cudaMemcpy(host.data(), src.data, need, cudaMemcpyDefault) != cudaSuccess) {
+        if (err_out) *err_out = "DS41_NON_BOS_GUARD: cannot read the gate bias";
+        return false;
+    }
+    ds41::non_bos::mask_bias(host.data(), src.dtype, layer);
+    void* d = nullptr;
+    if (cudaMalloc(&d, need) != cudaSuccess ||
+        cudaMemcpy(d, host.data(), need, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (d) cudaFree(d);
+        if (err_out) *err_out = "DS41_NON_BOS_GUARD: cannot store the masked gate bias";
+        return false;
+    }
+    owned.push_back(d);
+    out = src;
+    out.data = d;
+    out.nbytes = need;
+    return true;
 }
 
 bool Ds41ModelWeights::bind_dense(
@@ -1199,6 +1228,20 @@ bool Ds41ModelWeights::bind_from_pack(
             return false;
         }
         lw.shared_replicated = ds41::tp::shared_is_replicated(lw.shared_w1.rows, world_size_);
+        // DS41_NON_BOS_GUARD=1: masked bias for all rows but BOS, before anything is derived from the bias.
+        if (ds41::non_bos::env_on() && ds41::non_bos::supported(world_size_, kNumLayers, kNumRoutedExperts)) {
+            const int masked = ds41::non_bos::count_for_layer(L);
+            if (masked > 0) {
+                DenseTensorView bias{}, bias_vl{};
+                if (!make_non_bos_bias(lw.ffn_gate_bias, L, owned_gpu_allocs_, bias, err_out)) return false;
+                if (lw.ffn_gate_bias_vl.valid() &&
+                    !make_non_bos_bias(lw.ffn_gate_bias_vl, L, owned_gpu_allocs_, bias_vl, err_out)) return false;
+                lw.ffn_gate_bias_bos = lw.ffn_gate_bias;
+                lw.ffn_gate_bias = bias;
+                if (lw.ffn_gate_bias_vl.valid()) lw.ffn_gate_bias_vl = bias_vl;
+                non_bos_guard_masked_ += masked;
+            }
+        }
         // Build per-row symmetric INT8 router + exact FP64 Cauchy-Schwarz bound
         // (~1.88 MiB/layer, 0-ULP fail-closed on OOM or non-BF16 shape)
         if (ds41::p20bd::env_cert_int8_router() &&
