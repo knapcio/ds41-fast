@@ -2,7 +2,7 @@
 //
 //   DS41_RING4_AG_MIN_BYTES       a threshold of its own; reduce-scatter and all-to-all keep the pairwise one
 //   DS41_RING4_AG_WAVE_KB         halves in waves, forwarded as they land
-//   DS41_RING4_AG_ARRIVAL_UNPACK  the opposite rank's rows are unpacked first
+//   DS41_RING4_AG_ARRIVAL_UNPACK  rows are unpacked in the order in which they land
 //
 // The four slabs live in this process. A wire thread delivers each connection in order, like an RC queue pair: the data
 // in pieces, then the flag, then the send completion. A test can hold any message back, so "forwarded before the
@@ -328,7 +328,7 @@ void unpack_ag(Cluster& c, Gather& g, bool arrival) {
     for (int r = 0; r < 4; ++r) {
         auto& slot = c.slot(r, g.seq);
         for (int i = 0; i < 3; ++i) {
-            const int k = ring4_ag_unpack_peer(i, arrival), peer = ring_peer_rank(r, k);
+            const int k = ring4_ag_unpack_peer(i, arrival, ring4_ag_in_waves(g.n, c.cfg.wave_bytes)), peer = ring_peer_rank(r, k);
             CHECK(eventually([&] { return c.complete(r, g.seq, k, g.n) || c.fault(r) != 0u; }),
                   "rank %d never saw peer %d, n=%zu", r, peer, g.n);
             CHECK(c.fault(r) == 0u, "rank %d fault %u n=%zu", r, c.fault(r), g.n);
@@ -397,11 +397,19 @@ void test_settings() {
     CHECK(!ring4_ag_native(true, 65536u, true, kPairwise, 65536u) && ring4_ag_native(true, 65537u, true, kPairwise, 65536u), "strictly above");
     CHECK(!ring4_ag_native(true, 600u * KiB, true, kPairwise, MiB), "a higher threshold than the pairwise one counts too");
 
-    int legacy[3], arrival[3];
-    for (int i = 0; i < 3; ++i) legacy[i] = ring4_ag_unpack_peer(i, false), arrival[i] = ring4_ag_unpack_peer(i, true);
-    CHECK(legacy[0] == 0 && legacy[1] == 1 && legacy[2] == 2, "rank^1, rank^2, rank^3");
-    CHECK(arrival[0] == 1 && arrival[1] == 0 && arrival[2] == 2, "rank^2, rank^1, rank^3");
-    for (int r = 0; r < 4; ++r) CHECK(ring_peer_rank(r, arrival[0]) == (r ^ 2), "the opposite rank first");
+    for (const bool in_waves : {false, true}) {
+        int legacy[3], arrival[3];
+        for (int i = 0; i < 3; ++i) legacy[i] = ring4_ag_unpack_peer(i, false, in_waves), arrival[i] = ring4_ag_unpack_peer(i, true, in_waves);
+        CHECK(legacy[0] == 0 && legacy[1] == 1 && legacy[2] == 2, "rank^1, rank^2, rank^3");
+        const int opposite = in_waves ? 0 : 2; // first in waves, else last
+        CHECK(arrival[0] + arrival[1] + arrival[2] == 3 && arrival[opposite] == 1, "each peer once, the opposite rank in its place");
+        for (int r = 0; r < 4; ++r) CHECK(ring_peer_rank(r, arrival[opposite]) == (r ^ 2), "peer index 1 is the opposite rank");
+    }
+    for (size_t n = 0u; n < 70000u; ++n) {
+        const size_t a = ring4_ag_first(n);
+        CHECK(n < 2u ? a == 0u : (a > 0u && a <= n - a && n - 2u * a < 2u * kRing4AgAlign), "cut of %zu", n);
+        CHECK(n < kRing4AgAlignFrom ? a == n / 2u : a % kRing4AgAlign == 0u, "cut of %zu", n);
+    }
     std::printf("[PASS] settings, thresholds and unpack order\n");
 }
 
@@ -479,8 +487,8 @@ void test_startup_agreement() {
         CHECK(all || none, "the outcome depends on which rank differs");
         return all;
     };
-    CHECK(ring4_ag_fold_startup_agreement(kDigest, cfg("0", "0")) == kDigest, "off: digest unchanged");
-    CHECK(ring4_ag_fold_startup_agreement(kDigest, cfg("0", "0", "1")) == kDigest, "the unpack order is no part of it");
+    CHECK(ring4_ag_fold_startup_agreement(kDigest, cfg("0", "0")) != kDigest, "parts above the pairwise threshold take the ring too");
+    CHECK(ring4_ag_fold_startup_agreement(kDigest, cfg("0", "0", "1")) == ring4_ag_fold_startup_agreement(kDigest, cfg("0", "0", "0")), "the unpack order is no part of it");
     CHECK(ring4_ag_fold_startup_agreement(kDigest, ring4_ag_config(false, "65536", "2048", "1")) == kDigest, "no ring4: digest unchanged");
     CHECK(agreed(cfg(nullptr, nullptr), cfg("131072", "0")), "unset matches the default 131072 on ring4");
     CHECK(!agreed(cfg(nullptr, nullptr), cfg("0", "0")), "default on differs from explicit off");
@@ -491,7 +499,7 @@ void test_startup_agreement() {
     CHECK(!agreed(cfg(nullptr, "2048"), cfg(nullptr, nullptr)), "one rank with waves");
     CHECK(!agreed(cfg(nullptr, "2048"), cfg(nullptr, "1024")), "different waves");
     CHECK(!agreed(cfg("65536", nullptr), cfg("0", "64")), "the same number in the other variable");
-    std::printf("[PASS] startup agreement: off changes nothing, a mismatch on any rank is rejected\n");
+    std::printf("[PASS] startup agreement: only a ring4 adds to it, a mismatch on any rank is rejected\n");
 }
 
 // Every size around the thresholds and wave borders, all settings, both unpack orders, 64-bit wrap of the sequence.
@@ -515,14 +523,20 @@ void test_exact(size_t rx_cap, std::vector<size_t> sizes, const std::vector<std:
                 const auto log = c.wire.log();
                 CHECK((posts_to_opposite(log) == 0u) == native, "n=%zu min=%zu took the wrong path", n, min_bytes);
                 if (native) {
-                    const size_t waves = ring4_ag_waves(n / 2u, wave_bytes).count + ring4_ag_waves(n - n / 2u, wave_bytes).count;
+                    const size_t first = ring4_ag_first(n);
+                    const bool   in_waves = ring4_ag_in_waves(n, wave_bytes);
+                    const size_t waves = ring4_ag_waves(first, wave_bytes).count + ring4_ag_waves(n - first, wave_bytes).count;
                     const size_t data = size_t(std::count_if(log.begin(), log.end(), [](const Msg& m) { return m.n != 0u; }));
                     CHECK(data == 4u * 3u * 2u * waves, "n=%zu wave=%zu: %zu posts", n, wave_bytes, data);
                     size_t bytes = 0u;
                     for (const Msg& m : log) bytes += m.n;
                     CHECK(bytes == 4u * 3u * n, "every byte crosses three cables once, n=%zu", n);
                     if (wave_bytes != 0u) CHECK(c.wire.max_unacked() <= int(kRing4AgWavesInFlight), "%d waves in flight", c.wire.max_unacked());
-                    for (int r = 0; r < 4; ++r) CHECK(c.slot(r, g.seq).last_wire_rounds == 3u, "three hops");
+                    for (int r = 0; r < 4; ++r) CHECK(c.slot(r, g.seq).last_wire_rounds == (in_waves ? 3u : 2u), "hops, n=%zu", n);
+                    for (const Msg& m : log) { // the slab's buffers start on a page
+                        if (in_waves || m.n < kRing4AgAlignFrom) continue;
+                        CHECK(m.lo % kRing4AgAlign == 0u && m.ro % kRing4AgAlign == 0u, "n=%zu: a write of %zu bytes starts off a boundary", n, m.n);
+                    }
                 }
             }
         }
@@ -581,28 +595,61 @@ void test_only_the_allgather_moves() {
     std::printf("[PASS] only the byte all-gather of a ring4 moves\n");
 }
 
-// With every third hop held back, the opposite rank's rows are complete and those of both neighbors are not. That is
-// the window DS41_RING4_AG_ARRIVAL_UNPACK uses; rank^1 first would wait for the third hop.
-void test_opposite_rank_lands_first() {
+// What DS41_RING4_AG_ARRIVAL_UNPACK relies on. With all that is passed on held back, both neighbors' rows are complete and
+// those of the opposite rank are not. In waves the parts travel around: with every third hop held back, the opposite
+// rank's rows are complete and those of both neighbors are not.
+void test_order_of_arrival() {
     for (size_t wave : {size_t(0), 64u * KiB}) {
+        for (size_t n : {200u * KiB + 6u, MiB + 34u}) { // rails free, and in step
+            Setup s;
+            s.min_bytes = 64u * KiB;
+            s.wave_bytes = wave;
+            s.initial_seq = UINT64_MAX; // the op itself is seq 0
+            Cluster c(s);
+            const bool in_waves = ring4_ag_in_waves(n, wave);
+            CHECK(in_waves == (wave != 0u), "both schedules");
+            c.wire.hold([&, last = in_waves ? 3 : 2](const Msg& m) { return hop_of(c, m) == last; });
+            Gather g = submit_ag(c, n, 1u);
+            const auto complete = [&](int r, int k) { return c.landed(r, g.seq, k, 0) && c.landed(r, g.seq, k, 1); };
+            for (int r = 0; r < 4; ++r) {
+                for (int i = 0; i < (in_waves ? 1 : 2); ++i) {
+                    const int k = ring4_ag_unpack_peer(i, true, in_waves);
+                    CHECK(eventually([&] { return complete(r, k); }), "rank %d: peer index %d late", r, k);
+                    CHECK(std::memcmp(c.slot(r, g.seq).rx_buf[k], g.part[size_t(ring_peer_rank(r, k))].data(), g.n) == 0, "rank %d: bytes of peer index %d", r, k);
+                }
+            }
+            for (int r = 0; r < 4; ++r) {
+                for (int i = in_waves ? 1 : 2; i < 3; ++i) CHECK(!complete(r, ring4_ag_unpack_peer(i, true, in_waves)), "rank %d complete without the last hop", r);
+            }
+            c.wire.hold(nullptr);
+            unpack_ag(c, g, true);
+        }
+    }
+    std::printf("[PASS] both neighbors land one hop before the opposite rank, and one hop after it in waves\n");
+}
+
+// The wire stands still. Of a part below kRing4AgStepFrom a rank has sent all to both neighbors, so a hop hides behind
+// it. From there on it sends one half per direction and waits for the one from behind.
+void test_free_and_in_step() {
+    for (const auto& form : {std::pair{kRing4AgStepFrom - 2u, 8u}, std::pair{kRing4AgStepFrom, 4u}}) {
+        const size_t n = form.first, posts = form.second;
         Setup s;
-        s.wave_bytes = wave;
-        s.initial_seq = UINT64_MAX; // the op itself is seq 0
+        s.min_bytes = 64u * KiB;
         Cluster c(s);
-        c.wire.hold([&](const Msg& m) { return hop_of(c, m) == 3; });
-        Gather g = submit_ag(c, MiB + 34u, 1u);
-        const int first = ring4_ag_unpack_peer(0, true);
-        for (int r = 0; r < 4; ++r) {
-            CHECK(eventually([&] { return c.landed(r, g.seq, first, 0) && c.landed(r, g.seq, first, 1); }), "rank %d: opposite rank late", r);
-            CHECK(std::memcmp(c.slot(r, g.seq).rx_buf[first], g.part[r ^ 2].data(), g.n) == 0, "rank %d: opposite rank's bytes", r);
-        }
-        for (int r = 0; r < 4; ++r) {
-            for (int k : {0, 2}) CHECK(!(c.landed(r, g.seq, k, 0) && c.landed(r, g.seq, k, 1)), "rank %d peer index %d complete without hop 3", r, k);
-        }
+        c.wire.hold([](const Msg& m) { return m.n != 0u; });
+        Gather g = submit_ag(c, n, 1u);
+        const auto posted = [&](int r) {
+            size_t k = 0u;
+            for (const Msg& m : c.wire.log()) k += m.src == r && m.n != 0u;
+            return k;
+        };
+        for (int r = 0; r < 4; ++r) CHECK(eventually([&] { return posted(r) == posts; }), "rank %d posted %zu", r, posted(r));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20)); // no more than that
+        for (int r = 0; r < 4; ++r) CHECK(posted(r) == posts, "rank %d posted %zu", r, posted(r));
         c.wire.hold(nullptr);
         unpack_ag(c, g, true);
     }
-    std::printf("[PASS] the opposite rank lands one hop before the neighbors, with and without waves\n");
+    std::printf("[PASS] small halves leave at once, large ones in step\n");
 }
 
 // The last wave of every own half is held back. With waves the ones before it travel on; without, nothing can.
@@ -775,10 +822,11 @@ void test_pipelined_rounds(size_t wave, uint64_t seed) {
 void check_failed_op(Cluster& c, const Gather& g, int bad_rank) {
     for (int r = 0; r < 4; ++r) {
         auto& slot = c.slot(r, g.seq);
+        const size_t first = ring4_ag_first(g.n);
         for (int k = 0; k < 3; ++k) {
             const auto& want = g.part[size_t(ring_peer_rank(r, k))];
-            if (c.landed(r, g.seq, k, 0)) CHECK(std::memcmp(slot.rx_buf[k], want.data(), g.n / 2u) == 0, "published a wrong first half");
-            if (c.landed(r, g.seq, k, 1)) CHECK(std::memcmp(slot.rx_buf[k] + g.n / 2u, want.data() + g.n / 2u, g.n - g.n / 2u) == 0, "published a wrong second half");
+            if (c.landed(r, g.seq, k, 0)) CHECK(std::memcmp(slot.rx_buf[k], want.data(), first) == 0, "published a wrong first half");
+            if (c.landed(r, g.seq, k, 1)) CHECK(std::memcmp(slot.rx_buf[k] + first, want.data() + first, g.n - first) == 0, "published a wrong second half");
         }
         if (r == bad_rank || bad_rank < 0) {
             CHECK(c.fault(r) != 0u && slot.status != kRingStatusOk, "rank %d did not fault", r);
@@ -790,11 +838,12 @@ void check_failed_op(Cluster& c, const Gather& g, int bad_rank) {
 }
 
 void test_failures() {
-    constexpr size_t n = MiB + 10u;
     size_t runs = 0u;
-    for (size_t wave : {size_t(0), 128u * KiB}) {
-        // Tokens, then 3 hops * waves * 2 rails in both directions: fail every single post once.
-        const int posts = 2 + int(3u * 2u * (ring4_ag_waves(n / 2u, wave).count + ring4_ag_waves(n - n / 2u, wave).count));
+    // Rails free, in step, and in waves.
+    for (const auto& [n, wave] : {std::pair{600u * KiB + 2u, size_t(0)}, std::pair{MiB + 10u, size_t(0)}, std::pair{MiB + 10u, 128u * KiB}}) {
+        // Tokens, then three times each half in both directions, waves * 2 rails: fail every single post once.
+        const size_t first = ring4_ag_first(n);
+        const int posts = 2 + int(3u * 2u * (ring4_ag_waves(first, wave).count + ring4_ag_waves(n - first, wave).count));
         for (int nth = 1; nth <= posts; ++nth) {
             Setup s;
             s.wave_bytes = wave;
@@ -816,7 +865,7 @@ void test_failures() {
         s.wave_bytes = 64u * KiB;
         Cluster c(s);
         c.wire.hold([&](const Msg& m) { return hop_of(c, m) == 2; });
-        Gather g = submit_ag(c, n, 1u);
+        Gather g = submit_ag(c, MiB + 10u, 1u);
         for (int r = 0; r < 4; ++r) { // the first hop is here, the second is stuck
             const int prev = ring_peer_index(r, (r + 3) & 3), next = ring_peer_index(r, (r + 1) & 3);
             CHECK(eventually([&] { return c.landed(r, g.seq, prev, 0) && c.landed(r, g.seq, next, 1); }), "first hop");
@@ -856,7 +905,8 @@ int main() {
     test_waves();
     test_startup_agreement();
     test_only_the_allgather_moves();
-    test_opposite_rank_lands_first();
+    test_order_of_arrival();
+    test_free_and_in_step();
     test_waves_cut_through();
     test_directions_are_independent();
     test_send_queue_bound();
