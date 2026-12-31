@@ -897,6 +897,10 @@ pub fn submit_resolving_with<T>(
     mut encode: Option<&mut EncodeFn>,
     mut submit: impl FnMut(Vec<i32>, Vec<PreparedImage>) -> (i32, T, Vec<i32>, Vec<PreparedImage>),
 ) -> Result<T, SubmitResolveError> {
+    // Only completed asynchronous jobs from this submission are reusable.
+    // Keep positions independent, including across a shrinking prefix retry.
+    let reuse = images.len() > 1 && encode.is_some() && cache.is_active() && !cache.verify();
+    let mut completed = std::collections::HashMap::<SourceId, (Grid, Arc<FeatureBuf>)>::new();
     let mut attempts = images.len() + 1;
     while attempts > 0 {
         attempts -= 1;
@@ -956,6 +960,16 @@ pub fn submit_resolving_with<T>(
                     return Err(SubmitResolveError::TimedOut);
                 }
             }
+            if reuse && img.features.is_none() && img.source_id != [0; 32] {
+                if let Some((grid, rows)) = completed.get(&img.source_id) {
+                    if *grid == img.grid() {
+                        img.release_pixels();
+                        img.raw = KeptFile::none();
+                        img.features = Some(Arc::clone(rows));
+                        continue;
+                    }
+                }
+            }
             if img.patches_f32.is_empty() {
                 cache.counters.late_decodes.fetch_add(1, Ordering::Relaxed);
                 // While there is no room, images that the reused prefix holds give theirs, one at a time and the first ones
@@ -980,6 +994,9 @@ pub fn submit_resolving_with<T>(
                 let rows = Arc::new(encode(img.take_encode_input()?)?);
                 // Complete rows only: a failed or cancelled job never gets here.
                 cache.admit_shared(img.source_id, img.grid(), Some(Arc::clone(&rows)));
+                if reuse && img.source_id != [0; 32] {
+                    completed.insert(img.source_id, (img.grid(), Arc::clone(&rows)));
+                }
                 img.features = Some(rows);
                 img.encoded = true;
             }
@@ -1924,6 +1941,67 @@ mod tests {
         let bad = [file(13, 13, false, 0), "AAAA".to_string(), file(13, 13, false, 1)];
         let bad: Vec<_> = bad.iter().map(String::as_str).collect();
         assert_eq!(prepare_images(&bad, &cache, &Preparing::new(&|| false, 0)).unwrap_err().0, 1);
+    }
+
+    #[test]
+    fn reuse_completed_rows_only_for_matching_images_in_one_submission() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Case { Repeat, Deferred, ShrinkingPrefix, Verify, Inactive, UnknownId, DifferentGrid }
+        use Case::*;
+
+        for case in [Repeat, Deferred, ShrinkingPrefix, Verify, Inactive, UnknownId, DifferentGrid] {
+            let cache = FeatureCache::new(0, 0, case == Verify, Box::new(|| None));
+            if case != Inactive {
+                cache.activate(b"fixture");
+            }
+            let raw = decode_base64(&crate::tests::tiny_valid_png_base64()).unwrap();
+            let mut images = Vec::new();
+            for (i, id) in [1u8, 2, 1, 2].into_iter().enumerate() {
+                let mut img = prepare_image_from_bytes(&raw).unwrap();
+                img.source_id = if case == UnknownId { [0; 32] } else { [id; 32] };
+                if case == DifferentGrid && i >= 2 {
+                    img.span_tokens += 1;
+                }
+                if case == Deferred && i >= 2 {
+                    img = PreparedImage::from_grid(img.grid(), img.source_id, None, raw.clone()).unwrap();
+                }
+                img.span_start = i as _;
+                images.push(img);
+            }
+            let reuse = matches!(case, Repeat | Deferred | ShrinkingPrefix);
+            let mut jobs = 0;
+            let mut pass = 0;
+            let result = submit_resolving_with(
+                &cache, vec![1], images, None, &|| false,
+                Some(&mut |mut input| {
+                    jobs += 1;
+                    input.rows.as_mut_slice()[0] = jobs;
+                    Ok(input.rows)
+                }),
+                |prompt, mut images| {
+                    pass += 1;
+                    let mut rc = ffi::DS41_OK;
+                    for (i, img) in images.iter_mut().enumerate() {
+                        assert_eq!(img.span_start as usize, i);
+                        if let Some(rows) = &img.features {
+                            let expected = if reuse { i % 2 + 1 } else { i + 1 };
+                            assert_eq!(rows.as_slice()[0] as usize, expected, "{case:?}");
+                            assert!(img.patches_f32.is_empty() && img.raw.bytes.is_empty());
+                            img.result = ffi::DS41_IMAGE_CACHED;
+                        } else if case == ShrinkingPrefix && pass == 1 && i < 2 {
+                            img.result = ffi::DS41_IMAGE_SKIPPED;
+                        } else {
+                            img.result = ffi::DS41_IMAGE_NEEDED;
+                            rc = ffi::DS41_ERR_IMAGE_DATA;
+                        }
+                    }
+                    (rc, (), prompt, images)
+                },
+            );
+            assert_eq!(result, Ok(()), "{case:?}");
+            assert_eq!(jobs, if reuse { 2 } else { 4 }, "{case:?}");
+            assert_eq!(cache.counters.cached.load(Ordering::Relaxed), if reuse { 2 } else { 0 });
+        }
     }
 
     #[test]
