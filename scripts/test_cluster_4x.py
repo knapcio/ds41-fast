@@ -1117,6 +1117,41 @@ case "$script" in
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("RFC 5737", res.stderr)
 
+    def test_normal_stop_waits_for_rank_zero_but_rollback_does_not(self):
+        # The fake leader models a final flush. On rollback it needs the
+        # worker to enter stop concurrently, like a partially started cluster.
+        fake = r"""
+cat >/dev/null
+if [[ $1 == node0 ]]; then
+    if [[ $MODE == rollback ]]; then
+        for i in {1..200}; do
+            [[ -f worker ]] && exit 0
+            sleep 0.01
+        done
+        exit 1
+    fi
+    sleep 0.2
+    touch flushed
+    [[ $MODE != unreachable ]] || exit 255
+else
+    touch worker
+    [[ $MODE == rollback || -f flushed ]] || exit 1
+fi
+"""
+        for mode in ("stop", "rollback", "unreachable"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as work:
+                (Path(work) / "fake-ssh").write_text(fake)
+                env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
+                env.update(DS41_SSH="bash fake-ssh", DS41_HOSTS="node0 node1", MODE=mode)
+                args = ["--gen", "test"] if mode == "rollback" else []
+                run = subprocess.run(["bash", STOP, *args], cwd=work, env=env, capture_output=True,
+                                     text=True, timeout=15)
+                self.assertEqual(run.returncode, int(mode == "unreachable"), run.stderr)
+                self.assertTrue((Path(work) / "worker").exists())
+                if mode == "unreachable":
+                    self.assertIn("unreachable (ssh exit 255)", run.stderr)
+                    self.assertNotIn("rank 1 (node1): stop FAILED", run.stderr)
+
     def test_stop_generation_must_have_a_value(self):
         for args in (("--gen", ""), ("--gen=",), ("--gen=chosen", "--gen", "another")):
             self.invoke(*args, script=STOP, reject="--gen")

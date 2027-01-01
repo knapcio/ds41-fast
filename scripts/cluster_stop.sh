@@ -172,14 +172,22 @@ exit "$rc"
 '
 
 pids=()
+leader_rc=""
 for idx in $RANKS; do
   remote "${HOSTS[$idx]}" "$STOP_SCRIPT" "$DS41_RUN_DIR" "$idx" "$DS41_STOP_TIMEOUT" "$CLI_GEN" >"$WORK/stop.$idx" 2>&1 &
   pids+=($!)
+  # Workers give up six seconds after SIGTERM. Let rank 0 finish sending
+  # cached prefixes and CMD_SHUTDOWN before signalling them. Rollback of
+  # an incomplete launch still stops all ranks in parallel.
+  if [[ "$idx" == 0 && -z "$CLI_GEN" && "$WORLD_SIZE" -gt 1 ]]; then
+    if wait "${pids[0]}"; then leader_rc=0; else leader_rc=$?; fi
+  fi
 done
 
 rc=0
 for idx in $RANKS; do
-  if wait "${pids[$idx]}"; then fan_rc=0; else fan_rc=$?; fi
+  if [[ "$idx" == 0 && -n "$leader_rc" ]]; then fan_rc="$leader_rc"
+  elif wait "${pids[$idx]}"; then fan_rc=0; else fan_rc=$?; fi
   sed "s/^/$(rank_label "$idx"): /" "$WORK/stop.$idx"
   if [[ "$fan_rc" != 0 ]]; then
     [[ "$fan_rc" == 255 ]] && echo "$(rank_label "$idx"): unreachable (ssh exit 255)" >&2
