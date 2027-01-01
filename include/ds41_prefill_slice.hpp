@@ -732,13 +732,17 @@ inline bool in_grace(const Config& cfg, const CostModel& cost, int layer, const 
 // pieces give the smallest pause for that number of cuts, also when the estimates are off by a
 // common factor. A resume re-plans with one piece less to go.
 inline uint32_t plan_grace_cut(const Config& cfg, const CostModel& cost, int next_layer, const Chunk& k,
-                               int decoders) noexcept {
+                               int decoders, bool paced_vision = false) noexcept {
     if (!cfg.enabled || cfg.max_gap_ms <= 0 || decoders <= 0 || k.rows < cfg.min_rows || next_layer >= kMaxCutLayer) return 0u;
     const double l = cost.layer_ms(k.rows);
     const int from = std::max(next_layer, 0);
     const double head = next_layer <= 0 && k.first ? cost.start_ms : 0.0;
     const double rest = head + double(kMaxCutLayer - from) * l + decoder_tail_ms(cost, k);
-    const double limit = std::max(prefill_budget_ms(cost, double(cfg.max_gap_ms)), 0.25 * double(cfg.max_gap_ms));
+    // Sharing rows shortens the encode phase but leaves every image position
+    // in prefill. A single decode between long slices may yield no visible
+    // text. Keep the stream budget during grace when these rows are shared.
+    const int gap = paced_vision && cfg.adaptive ? std::min(cfg.gap_ms, cfg.max_gap_ms) : cfg.max_gap_ms;
+    const double limit = std::max(prefill_budget_ms(cost, double(gap)), 0.25 * double(gap));
     if (rest <= limit) return 0u;
     const double target = rest / std::ceil(rest / limit);
     int best = 0;
@@ -821,11 +825,12 @@ inline bool in_grace(const Config& cfg, const CostModel& cost, const GraceHold& 
 
 // The cut rank 0 sends for chunk `k` of request `id`, about to run from `layer` (0 = not started).
 inline uint32_t next_cut(const Config& cfg, const CostModel& cost, GraceHold& hold, uint64_t id, int layer,
-                         const Chunk& k, double since_start_ms, int decoders, double slack_ms, bool queued) noexcept {
+                         const Chunk& k, double since_start_ms, int decoders, double slack_ms, bool queued,
+                         bool paced_vision = false) noexcept {
     if (cfg.force_mask == 0u) {
         const bool grace = in_grace(cfg, cost, hold, id, layer, k, since_start_ms);
         if (cfg.max_gap_ms > 0) hold = {id, grace};
-        if (grace) return plan_grace_cut(cfg, cost, layer, k, decoders); // 0 without DS41_PREFILL_SLICE_MAX_GAP_MS
+        if (grace) return plan_grace_cut(cfg, cost, layer, k, decoders, paced_vision); // 0 without DS41_PREFILL_SLICE_MAX_GAP_MS
     }
     return plan_cut(cfg, cost, layer, k, decoders, slack_ms, queued);
 }

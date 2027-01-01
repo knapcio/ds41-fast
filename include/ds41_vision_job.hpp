@@ -44,6 +44,22 @@
 
 namespace ds41::vision_job {
 
+// A scheduling hint only. Inspect the borrowed buffers at admission and never
+// retain a pointer. Skipped prefix images did not participate in this prefill.
+inline bool shares_feature_rows(const ds41_image_ref_t* images, size_t count) noexcept {
+    if (count < 2) return false;
+    const uint16_t* seen[vision::kVisionMaxNewImages];
+    size_t used = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const auto& image = images[i];
+        if (image.result != DS41_IMAGE_CACHED || !image.features_bf16) continue;
+        if (std::find(seen, seen + used, image.features_bf16) != seen + used) return true;
+        if (used == vision::kVisionMaxNewImages) return false;
+        seen[used++] = image.features_bf16;
+    }
+    return false;
+}
+
 using Clock = std::chrono::steady_clock;
 
 // ---- Switches ----------------------------------------------------------------------------------------------

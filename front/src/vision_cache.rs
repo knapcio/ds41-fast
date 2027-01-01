@@ -16,7 +16,7 @@
 use crate::sha256;
 use std::collections::HashMap;
 use std::os::raw::{c_int, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -152,11 +152,15 @@ pub struct FeatureCache {
     cap: u64,
     reserve: u64,
     verify: bool,
-    active: AtomicBool,
-    weights_id: OnceLock<Vec<u8>>,
+    engine: OnceLock<VisionEngine>,
     available: MemProbe,
     inner: Mutex<Inner>,
     pub counters: Counters,
+}
+
+struct VisionEngine {
+    weights_id: Vec<u8>,
+    vision_async: bool,
 }
 
 fn env_mib(name: &str, default: u64) -> u64 {
@@ -195,9 +199,9 @@ pub fn global() -> &'static FeatureCache {
 
 /// Turn the global cache on (rank 0, --vision, library with ds41_engine_submit_images) and start
 /// its pressure trimmer.
-pub fn activate_global(weights_id: &[u8]) {
+pub fn activate_global(weights_id: &[u8], vision_async: bool) {
     let c = global();
-    c.activate(weights_id);
+    c.activate_engine(weights_id, vision_async);
     eprintln!(
         "ds41-serve vision feature cache: cap={} MiB, keeps MemAvailable >= {} MiB, verify={}",
         c.cap / MIB, c.reserve / MIB, u8::from(c.verify)
@@ -216,21 +220,26 @@ impl FeatureCache {
             cap,
             reserve,
             verify,
-            active: AtomicBool::new(false),
-            weights_id: OnceLock::new(),
+            engine: OnceLock::new(),
             available,
             inner: Mutex::new(Inner::default()),
             counters: Counters::default(),
         }
     }
 
-    /// `weights_id` must identify the vision weights; the first call wins (one engine per process).
+    #[cfg(test)]
     pub fn activate(&self, weights_id: &[u8]) {
-        self.weights_id.get_or_init(|| weights_id.to_vec());
-        self.active.store(true, Ordering::Release);
+        self.activate_engine(weights_id, false);
+    }
+    /// Publish the weights identity and encoder capability together (one engine per process).
+    pub fn activate_engine(&self, weights_id: &[u8], vision_async: bool) {
+        self.engine.get_or_init(|| VisionEngine { weights_id: weights_id.to_vec(), vision_async });
     }
     pub fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.engine.get().is_some()
+    }
+    pub fn can_defer_duplicates(&self) -> bool {
+        !self.verify && self.engine.get().is_some_and(|engine| engine.vision_async)
     }
     pub fn verify(&self) -> bool {
         self.verify
@@ -241,7 +250,7 @@ impl FeatureCache {
     }
 
     pub fn source_id(&self, raw: &[u8]) -> SourceId {
-        let w: &[u8] = self.weights_id.get().map_or(&[], Vec::as_slice);
+        let w: &[u8] = self.engine.get().map_or(&[], |engine| engine.weights_id.as_slice());
         sha256::digest(&[PREPROCESS_VERSION, &(w.len() as u64).to_le_bytes(), w, raw])
     }
 

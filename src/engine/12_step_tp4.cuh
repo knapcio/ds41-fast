@@ -1575,7 +1575,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             cut_mask = psl::plan_cut(slice.cfg, slice.cost, layer, k, resident_decoders, slack, queued);
         } else {
             cut_mask = psl::next_cut(slice.cfg, slice.cost, slice.grace, id, layer, k, prompt_ms(id),
-                                     resident_decoders, slack, queued);
+                                     resident_decoders, slack, queued, has_slack && engine->reqs.at(id).shared_vision_rows);
         }
         // Stage B W3 Dual-Regime Prefill Slicing:
         //   - active_decoders == 0 -> SoloMaxThroughput (0 cuts, full 16K/Paired-32K -> 8.6-9.2K cold!)

@@ -1300,7 +1300,33 @@ static void test() {
 }
 } // namespace look_ahead
 
+static void test_paced_vision_grace() {
+    ps::Config cfg{};
+    cfg.enabled = cfg.adaptive = true;
+    cfg.max_gap_ms = 450;
+    cfg.gap_ms = 145;
+    const ps::CostModel cost{};
+    const ps::Chunk chunk{3894, true, true, 0};
+    auto cut = [&](bool vision, int decoders, int layer = 0) {
+        ps::GraceHold hold{};
+        return ps::next_cut(cfg, cost, hold, 1, layer, chunk, 0.0, decoders, 145.0, false, vision);
+    };
+    const auto text = cut(false, 8);
+    CHECK(text == ps::plan_grace_cut(cfg, cost, 0, chunk, 8));
+    CHECK(cut(true, 8) != 0 && cut(true, 8) < text);
+    CHECK(cut(true, 8, 5) != 0 && cut(false, 8, 5) == 0);
+    CHECK(cut(true, 0) == 0);
+    cfg.adaptive = false;
+    CHECK(cut(true, 8) == text);
+    cfg.adaptive = true;
+    cfg.gap_ms = 600;
+    CHECK(cut(true, 8) == text);
+    cfg.max_gap_ms = 0;
+    CHECK(cut(true, 8) == 0);
+}
+
 int main() {
+    test_paced_vision_grace();
     look_ahead::test();
     test_one_suspended_chunk_per_step();
     test_masks();
