@@ -1253,9 +1253,12 @@ struct VisionEncoder1214::Impl {
     size_t ws_cap         = 0u;
     float* d_patch_stage  = nullptr;
     size_t patch_cap      = 0u;
+    void*  d2h_stage      = nullptr;
+    size_t d2h_cap        = 0u;
     ds41::vision_job::Cursor units{}; // DS41_VISION_ASYNC: the paused encode that owns the two buffers above
 
     ~Impl() {
+        if (d2h_stage) cudaFreeHost(d2h_stage);
         if (d_patch_stage) cudaFree(d_patch_stage);
         if (d_ws) cudaFree(d_ws);
         if (cublas && cublas_api.destroy) cublas_api.destroy(cublas);
@@ -1731,9 +1734,32 @@ bool VisionEncoder1214::finish_units(uint64_t job, uint16_t* h_span_out, cudaStr
         return fail_msg(err_out, "vision job is not complete");
     }
     const auto& plan = impl_->units.plan;
+    // h_span_out is pageable host memory and run_quantum synchronizes this stream immediately
+    // after copy_rows().  A pageable D2H copy has been observed to spin forever in the CUDA
+    // driver (cuMemcpyDtoHAsync_v2 / cuMemcpyDtoH_v2 on GB10/CUDA 13.5.79).  Use a reusable
+    // pinned staging buffer and a stream-ordered async copy instead, then copy to h_span_out.
+    const size_t bytes = ds41::vision_dp::span_bytes(plan.n_vit_h, plan.n_vit_w);
+    if (impl_->d2h_cap < bytes) {
+        void* stage = nullptr;
+        const cudaError_t he = cudaHostAlloc(&stage, bytes, cudaHostAllocDefault);
+        if (he != cudaSuccess) {
+            return fail_msg(err_out, std::string("D2H span stage allocation failed: ") + cudaGetErrorString(he));
+        }
+        if (impl_->d2h_stage) (void)cudaFreeHost(impl_->d2h_stage);
+        impl_->d2h_stage = stage;
+        impl_->d2h_cap = bytes;
+    }
     const cudaError_t mc = cudaMemcpyAsync(
-        h_span_out, unit_rows(), ds41::vision_dp::span_bytes(plan.n_vit_h, plan.n_vit_w), cudaMemcpyDeviceToHost, stream);
-    return mc == cudaSuccess || fail_msg(err_out, std::string("D2H span copy failed: ") + cudaGetErrorString(mc));
+        impl_->d2h_stage, unit_rows(), bytes, cudaMemcpyDeviceToHost, stream);
+    if (mc != cudaSuccess) {
+        return fail_msg(err_out, std::string("D2H span copy failed: ") + cudaGetErrorString(mc));
+    }
+    const cudaError_t se = cudaStreamSynchronize(stream);
+    if (se != cudaSuccess) {
+        return fail_msg(err_out, std::string("D2H span stream sync failed: ") + cudaGetErrorString(se));
+    }
+    std::memcpy(h_span_out, impl_->d2h_stage, bytes);
+    return true;
 }
 
 bool VisionEncoder1214::encode_and_assemble_span(
