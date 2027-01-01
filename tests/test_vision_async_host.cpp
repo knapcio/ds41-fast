@@ -1074,7 +1074,27 @@ void test_engine_order() {
 
 } // namespace
 
+static void test_shared_feature_rows() {
+    ds41_image_ref_t refs[4]{};
+    uint16_t rows[4]{};
+    assert(!vj::shares_feature_rows(nullptr, 0));
+    assert(!vj::shares_feature_rows(refs, 4));
+    for (int i = 0; i < 4; ++i) {
+        refs[i].result = DS41_IMAGE_CACHED;
+        refs[i].features_bf16 = &rows[i];
+    }
+    assert(!vj::shares_feature_rows(refs, 4));
+    refs[2].features_bf16 = refs[0].features_bf16;
+    refs[0].result = DS41_IMAGE_SKIPPED;
+    assert(!vj::shares_feature_rows(refs, 4));
+    refs[0].result = DS41_IMAGE_CACHED;
+    assert(vj::shares_feature_rows(refs, 4));
+    refs[2].result = DS41_IMAGE_ENCODED;
+    assert(!vj::shares_feature_rows(refs, 4));
+}
+
 int main() {
+    test_shared_feature_rows();
     test_switches();
     test_startup_agreement();
     test_unit_plans();

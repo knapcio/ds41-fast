@@ -211,6 +211,7 @@ struct ActiveReq {
     DeviceVisionSlab      vis_embeds;
     std::vector<uint32_t> vis_positions;
     bool                  has_vision = false;
+    bool                  shared_vision_rows = false;
     // DS41_PREFIX_XMODAL: every image span of the prompt (also those inside a reused prefix).
     ds41::prefix_image::Marks images;
     bool                  vision_no_park = false; // image request with DS41_PREFIX_XMODAL=0

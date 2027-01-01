@@ -4137,6 +4137,7 @@ static ds41_status_t ds41_engine_submit_internal(
         }
         if (has_vision) {
             r.has_vision = true;
+            r.shared_vision_rows = ds41::vision_job::shares_feature_rows(images, num_images);
             r.vis_embeds = std::move(vis_slab);
             r.vis_positions = std::move(vis_positions);
             r.images = img_marks;
