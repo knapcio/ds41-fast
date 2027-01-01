@@ -156,12 +156,26 @@ There is no cable to `rank^2`. A write to it passes through a neighbor's CPU rel
 By default, host polling loops spin for lowest latency (`DS41_HOST_WFET=0`, `DS41_RING_RSAG_HELPER_SPIN_MS=50`, `DS41_DECODE_BLOCKING_SYNC=0`). On switchless `ring4` or thermally constrained clusters where lower host CPU utilization and power draw matter more than a small wake-up latency trade-off, add these opt-in variables to `DS41_ENV` (timing-only, `0-ULP` bit-identical output):
 
 ```bash
-DS41_HOST_WFET=1 DS41_HOST_WFET_MASK=7 DS41_HOST_WFET_SPIN_NS=20000 DS41_HOST_WFET_NS=1000 DS41_RING_RSAG_HELPER_SPIN_MS=2
+DS41_HOST_WFET=1 DS41_HOST_WFET_MASK=7 DS41_HOST_WFET_SPIN_NS=2000 DS41_HOST_WFET_NS=2000 DS41_RING_RSAG_HELPER_SPIN_MS=2 DS41_DECODE_BLOCKING_SYNC=1
 ```
 
-- `DS41_HOST_WFET=1` enables ARM64 `FEAT_WFxT` (`WFET`) hardware-timed waits in host polling loops (falls back to spinning automatically if `HWCAP2_WFXT` is absent). `DS41_HOST_WFET_MASK=7` covers the ring proxy / RSAG pool, worker control spin, and Engram draft-prefetch waits, entering `WFET` after `DS41_HOST_WFET_SPIN_NS=20000` (20&nbsp;µs) with a `DS41_HOST_WFET_NS=1000` (1&nbsp;µs) timeout quantum.
+- `DS41_HOST_WFET=1` enables ARM64 `FEAT_WFxT` (`WFET`) hardware-timed waits in host polling loops (falls back to spinning automatically if `HWCAP2_WFXT` is absent). `DS41_HOST_WFET_MASK=7` covers the ring proxy / RSAG pool, worker control spin, and Engram draft-prefetch waits, entering `WFET` after `DS41_HOST_WFET_SPIN_NS=2000` (2&nbsp;µs) of quiet with a `DS41_HOST_WFET_NS=2000` (2&nbsp;µs) timeout quantum.
+- **Keep `DS41_HOST_WFET_SPIN_NS` short.** A loop only enters `WFET` after that much time without work. While tokens are generated the gaps between ring operations are shorter than 20&nbsp;µs, so with `20000` (or the default `500000`) the loops never sleep under load: they save power only on an idle cluster, which is not where the heat is.
 - `DS41_RING_RSAG_HELPER_SPIN_MS=2` shortens the Direct-MR RSAG helper pool active-spin window from `50`&nbsp;ms to `2`&nbsp;ms before parking on its condition variable, independently of proxy `DS41_RING_IDLE_SPIN_MS`.
-- Optionally add `DS41_DECODE_BLOCKING_SYNC=1` to create targeted long decode and DSpark draft host completion events (`ev_fwd_out_`, `ev_auto_seed_out_`, `ev_decode_out_blocking_`) with `cudaEventBlockingSync` instead of busy-waiting. Keep it at `0` when targeting peak single-stream latency.
+- `DS41_DECODE_BLOCKING_SYNC=1` creates targeted long decode and DSpark draft host completion events (`ev_fwd_out_`, `ev_auto_seed_out_`, `ev_decode_out_blocking_`) with `cudaEventBlockingSync` instead of busy-waiting. Leave it out when targeting peak single-stream latency.
+- The two sparknet transport threads (`sparknet-proxy`, `sparknet-mesh`) are not reached by any of these settings and use one P-core each on every rank while tokens are generated. [`tools/spinwfe`](../tools/spinwfe/README.md) is an opt-in `LD_PRELOAD` shim that lets them wait in `WFET` too.
+
+Measured on one four-node GB10 `ring4` cluster (v0.22.0, sparknet v0.8.0, P-cores capped at 2.9&nbsp;GHz), busy P-cores per rank from PMU cycles:
+
+| Settings | 2 streams | 16 streams | 16-stream decode |
+| :--- | ---: | ---: | ---: |
+| `DS41_HOST_WFET_SPIN_NS=20000 DS41_HOST_WFET_NS=1000`, no blocking sync | 3.4 cores | 4.5 cores | 311 to 315 tok/s |
+| the same plus `tools/spinwfe` at 5000&nbsp;ns | | 2.7 cores | 311 to 315 tok/s |
+| the line above plus `tools/spinwfe` at 5000&nbsp;ns | 0.5 cores | 1.5 cores | 301 tok/s |
+
+With the first row the hottest board sensor sat at 92&nbsp;°C under two streams. With the last row it levelled at 78&nbsp;°C under two streams (the fans were also moved in between, so part of that is airflow) and peaked at 89&nbsp;°C in a 12-minute run with all 128 slots busy. Of the 1.5 cores that remain at 16 streams, about 0.8 is the ring proxy thread waiting inside operations that are in flight (`ring_cpu_pause()` in `run_wormhole_2wave_rsag`), which no setting reaches yet.
+
+Measure with PMU cycles, not `top`: a thread waiting in `WFET` still counts as running there. On GB10 pass the P-core PMU to `perf` (`-e armv8_pmuv3_1/cycles/`); the default event samples only the efficiency cores.
 
 ## Cable and address plan
 
