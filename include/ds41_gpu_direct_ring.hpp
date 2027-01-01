@@ -1320,6 +1320,37 @@ inline void ring_cpu_pause() noexcept {
 #endif
 }
 
+// Wait of the ring proxy inside an operation that is in flight (for the GPU, a
+// peer flag or a send completion). `idle_polls` counts the polls without
+// progress since the last progress; the caller sets it to 0 on progress and
+// does not call this on a poll that reaped a send completion. With
+// `inflight_ticks` 0 (the default) this is exactly ring_cpu_pause(). Otherwise,
+// after kInflightSpinPolls empty polls, each further one asks for a WFET wait
+// of at most `inflight_ticks` (a requested cap: WFET is a hint), and never
+// beyond the operation's budget: `start_ticks` is the CNTVCT_EL0 value taken
+// when the operation started and `timeout_ticks` its timeout, both from the
+// same single snapshot as the steady-clock deadline. The budget is looked at
+// before every nap; kTimeout means it is used up and the caller reports the
+// timeout. Timing only: every condition is polled again after the wait.
+inline ds41::arm64_wfet::InflightStep ring_inflight_pause(
+    uint32_t& idle_polls, uint64_t inflight_ticks, uint64_t start_ticks, uint64_t timeout_ticks
+) noexcept {
+    using ds41::arm64_wfet::InflightStep;
+    if (inflight_ticks == 0ull) {
+        ring_cpu_pause();
+        return InflightStep::kSpin;
+    }
+    const uint64_t now = ds41::arm64_wfet::read_cntvct();
+    const ds41::arm64_wfet::InflightPlan plan =
+        ds41::arm64_wfet::plan_inflight_poll(idle_polls, inflight_ticks, now - start_ticks, timeout_ticks);
+    if (plan.step == InflightStep::kNap) {
+        ds41::arm64_wfet::nap_until_ticks(now + plan.nap_ticks);
+    } else if (plan.step == InflightStep::kSpin) {
+        ring_cpu_pause();
+    }
+    return plan.step;
+}
+
 // ============================================================================
 // GpuDirectRingSlot & GpuDirectRingControl (128B cache-line aligned POD)
 // ============================================================================
@@ -2188,6 +2219,8 @@ struct GpuDirectRingProxyStats {
     uint64_t wormhole_low_m_ops        = 0;
     uint64_t wormhole_high_m_ops       = 0;
     uint64_t wormhole_ooo_waves        = 0;
+    uint64_t inflight_naps             = 0; // DS41_HOST_WFET_INFLIGHT_NS: WFET waits requested inside Wormhole ops
+    uint64_t inflight_reap_resets      = 0; // ... and polls where a reaped send completion reset the idle count
     bool     direct_mr_active         = false;
     bool     pinned_cpu_ok       = false;
     int      pinned_cpu_id       = -1;
@@ -2476,6 +2509,8 @@ private:
     std::atomic<uint64_t>    wormhole_low_m_ops_{0};
     std::atomic<uint64_t>    wormhole_high_m_ops_{0};
     std::atomic<uint64_t>    wormhole_ooo_waves_{0};
+    std::atomic<uint64_t>    inflight_naps_{0};
+    std::atomic<uint64_t>    inflight_reap_resets_{0};
     std::atomic<uint32_t>    pending_sends_atomic_{0};
     std::atomic<bool>        direct_mr_used_atomic_{false};
     std::atomic<bool>        quad_rail_active_atomic_{false};

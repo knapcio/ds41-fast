@@ -1319,6 +1319,8 @@ bool GpuDirectRingProxy::start(
     wormhole_low_m_ops_.store(0u, std::memory_order_relaxed);
     wormhole_high_m_ops_.store(0u, std::memory_order_relaxed);
     wormhole_ooo_waves_.store(0u, std::memory_order_relaxed);
+    inflight_naps_.store(0u, std::memory_order_relaxed);
+    inflight_reap_resets_.store(0u, std::memory_order_relaxed);
     pending_sends_atomic_.store(0u, std::memory_order_relaxed);
     direct_mr_used_atomic_.store(direct_mr_active_, std::memory_order_release);
     quad_rail_active_atomic_.store(quad_rail_active_, std::memory_order_release);
@@ -1451,6 +1453,8 @@ GpuDirectRingProxyStats GpuDirectRingProxy::stats() const noexcept {
     s.wormhole_low_m_ops        = wormhole_low_m_ops_.load(std::memory_order_acquire);
     s.wormhole_high_m_ops       = wormhole_high_m_ops_.load(std::memory_order_acquire);
     s.wormhole_ooo_waves        = wormhole_ooo_waves_.load(std::memory_order_acquire);
+    s.inflight_naps             = inflight_naps_.load(std::memory_order_acquire);
+    s.inflight_reap_resets      = inflight_reap_resets_.load(std::memory_order_acquire);
     s.direct_mr_active         = direct_mr_used_atomic_.load(std::memory_order_acquire);
     s.pinned_cpu_ok       = pinned_cpu_ok_.load(std::memory_order_acquire);
     s.pinned_cpu_id       = pinned_cpu_id_.load(std::memory_order_acquire);
@@ -3880,8 +3884,17 @@ uint32_t GpuDirectRingProxy::run_wormhole_low_m_waves(
         bool posted[kRingWormholeNumWaves]{false, false, false, false};
         uint32_t waves_done = 0u;
         int highest_wave_seen = -1;
-        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(op_timeout_ms());
+        // One snapshot of the timeout feeds both deadlines. The counter is read before the steady clock,
+        // so the WFET budget can end at or before `dl`, never after it.
+        const uint32_t op_timeout_snap_ms = op_timeout_ms();
+        const uint64_t inflight_ticks = ds41::arm64_wfet::inflight_ticks();
+        const uint64_t inflight_start_ticks = (inflight_ticks != 0ull) ? ds41::arm64_wfet::read_cntvct() : 0ull;
+        const uint64_t inflight_timeout_ticks = (inflight_ticks != 0ull)
+            ? ds41::arm64_wfet::ns_to_ticks(static_cast<uint64_t>(op_timeout_snap_ms) * 1000000ull)
+            : 0ull;
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(op_timeout_snap_ms);
         uint32_t spins = 0u;
+        uint32_t idle_polls = 0u; // polls without progress since the last progress
 
         while (waves_done < kRingWormholeNumWaves || steps.pending != 0u) {
             bool progress = false;
@@ -3927,10 +3940,23 @@ uint32_t GpuDirectRingProxy::run_wormhole_low_m_waves(
                 progress = true;
             }
             if (!progress) {
-                if (total_pending_sends_ > 0u && ((spins & 3u) == 0u)) {
+                // Before a nap the send CQ is always polled. A reaped completion counts as progress: the idle
+                // count restarts at 0 and this poll neither naps nor counts as idle (stop, fault and timeout
+                // are still checked).
+                bool reaped = false;
+                if (total_pending_sends_ > 0u &&
+                    ((spins & 3u) == 0u || ds41::arm64_wfet::inflight_nap_due(idle_polls, inflight_ticks))) {
+                    const uint32_t pending_before = total_pending_sends_;
                     if (!reap_direct_send_cqes()) {
                         slot_posting_complete_[slot_idx] = true;
                         return kRingStatusTransportFailed;
+                    }
+                    if (total_pending_sends_ != pending_before) {
+                        reaped = true;
+                        if (inflight_ticks != 0ull) {
+                            idle_polls = 0u;
+                            inflight_reap_resets_.fetch_add(1u, std::memory_order_relaxed);
+                        }
                     }
                 }
                 if (stop_requested_.load(std::memory_order_acquire) ||
@@ -3942,7 +3968,21 @@ uint32_t GpuDirectRingProxy::run_wormhole_low_m_waves(
                     slot_posting_complete_[slot_idx] = true;
                     return kRingStatusTimeout;
                 }
-                ring_cpu_pause();
+                if (reaped) {
+                    ring_cpu_pause();
+                } else {
+                    const ds41::arm64_wfet::InflightStep st = ring_inflight_pause(
+                        idle_polls, inflight_ticks, inflight_start_ticks, inflight_timeout_ticks);
+                    if (st == ds41::arm64_wfet::InflightStep::kTimeout) {
+                        slot_posting_complete_[slot_idx] = true;
+                        return kRingStatusTimeout;
+                    }
+                    if (st == ds41::arm64_wfet::InflightStep::kNap) {
+                        inflight_naps_.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+            } else {
+                idle_polls = 0u;
             }
         }
 
@@ -4054,8 +4094,17 @@ uint32_t GpuDirectRingProxy::run_wormhole_high_m_waves(
         WaveState wstate[kRingWormholeNumWaves]{WAITING_GPU, WAITING_GPU, WAITING_GPU, WAITING_GPU};
         uint32_t waves_r2_done = 0u;
         int highest_gpu_wave = -1;
-        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(op_timeout_ms());
+        // One snapshot of the timeout feeds both deadlines. The counter is read before the steady clock,
+        // so the WFET budget can end at or before `dl`, never after it.
+        const uint32_t op_timeout_snap_ms = op_timeout_ms();
+        const uint64_t inflight_ticks = ds41::arm64_wfet::inflight_ticks();
+        const uint64_t inflight_start_ticks = (inflight_ticks != 0ull) ? ds41::arm64_wfet::read_cntvct() : 0ull;
+        const uint64_t inflight_timeout_ticks = (inflight_ticks != 0ull)
+            ? ds41::arm64_wfet::ns_to_ticks(static_cast<uint64_t>(op_timeout_snap_ms) * 1000000ull)
+            : 0ull;
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(op_timeout_snap_ms);
         uint32_t spins = 0u;
+        uint32_t idle_polls = 0u; // polls without progress since the last progress
 
         const bool r1_paired = ring4_paired_rs_active(total_tx_bytes);
         const int pair_peer  = ring4_opt::paired_rs_pair_peer(cfg_.rank);
@@ -4284,10 +4333,23 @@ uint32_t GpuDirectRingProxy::run_wormhole_high_m_waves(
             }
 
             if (!progress) {
-                if (total_pending_sends_ > 0u && ((spins & 3u) == 0u)) {
+                // Before a nap the send CQ is always polled. A reaped completion counts as progress: the idle
+                // count restarts at 0 and this poll neither naps nor counts as idle (stop, fault and timeout
+                // are still checked).
+                bool reaped = false;
+                if (total_pending_sends_ > 0u &&
+                    ((spins & 3u) == 0u || ds41::arm64_wfet::inflight_nap_due(idle_polls, inflight_ticks))) {
+                    const uint32_t pending_before = total_pending_sends_;
                     if (!reap_direct_send_cqes()) {
                         slot_posting_complete_[slot_idx] = true;
                         return kRingStatusTransportFailed;
+                    }
+                    if (total_pending_sends_ != pending_before) {
+                        reaped = true;
+                        if (inflight_ticks != 0ull) {
+                            idle_polls = 0u;
+                            inflight_reap_resets_.fetch_add(1u, std::memory_order_relaxed);
+                        }
                     }
                 }
                 if (stop_requested_.load(std::memory_order_acquire) ||
@@ -4299,7 +4361,21 @@ uint32_t GpuDirectRingProxy::run_wormhole_high_m_waves(
                     slot_posting_complete_[slot_idx] = true;
                     return kRingStatusTimeout;
                 }
-                ring_cpu_pause();
+                if (reaped) {
+                    ring_cpu_pause();
+                } else {
+                    const ds41::arm64_wfet::InflightStep st = ring_inflight_pause(
+                        idle_polls, inflight_ticks, inflight_start_ticks, inflight_timeout_ticks);
+                    if (st == ds41::arm64_wfet::InflightStep::kTimeout) {
+                        slot_posting_complete_[slot_idx] = true;
+                        return kRingStatusTimeout;
+                    }
+                    if (st == ds41::arm64_wfet::InflightStep::kNap) {
+                        inflight_naps_.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+            } else {
+                idle_polls = 0u;
             }
         }
 
@@ -4465,8 +4541,17 @@ uint32_t GpuDirectRingProxy::run_wormhole_2wave_rsag(
         WaveState wstate[kRingWormhole2WaveNumWaves]{WAITING_GPU, WAITING_GPU};
         uint32_t waves_r2_done = 0u;
         int highest_gpu_wave = -1;
-        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(op_timeout_ms());
+        // One snapshot of the timeout feeds both deadlines. The counter is read before the steady clock,
+        // so the WFET budget can end at or before `dl`, never after it.
+        const uint32_t op_timeout_snap_ms = op_timeout_ms();
+        const uint64_t inflight_ticks = ds41::arm64_wfet::inflight_ticks();
+        const uint64_t inflight_start_ticks = (inflight_ticks != 0ull) ? ds41::arm64_wfet::read_cntvct() : 0ull;
+        const uint64_t inflight_timeout_ticks = (inflight_ticks != 0ull)
+            ? ds41::arm64_wfet::ns_to_ticks(static_cast<uint64_t>(op_timeout_snap_ms) * 1000000ull)
+            : 0ull;
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(op_timeout_snap_ms);
         uint32_t spins = 0u;
+        uint32_t idle_polls = 0u; // polls without progress since the last progress
 
         const bool r1_paired = ring4_paired_rs_active(total_tx_bytes);
         const int pair_peer  = ring4_opt::paired_rs_pair_peer(cfg_.rank);
@@ -4713,10 +4798,23 @@ uint32_t GpuDirectRingProxy::run_wormhole_2wave_rsag(
             }
 
             if (!progress) {
-                if (total_pending_sends_ > 0u && ((spins & 3u) == 0u)) {
+                // Before a nap the send CQ is always polled. A reaped completion counts as progress: the idle
+                // count restarts at 0 and this poll neither naps nor counts as idle (stop, fault and timeout
+                // are still checked).
+                bool reaped = false;
+                if (total_pending_sends_ > 0u &&
+                    ((spins & 3u) == 0u || ds41::arm64_wfet::inflight_nap_due(idle_polls, inflight_ticks))) {
+                    const uint32_t pending_before = total_pending_sends_;
                     if (!reap_direct_send_cqes()) {
                         slot_posting_complete_[slot_idx] = true;
                         return kRingStatusTransportFailed;
+                    }
+                    if (total_pending_sends_ != pending_before) {
+                        reaped = true;
+                        if (inflight_ticks != 0ull) {
+                            idle_polls = 0u;
+                            inflight_reap_resets_.fetch_add(1u, std::memory_order_relaxed);
+                        }
                     }
                 }
                 if (stop_requested_.load(std::memory_order_acquire) ||
@@ -4728,7 +4826,21 @@ uint32_t GpuDirectRingProxy::run_wormhole_2wave_rsag(
                     slot_posting_complete_[slot_idx] = true;
                     return kRingStatusTimeout;
                 }
-                ring_cpu_pause();
+                if (reaped) {
+                    ring_cpu_pause();
+                } else {
+                    const ds41::arm64_wfet::InflightStep st = ring_inflight_pause(
+                        idle_polls, inflight_ticks, inflight_start_ticks, inflight_timeout_ticks);
+                    if (st == ds41::arm64_wfet::InflightStep::kTimeout) {
+                        slot_posting_complete_[slot_idx] = true;
+                        return kRingStatusTimeout;
+                    }
+                    if (st == ds41::arm64_wfet::InflightStep::kNap) {
+                        inflight_naps_.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+            } else {
+                idle_polls = 0u;
             }
         }
 

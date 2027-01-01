@@ -211,6 +211,120 @@ void test_arm64_wfet_parsers_and_math() {
     CHECK(parse_spin_ns_str("99999999") == kMaxSpinNs);
     CHECK(parse_spin_ns_str("-1") == kDefaultSpinNs);
 
+    // In-flight ring wait: off unless a positive value is given, then clamped like the WFET quantum
+    CHECK(kDefaultInflightNs == 0u);
+    CHECK(parse_inflight_ns_str(nullptr) == 0u);
+    CHECK(parse_inflight_ns_str("") == 0u);
+    CHECK(parse_inflight_ns_str("0") == 0u);
+    CHECK(parse_inflight_ns_str("-5") == 0u);
+    CHECK(parse_inflight_ns_str("abc") == 0u);
+    CHECK(parse_inflight_ns_str("50") == kMinWfetNs);
+    CHECK(parse_inflight_ns_str("2000") == 2000u);
+    CHECK(parse_inflight_ns_str("99999999") == kMaxWfetNs);
+    // boundaries of the clamp
+    CHECK(parse_inflight_ns_str("1") == kMinWfetNs);
+    CHECK(parse_inflight_ns_str("99") == kMinWfetNs);
+    CHECK(parse_inflight_ns_str("100") == 100u);
+    CHECK(parse_inflight_ns_str("10000") == 10000u);
+    CHECK(parse_inflight_ns_str("10001") == kMaxWfetNs);
+    // whitespace around the number is accepted, anything else after it is not
+    CHECK(parse_inflight_ns_str(" 2000") == 2000u);
+    CHECK(parse_inflight_ns_str("2000 ") == 2000u);
+    CHECK(parse_inflight_ns_str("\t2000\n") == 2000u);
+    CHECK(parse_inflight_ns_str("   ") == 0u);
+    CHECK(parse_inflight_ns_str("2000ns") == 0u);
+    CHECK(parse_inflight_ns_str("2000 5") == 0u);
+    CHECK(parse_inflight_ns_str("2e3") == 0u);
+    CHECK(parse_inflight_ns_str("0x7d0") == 0u);
+    CHECK(parse_inflight_ns_str("+2000") == 2000u);
+    // a value that overflows the integer parse is malformed, so the feature stays off
+    CHECK(parse_inflight_ns_str("99999999999999999999999999") == 0u);
+    CHECK(parse_inflight_ns_str("-99999999999999999999999999") == 0u);
+
+    // In-flight poll plan: off keeps the spin and leaves the counter alone
+    {
+        uint32_t idle = 0u;
+        for (int i = 0; i < 100; ++i) {
+            const InflightPlan p = plan_inflight_poll(idle, 0ull, 1000ull, 2000ull);
+            CHECK(p.step == InflightStep::kSpin && p.nap_ticks == 0ull);
+        }
+        CHECK(idle == 0u);
+        CHECK(!inflight_nap_due(1000u, 0ull));
+        // off never times out here either: the loop's own deadline check stays in charge
+        CHECK(plan_inflight_poll(idle, 0ull, 5000ull, 2000ull).step == InflightStep::kSpin);
+    }
+    // On: exactly kInflightSpinPolls spins first, then naps with the configured cap
+    {
+        uint32_t idle = 0u;
+        const uint64_t q = 48ull, elapsed = 1000ull, budget = 1000000ull;
+        for (uint32_t i = 0; i < kInflightSpinPolls; ++i) {
+            CHECK(!inflight_nap_due(idle, q));
+            CHECK(plan_inflight_poll(idle, q, elapsed, budget).step == InflightStep::kSpin);
+        }
+        CHECK(idle == kInflightSpinPolls);
+        CHECK(inflight_nap_due(idle, q));
+        for (int i = 0; i < 10; ++i) {
+            const InflightPlan p = plan_inflight_poll(idle, q, elapsed, budget);
+            CHECK(p.step == InflightStep::kNap && p.nap_ticks == q);
+        }
+        CHECK(idle == kInflightSpinPolls); // naps do not grow the counter
+        // Progress (also a reaped send completion) sets the count to 0: the full burst of 32 spins comes
+        // first again, not 31.
+        idle = 0u;
+        uint32_t spins = 0u;
+        while (plan_inflight_poll(idle, q, elapsed, budget).step == InflightStep::kSpin) ++spins;
+        CHECK(spins == kInflightSpinPolls);
+    }
+    // On: the budget is checked before every nap and caps the request
+    {
+        uint32_t idle = kInflightSpinPolls;
+        const uint64_t q = 48ull, budget = 10000ull;
+        InflightPlan p = plan_inflight_poll(idle, q, budget - 49ull, budget);
+        CHECK(p.step == InflightStep::kNap && p.nap_ticks == q);
+        p = plan_inflight_poll(idle, q, budget - 48ull, budget);
+        CHECK(p.step == InflightStep::kNap && p.nap_ticks == 48ull);
+        p = plan_inflight_poll(idle, q, budget - 47ull, budget);
+        CHECK(p.step == InflightStep::kNap && p.nap_ticks == 47ull);
+        p = plan_inflight_poll(idle, q, budget - 1ull, budget);
+        CHECK(p.step == InflightStep::kNap && p.nap_ticks == 1ull);
+        p = plan_inflight_poll(idle, q, budget, budget);
+        CHECK(p.step == InflightStep::kTimeout && p.nap_ticks == 0ull);
+        p = plan_inflight_poll(idle, q, budget + 12345ull, budget);
+        CHECK(p.step == InflightStep::kTimeout && p.nap_ticks == 0ull);
+        // No usable counter (timeout_ticks 0): never a timeout from the plan, the cap is the plain request
+        p = plan_inflight_poll(idle, q, 0ull, 0ull);
+        CHECK(p.step == InflightStep::kNap && p.nap_ticks == q);
+        p = plan_inflight_poll(idle, q, 999999ull, 0ull);
+        CHECK(p.step == InflightStep::kNap && p.nap_ticks == q);
+        // During the spin burst a used-up budget is left to the loop's own check
+        idle = 0u;
+        CHECK(plan_inflight_poll(idle, q, budget + 1ull, budget).step == InflightStep::kSpin);
+        // Elapsed time is `now - start` on an unsigned counter, so a counter that wraps between the
+        // start of the operation and now still gives the right budget.
+        idle = kInflightSpinPolls;
+        const uint64_t start = std::numeric_limits<uint64_t>::max() - 100ull;
+        uint64_t now = start + 150ull; // wrapped: now == 49
+        CHECK(now < start);
+        p = plan_inflight_poll(idle, q, now - start, 1000ull);
+        CHECK(p.step == InflightStep::kNap && p.nap_ticks == q);
+        now = start + 1000ull;
+        CHECK(plan_inflight_poll(idle, q, now - start, 1000ull).step == InflightStep::kTimeout);
+        // A 10 s budget at the widest nap: two budget checks are one nap apart, not 4096 of them
+        const uint64_t frq = 1000000000ull, wide = ns_to_cntvct_ticks(kMaxWfetNs, frq);
+        uint64_t t = 0ull, worst = 0ull; const uint64_t budget10 = 10ull * frq;
+        for (;;) {
+            p = plan_inflight_poll(idle, wide, t, budget10);
+            if (p.step == InflightStep::kTimeout) break;
+            CHECK(p.step == InflightStep::kNap && p.nap_ticks <= wide && t + p.nap_ticks <= budget10);
+            if (p.nap_ticks > worst) worst = p.nap_ticks;
+            t += p.nap_ticks;
+        }
+        CHECK(t == budget10);   // never past the budget
+        CHECK(worst == wide);   // 10 us between checks at most
+    }
+    // Test override: 0 leaves the environment in charge
+    CHECK(inflight_ticks_test_override().load() == 0ull);
+
     // Overflow-safe saturating tick math
     CHECK(ns_to_cntvct_ticks(0ull, 1000000000ull) == 0ull);
     CHECK(ns_to_cntvct_ticks(2000ull, 0ull) == 0ull);
@@ -228,6 +342,7 @@ void test_arm64_wfet_parsers_and_math() {
         CHECK(!enabled(kBitCtrl));
         CHECK(!enabled(kBitEngram));
         CHECK(wfet_ticks() == 0ull);
+        CHECK(inflight_ticks() == 0ull);
     }
 
     // Null-pointer and direct wait safety (works on both FEAT_WFxT and fallback hosts)
