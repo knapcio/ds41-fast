@@ -17,6 +17,7 @@ Offline verification, benchmarking, calibration, and training utilities for `ds4
 | `tools/golden_teacher_1214.py` | Single-Spark out-of-core PyTorch 40-layer reference forward pass (`golden-forward`) and router `U(M)` profiler (`profile-routing`) against the official checkpoint (`capture-traces` additionally requires an external `train/eagle3/extract_teacher_traces.py` module). |
 | `tools/make_encoding_golden.py` | Generates `front/testdata/encoding1214_golden.jsonl` from the official DeepSeek-V4.1 checkpoint encoder and tokenizer. |
 | `tools/scan_sm121_binary.py` | Build-time guard verifying `sm_121` cubin/PTX loadability and reviewed SASS memory-op manifests with `cuobjdump`. |
+| `tools/spinwfe/` | Opt-in `LD_PRELOAD` shim for ARM64 `FEAT_WFxT` hosts that lets the two sparknet polling threads wait in `WFET` instead of spinning, with a stand-in test that needs no engine. See its [README](spinwfe/README.md). |
 | `tools/test_tools_offline.py` | Offline mock-server unit test suite for `bench_full_suite.py`, `bench_pd_retention.py`, `calibrate_dspark_proposal.py` and `check_prefix_parity.py`. |
 | `tools/train_dspark_conf_and_markov.py` | Trains, evaluates, and exports lossless DSpark confidence-head and Markov drafter weights. |
 | `tools/train_res16_adapter.py` | Trains, evaluates, and exports frozen-DSpark residual logit calibrators (`DS41R16A` / `DS41R16B`) from traces. |
