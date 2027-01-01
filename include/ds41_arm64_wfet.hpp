@@ -15,6 +15,13 @@
 //   - Pure-spin hot-burst grace window (`DS41_HOST_WFET_SPIN_NS`, default
 //     500000 ns = 500 us) before parking proxy/RSAG/ctrl/engram loops so
 //     active-decode bursts stay in pure spin and WFET saves idle power.
+//   - In-flight ring operations (`DS41_HOST_WFET_INFLIGHT_NS`, default 0 =
+//     off, clamped to [100, 10000] ns; needs `kBitProxy`): while the ring
+//     proxy waits inside an operation for the GPU, a peer or a send
+//     completion, it asks for a WFET wait of at most that long per poll after
+//     a short burst of empty polls, instead of yielding flat out until the
+//     operation ends. WFET is an architectural hint: the value is a requested
+//     cap, the core may return earlier or a little later.
 //   - Conservative default opt-in mask (`DS41_HOST_WFET_MASK`, default 1 =
 //     `kBitProxy` only); set `DS41_HOST_WFET_MASK=7` to include ctrl/engram.
 //   - Monitored waits arm the core's exclusive monitor with `LDAXR` after
@@ -66,6 +73,9 @@ inline constexpr uint32_t kDefaultMask = kBitProxy; // Conservative opt-in defau
 inline constexpr uint32_t kDefaultWfetNs = 2000u;    // 2 us default per WFET park/nap
 inline constexpr uint32_t kMinWfetNs     = 100u;     // 100 ns floor
 inline constexpr uint32_t kMaxWfetNs     = 10000u;   // 10 us cap (crisp shutdown/cancel/reap)
+
+inline constexpr uint32_t kDefaultInflightNs    = 0u;  // in-flight naps off unless asked for
+inline constexpr uint32_t kInflightSpinPolls    = 32u; // empty polls of an in-flight op before the first nap
 
 inline constexpr uint32_t kDefaultSpinNs = 500000u;  // 500 us pure-spin burst grace
 inline constexpr uint32_t kMaxSpinNs     = 1000000u; // 1 ms cap
@@ -131,6 +141,12 @@ inline uint32_t parse_wfet_ns_str(const char* v) noexcept {
 
 inline uint32_t parse_spin_ns_str(const char* v) noexcept {
     return parse_clamped_u32_str(v, 0u, kMaxSpinNs, kDefaultSpinNs);
+}
+
+// 0, empty, negative or malformed = off; anything else is clamped like DS41_HOST_WFET_NS.
+inline uint32_t parse_inflight_ns_str(const char* v) noexcept {
+    const uint32_t ns = parse_clamped_u32_str(v, 0u, kMaxWfetNs, kDefaultInflightNs);
+    return (ns != 0u && ns < kMinWfetNs) ? kMinWfetNs : ns;
 }
 
 inline const char* first_nonempty_env(const char* primary, const char* fallback) noexcept {
@@ -228,6 +244,8 @@ struct RuntimeConfig {
     uint32_t spin_ns     = kDefaultSpinNs;
     uint64_t wfet_ticks  = 0ull;
     uint64_t spin_ticks  = 0ull;
+    uint32_t inflight_ns    = kDefaultInflightNs;
+    uint64_t inflight_ticks = 0ull; // 0 = in-flight ring waits keep spinning
 };
 
 inline const RuntimeConfig& config() noexcept {
@@ -254,14 +272,19 @@ inline const RuntimeConfig& config() noexcept {
         if (c.wfet_ticks == 0ull) return c;
 
         c.active_mask = req_mask;
+        if ((c.active_mask & kBitProxy) != 0u) {
+            c.inflight_ns    = parse_inflight_ns_str(std::getenv("DS41_HOST_WFET_INFLIGHT_NS"));
+            c.inflight_ticks = ns_to_ticks(c.inflight_ns);
+        }
         std::fprintf(stderr,
-            "[ds41_wfet] ARM64 FEAT_WFxT enabled (mask=0x%x:%s%s%s wfet_ns=%u spin_ns=%u cntfrq=%llu Hz)\n",
+            "[ds41_wfet] ARM64 FEAT_WFxT enabled (mask=0x%x:%s%s%s wfet_ns=%u spin_ns=%u inflight_ns=%u cntfrq=%llu Hz)\n",
             c.active_mask,
             (c.active_mask & kBitProxy)  ? " proxy"  : "",
             (c.active_mask & kBitCtrl)   ? " ctrl"   : "",
             (c.active_mask & kBitEngram) ? " engram" : "",
             c.wfet_ns,
             c.spin_ns,
+            c.inflight_ns,
             static_cast<unsigned long long>(cached_cntfrq()));
         return c;
     }();
@@ -286,6 +309,68 @@ inline uint64_t wfet_ticks() noexcept {
 
 inline uint64_t spin_ticks() noexcept {
     return config().spin_ticks;
+}
+
+// Host tests only: a non-zero value replaces the configured in-flight wait, so the in-flight path can be driven
+// on any CPU (without FEAT_WFxT the wait itself is the pause fallback). 0 = use the environment.
+inline std::atomic<uint64_t>& inflight_ticks_test_override() noexcept {
+    static std::atomic<uint64_t> v{0ull};
+    return v;
+}
+
+inline uint64_t inflight_ticks() noexcept {
+    const uint64_t forced = inflight_ticks_test_override().load(std::memory_order_relaxed);
+    return forced != 0ull ? forced : config().inflight_ticks;
+}
+
+// What one poll without progress of an in-flight ring operation does next.
+enum class InflightStep : uint8_t { kSpin = 0u, kNap = 1u, kTimeout = 2u };
+
+struct InflightPlan {
+    InflightStep step      = InflightStep::kSpin;
+    uint64_t     nap_ticks = 0ull; // kNap only: requested cap, never longer than the budget that is left
+};
+
+// Pure decision, no clock read and no wait, so that host tests can drive it.
+//   - `idle_polls` counts the polls without progress since the last progress. The caller sets it to 0 on any
+//     progress, and a reaped send completion counts as progress.
+//   - `inflight_ticks` 0 (the default): always kSpin, `idle_polls` untouched.
+//   - The budget is given as elapsed ticks since the operation started (`now - start`, which is
+//     wrap-safe on an unsigned counter) against the operation timeout in ticks, both from ONE
+//     snapshot of the timeout.
+//   - The first kInflightSpinPolls polls spin. After that: kTimeout once `elapsed_ticks` has reached
+//     `timeout_ticks` (looked at before every nap), else kNap with a requested cap of
+//     min(inflight_ticks, timeout_ticks - elapsed_ticks).
+//   - `timeout_ticks` 0 means there is no usable counter (a host without CNTVCT_EL0, reachable only
+//     through the host-test override): no tick budget is applied, the plan never reports kTimeout and
+//     the loop's steady-clock check alone ends the operation.
+inline InflightPlan plan_inflight_poll(
+    uint32_t& idle_polls, uint64_t inflight_ticks, uint64_t elapsed_ticks, uint64_t timeout_ticks
+) noexcept {
+    InflightPlan p{};
+    if (inflight_ticks == 0ull) return p;
+    if (idle_polls < kInflightSpinPolls) {
+        ++idle_polls;
+        return p;
+    }
+    if (timeout_ticks == 0ull) {
+        p.step      = InflightStep::kNap;
+        p.nap_ticks = inflight_ticks;
+        return p;
+    }
+    if (elapsed_ticks >= timeout_ticks) {
+        p.step = InflightStep::kTimeout;
+        return p;
+    }
+    const uint64_t left = timeout_ticks - elapsed_ticks;
+    p.step      = InflightStep::kNap;
+    p.nap_ticks = (left < inflight_ticks) ? left : inflight_ticks;
+    return p;
+}
+
+// True when the next poll without progress would nap: the caller polls the send CQ first.
+inline bool inflight_nap_due(uint32_t idle_polls, uint64_t inflight_ticks) noexcept {
+    return inflight_ticks != 0ull && idle_polls >= kInflightSpinPolls;
 }
 
 namespace detail {

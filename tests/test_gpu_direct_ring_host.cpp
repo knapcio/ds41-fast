@@ -5489,6 +5489,221 @@ static void test_link_guard_op_timeout_and_send_credit_backoff() {
                 static_cast<double>(total_sleep_ns) * 1e-9);
 }
 
+// ============================================================================
+// DS41_HOST_WFET_INFLIGHT_NS: naps inside in-flight Wormhole ops against the mocked send CQ
+//   - held send CQEs: the proxy naps, a reaped completion resets the idle count, results stay exact
+//   - off (the default): no nap and no reset is ever counted
+//   - GPU waves never signalled: the op ends in kRingStatusTimeout within the op timeout
+// The test override drives the path on any CPU; without FEAT_WFxT the nap is the pause fallback.
+// ============================================================================
+static void test_inflight_wfet_reap_reset_and_timeout() {
+    constexpr size_t kTxCap  = 12u * 1024u * 1024u;
+    constexpr size_t kRxCap  = 6u * 1024u * 1024u;
+    constexpr size_t kAuxCap = 2u * 1024u * 1024u;
+    constexpr int    kH      = kRingWormholeHiddenSize;
+    constexpr int    kWCols  = kRingWormholeWaveCols;
+    constexpr int    kQCols  = kRingWormholeSubQuarterCols;
+    constexpr int    kM      = 24;
+
+    struct Cluster {
+        InProcessDirectMrFabric mr_fabric;
+        std::array<GpuDirectRingAllocator, 4> allocs;
+        std::array<std::array<std::unique_ptr<MockDirectMrLink>, 3>, 4> links;
+        std::array<RdmaDirect4MeshT<MockDirectMrLink>, 4> meshes;
+        std::array<GpuDirectRingProxy, 4> proxies;
+    };
+    auto start_cluster = [&](Cluster& cl, uint32_t op_timeout_ms) {
+        for (int r = 0; r < 4; ++r) {
+            GpuDirectRingSlabConfig scfg{};
+            scfg.rank           = r;
+            scfg.world_size     = 4;
+            scfg.slot_tx_bytes  = kTxCap;
+            scfg.slot_rx_bytes  = kRxCap;
+            scfg.slot_aux_bytes = kAuxCap;
+            CHECK(cl.allocs[r].allocate_ring_slab(scfg), "inflight slab alloc failed rank=%d", r);
+            cl.mr_fabric.attach_rank(r, static_cast<uint8_t*>(cl.allocs[r].slab_host_ptr()), cl.allocs[r].slab_bytes());
+        }
+        for (int r = 0; r < 4; ++r) {
+            for (int k = 0; k < 3; ++k) {
+                cl.links[r][k] = std::make_unique<MockDirectMrLink>(cl.mr_fabric, r, ring_peer_rank(r, k), kTxCap);
+            }
+            CHECK(cl.meshes[r].init(r, cl.links[r][0].get(), cl.links[r][1].get(), cl.links[r][2].get()),
+                  "inflight mesh init failed rank=%d", r);
+            GpuDirectRingProxyConfig pcfg{};
+            pcfg.rank             = r;
+            pcfg.world_size       = 4;
+            pcfg.rsbal_enabled    = true;
+            pcfg.enable_direct_mr = true;
+            pcfg.op_timeout_ms    = op_timeout_ms;
+            CHECK(cl.proxies[r].start(cl.allocs[r].control_host(), &cl.meshes[r], pcfg),
+                  "inflight proxy start failed rank=%d", r);
+            CHECK(cl.proxies[r].direct_mr_active(), "inflight direct_mr should be active rank=%d", r);
+        }
+    };
+    // One High-M Wormhole op on all four ranks, checked bit for bit.
+    auto run_high_m = [&](Cluster& cl, uint64_t seed) {
+        std::array<uint64_t, 4> seqs{};
+        std::array<std::vector<float>, 4> host_in;
+        for (int r = 0; r < 4; ++r) {
+            host_in[r].resize(static_cast<size_t>(kM) * kH);
+            for (size_t i = 0; i < host_in[r].size(); ++i) host_in[r][i] = deterministic_f32(seed, r, i);
+            CHECK(ring_host_wormhole_begin_op(
+                      cl.allocs[r].control_host(), GpuDirectRingOp::WORMHOLE_HIGH_M_RS_F32_AG_BF16,
+                      static_cast<uint32_t>(kM), kRingFlagDefault, &seqs[r]),
+                  "inflight begin_op failed rank=%d", r);
+        }
+        for (int w = 0; w < 4; ++w) {
+            for (int r = 0; r < 4; ++r) {
+                auto* ctrl = cl.allocs[r].control_host();
+                auto& slot = ctrl->slots[ring_slot_index(seqs[r], ctrl->initial_seq)];
+                auto* tx   = reinterpret_cast<float*>(slot.tx_buf);
+                for (int q = 0; q < 4; ++q) {
+                    float* dst_q = tx + static_cast<size_t>(w * 4 + q) * static_cast<size_t>(kM) * kQCols;
+                    for (int m = 0; m < kM; ++m) {
+                        std::memcpy(dst_q + static_cast<size_t>(m) * kQCols,
+                                    host_in[r].data() + static_cast<size_t>(m) * kH +
+                                        static_cast<size_t>(w) * kWCols + static_cast<size_t>(q) * kQCols,
+                                    static_cast<size_t>(kQCols) * sizeof(float));
+                    }
+                }
+                ring_host_wormhole_signal_wave(ctrl, seqs[r], w);
+            }
+        }
+        const size_t subq_bf16_b = static_cast<size_t>(kM) * kQCols * sizeof(uint16_t);
+        for (int r = 0; r < 4; ++r) {
+            auto* ctrl = cl.allocs[r].control_host();
+            CHECK(ring_host_wormhole_wait_waves(ctrl, seqs[r]), "inflight wait_waves failed rank=%d", r);
+            const auto& slot = ctrl->slots[ring_slot_index(seqs[r], ctrl->initial_seq)];
+            for (int w = 0; w < 4; ++w) {
+                for (int q = 0; q < 4; ++q) {
+                    const uint8_t* base = (q == r) ? static_cast<const uint8_t*>(slot.aux_buf)
+                                                   : static_cast<const uint8_t*>(slot.rx_buf[ring_peer_index(r, q)]);
+                    const auto* src_bf16 = reinterpret_cast<const uint16_t*>(base + static_cast<size_t>(w) * subq_bf16_b);
+                    for (int m = 0; m < kM; ++m) {
+                        for (int c = 0; c < kQCols; ++c) {
+                            const size_t qi = static_cast<size_t>(m) * kQCols + static_cast<size_t>(c);
+                            const size_t gi = static_cast<size_t>(m) * kH + static_cast<size_t>(w) * kWCols +
+                                              static_cast<size_t>(q) * kQCols + static_cast<size_t>(c);
+                            const float ref = ref_sum4_f32(host_in[0][gi], host_in[1][gi], host_in[2][gi], host_in[3][gi]);
+                            CHECK(src_bf16[qi] == float_to_bf16_rn(ref),
+                                  "inflight high-M BF16 bit diff rank=%d w=%d q=%d m=%d c=%d", r, w, q, m, c);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    auto& forced = ds41::arm64_wfet::inflight_ticks_test_override();
+    const uint64_t forced_before = forced.load(std::memory_order_relaxed);
+    constexpr int kOps = 24;
+
+    // 1. Off (the default): send CQEs are held back just the same, and no nap or reset is counted.
+    const bool env_on = ds41::arm64_wfet::config().inflight_ticks != 0ull; // someone ran the test with the setting exported
+    if (!env_on) {
+        forced.store(0ull, std::memory_order_relaxed);
+        auto cl = std::make_unique<Cluster>();
+        start_cluster(*cl, kGpuDirectRingDefaultOpTimeoutMs);
+        cl->mr_fabric.set_delay_cqes(true);
+        std::atomic<bool> stop{false};
+        std::thread releaser([&]() {
+            while (!stop.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                cl->mr_fabric.release_delayed_cqes();
+            }
+            cl->mr_fabric.release_delayed_cqes();
+        });
+        for (int i = 0; i < kOps; ++i) run_high_m(*cl, 771000ull + static_cast<uint64_t>(i));
+        for (int r = 0; r < 4; ++r) CHECK(cl->proxies[r].wait_direct_sends_drained(), "inflight off: sends did not drain rank=%d", r);
+        stop.store(true, std::memory_order_release);
+        releaser.join();
+        cl->mr_fabric.set_delay_cqes(false);
+        cl->mr_fabric.release_delayed_cqes();
+        for (int r = 0; r < 4; ++r) {
+            const GpuDirectRingProxyStats st = cl->proxies[r].stats();
+            CHECK(st.inflight_naps == 0u && st.inflight_reap_resets == 0u,
+                  "inflight off must not nap or reset rank=%d naps=%llu resets=%llu", r,
+                  static_cast<unsigned long long>(st.inflight_naps),
+                  static_cast<unsigned long long>(st.inflight_reap_resets));
+            CHECK(st.wormhole_high_m_ops == static_cast<uint64_t>(kOps), "inflight off op count rank=%d", r);
+            CHECK(st.fault_count == 0u, "inflight off fault rank=%d", r);
+        }
+        for (int r = 0; r < 4; ++r) cl->proxies[r].stop();
+    }
+
+    // 2. On, send CQEs held back and released every 200 us: the proxy naps while it waits, every reaped
+    //    completion resets the idle count, all sends are reaped and every result is bit-exact.
+    uint64_t naps_total = 0u, resets_total = 0u;
+    {
+        forced.store(2000ull, std::memory_order_relaxed);
+        auto cl = std::make_unique<Cluster>();
+        start_cluster(*cl, kGpuDirectRingDefaultOpTimeoutMs);
+        cl->mr_fabric.set_delay_cqes(true);
+        std::atomic<bool> stop{false};
+        std::thread releaser([&]() {
+            while (!stop.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                cl->mr_fabric.release_delayed_cqes();
+            }
+            cl->mr_fabric.release_delayed_cqes();
+        });
+        for (int i = 0; i < kOps; ++i) run_high_m(*cl, 772000ull + static_cast<uint64_t>(i));
+        for (int r = 0; r < 4; ++r) CHECK(cl->proxies[r].wait_direct_sends_drained(), "inflight on: sends did not drain rank=%d", r);
+        stop.store(true, std::memory_order_release);
+        releaser.join();
+        cl->mr_fabric.set_delay_cqes(false);
+        cl->mr_fabric.release_delayed_cqes();
+        for (int r = 0; r < 4; ++r) {
+            const GpuDirectRingProxyStats st = cl->proxies[r].stats();
+            CHECK(st.inflight_naps > 0u, "inflight on: expected naps while send CQEs are held rank=%d", r);
+            CHECK(st.inflight_reap_resets > 0u, "inflight on: expected reap resets rank=%d", r);
+            CHECK(st.inflight_reap_resets <= st.direct_cqes_reaped,
+                  "inflight on: more resets than reaped completions rank=%d", r);
+            CHECK(st.direct_sends_posted > 0u && st.direct_sends_posted == st.direct_cqes_reaped,
+                  "inflight on: posted %llu != reaped %llu rank=%d",
+                  static_cast<unsigned long long>(st.direct_sends_posted),
+                  static_cast<unsigned long long>(st.direct_cqes_reaped), r);
+            CHECK(st.wormhole_high_m_ops == static_cast<uint64_t>(kOps), "inflight on op count rank=%d", r);
+            CHECK(st.fault_count == 0u, "inflight on fault rank=%d", r);
+            naps_total += st.inflight_naps;
+            resets_total += st.inflight_reap_resets;
+        }
+        for (int r = 0; r < 4; ++r) cl->proxies[r].stop();
+    }
+
+    // 3. On, GPU waves never signalled: nothing makes progress, the proxy naps, and the op ends in
+    //    kRingStatusTimeout within the op timeout (not a multiple of it, and not early).
+    double timeout_ms_seen = 0.0;
+    {
+        forced.store(2000ull, std::memory_order_relaxed);
+        constexpr uint32_t kTimeoutMs = 200u;
+        auto cl = std::make_unique<Cluster>();
+        start_cluster(*cl, kTimeoutMs);
+        std::array<uint64_t, 4> seqs{};
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < 4; ++r) {
+            CHECK(ring_host_wormhole_begin_op(
+                      cl->allocs[r].control_host(), GpuDirectRingOp::WORMHOLE_HIGH_M_RS_F32_AG_BF16,
+                      static_cast<uint32_t>(kM), kRingFlagDefault, &seqs[r]),
+                  "inflight timeout begin_op failed rank=%d", r);
+        }
+        auto* ctrl0 = cl->allocs[0].control_host();
+        const auto dl = t0 + std::chrono::milliseconds(3000);
+        while (ring_host_load_acquire_u32(&ctrl0->fault) == 0u && std::chrono::steady_clock::now() < dl) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        timeout_ms_seen = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const uint32_t fault0 = ring_host_load_acquire_u32(&ctrl0->fault);
+        CHECK(fault0 == kRingStatusTimeout, "inflight: expected kRingStatusTimeout (5), got %u", fault0);
+        CHECK(timeout_ms_seen >= static_cast<double>(kTimeoutMs) - 20.0 && timeout_ms_seen < 1500.0,
+              "inflight: timeout after %.1f ms with a %u ms op timeout", timeout_ms_seen, kTimeoutMs);
+        CHECK(cl->proxies[0].stats().inflight_naps > 0u, "inflight: expected naps before the timeout");
+        for (int r = 0; r < 4; ++r) cl->proxies[r].stop();
+    }
+    forced.store(forced_before, std::memory_order_relaxed);
+    std::printf("[PASS] test_inflight_wfet_reap_reset_and_timeout (%d High-M ops x off/on with held send CQEs, %llu naps, %llu reap resets, 0 bit diffs; no-GPU-wave timeout after %.0f ms of 200)\n",
+                kOps, static_cast<unsigned long long>(naps_total), static_cast<unsigned long long>(resets_total), timeout_ms_seen);
+}
+
 int main() {
     std::printf("=== ds41-fast Pass 6-Ring: GPU-Polled 1-Hop Direct-4 RoCE Ring Host Tests ===\n");
     test_allocator_and_layout();
@@ -5516,6 +5731,7 @@ int main() {
     test_first_fault_code_preserved();
     test_overflow_safe_transfer_bounds_and_sched_fifo_guard();
     test_link_guard_op_timeout_and_send_credit_backoff();
+    test_inflight_wfet_reap_reset_and_timeout();
     flush_tl_checks();
     std::printf("ALL GPU DIRECT-4 RING HOST TESTS PASSED (%llu checks, 0 failures, 0 BIT DIFFERENCES)!\n",
                 static_cast<unsigned long long>(g_checks.load(std::memory_order_relaxed)));

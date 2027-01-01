@@ -527,6 +527,8 @@ std::vector<Row> table() {
         {"DS41_PF_SCRATCH", "1", kOn, [] { return b(ds41::scratch_arena::env_pf_scratch()); }},
         {"DS41_SCRATCH_FIT", "1", kOn, [] { return b(ds41::scratch_arena::env_scratch_fit()); }},
         {"DS41_HOST_WFET", "0", kOptIn, [] { return b(ds41::arm64_wfet::parse_enable_str(std::getenv("DS41_HOST_WFET"))); }},
+        {"DS41_HOST_WFET_INFLIGHT_NS", "0", kOptIn,
+         [] { return n(ds41::arm64_wfet::parse_inflight_ns_str(std::getenv("DS41_HOST_WFET_INFLIGHT_NS"))); }},
 
         // Test, debug and profiling switches
         {"DS41_TEST_FAULT_SEED", "0", kTest, {}, "src/engine/12_step_tp4.cuh", "inject = inject_env != nullptr && inject_env[0] != '\\0'"},
