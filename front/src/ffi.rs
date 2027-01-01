@@ -382,6 +382,7 @@ type FnMetrics = unsafe extern "C" fn(*const c_void, *mut Ds41Metrics) -> i32;
 type FnPrefixInfo = unsafe extern "C" fn(*const c_void, u64, *mut Ds41PrefixInfo) -> i32;
 type FnSetStreamSlack = unsafe extern "C" fn(*mut c_void, i64) -> i32;
 type FnPrefixStats = unsafe extern "C" fn(*const c_void, *mut Ds41PrefixStats) -> i32;
+type FnRequestTiming = unsafe extern "C" fn(*const c_void, u64, *mut Ds41ReqTiming) -> i32;
 type FnIdleTick = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
 type FnBuildVerifyMasks = unsafe extern "C" fn(
     *mut c_void,
@@ -525,9 +526,19 @@ pub struct Ds41PrefixStats {
     pub gate_cold_final_chunk: u64,
 }
 
+/// `ds41_req_timing_t`: admission -> first prompt read timing (optional symbol).
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub struct Ds41ReqTiming {
+    pub read_started: u8,
+    pub admitted_to_read_us: u64,
+    pub reserved: u64,
+}
+
 const _: () = {
     assert!(std::mem::size_of::<Ds41PrefixInfo>() == 16);
     assert!(std::mem::size_of::<Ds41PrefixStats>() == 112);
+    assert!(std::mem::size_of::<Ds41ReqTiming>() == 24);
 };
 
 #[derive(Clone, Debug)]
@@ -618,6 +629,7 @@ pub struct LoadedEngine {
     // Optional (resolved with dlsym, absent in older libraries).
     fn_prefix_info: Option<FnPrefixInfo>,
     fn_prefix_stats: Option<FnPrefixStats>,
+    fn_request_timing: Option<FnRequestTiming>,
     fn_submit_images: Option<FnSubmitImages>,
     fn_submit_images_ex: Option<FnSubmitImagesEx>,
     fn_vision_begin: Option<FnVisionBegin>,
@@ -745,6 +757,8 @@ impl LoadedEngine {
                 sym("ds41_engine_prefix_info").ok().map(|p| std::mem::transmute::<*mut c_void, FnPrefixInfo>(p));
             let fn_prefix_stats: Option<FnPrefixStats> =
                 sym("ds41_engine_prefix_stats").ok().map(|p| std::mem::transmute::<*mut c_void, FnPrefixStats>(p));
+            let fn_request_timing: Option<FnRequestTiming> =
+                sym("ds41_engine_request_timing").ok().map(|p| std::mem::transmute::<*mut c_void, FnRequestTiming>(p));
             let fn_submit_images: Option<FnSubmitImages> =
                 sym("ds41_engine_submit_images").ok().map(|p| std::mem::transmute::<*mut c_void, FnSubmitImages>(p));
             let fn_submit_images_ex: Option<FnSubmitImagesEx> =
@@ -849,6 +863,7 @@ impl LoadedEngine {
                 fn_metrics,
                 fn_prefix_info,
                 fn_prefix_stats,
+                fn_request_timing,
                 fn_submit_images,
                 fn_submit_images_ex,
                 fn_vision_begin,
@@ -1316,6 +1331,14 @@ impl LoadedEngine {
         let mut st = Ds41PrefixStats::default();
         let rc = unsafe { f(self.eng, &mut st) };
         (rc == DS41_OK).then_some(st)
+    }
+
+    /// Admission -> first prompt read timing (optional engine symbol).
+    pub fn request_timing(&self, req_id: u64) -> Option<Ds41ReqTiming> {
+        let f = self.fn_request_timing?;
+        let mut timing = Ds41ReqTiming::default();
+        let rc = unsafe { f(self.eng, req_id, &mut timing) };
+        (rc == DS41_OK).then_some(timing)
     }
 
     /// Background work of an idle rank 0 (DS41_NVME_KV / DS41_KV_VMM). Returns the delay until

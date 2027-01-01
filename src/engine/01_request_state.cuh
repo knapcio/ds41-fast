@@ -109,6 +109,10 @@ struct ActiveReq {
     // Never parks its slot and serves nobody else: it may have read a page of a request with a numerical fault. In
     // validation builds also a deliberately wrong (negative-control) resume.
     bool resume_no_park = false;
+    // Per-request phase timing for the optional ds41_engine_request_timing symbol:
+    // admission and the moment the engine began reading the prompt (or sampling an exact hit).
+    std::chrono::steady_clock::time_point admitted_tp{};
+    std::chrono::steady_clock::time_point read_start_tp{};
     // DS41_PREFIX_CANCEL_PARK: lengths of the copied checkpoint snapshots that were still valid
     // right after a checkpoint adoption (0 = none). A cancel may re-park exactly these.
     int32_t adopted_ckpt_len[2] = {0, 0};

@@ -882,6 +882,11 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
                     engine->tp4_runtime.logits_buf_rows(),
                     ds41::runtime::kDecodeGraphMaxM);
                 if (B <= 0) return DS41_ERR_INTERNAL;
+                for (int j = 0; j < B; ++j) {
+                    const uint64_t hit_id = hit_ids[static_cast<size_t>(off + j)];
+                    auto it = engine->reqs.find(hit_id);
+                    if (it != engine->reqs.end()) mark_req_read_started(engine, hit_id, it->second);
+                }
                 if (engine->cluster.is_active()) {
                     if (!engine->cluster.broadcast_sample_from_hidden_batch(
                             hit_slots.data() + off, hit_positions.data() + off, hit_sps.data() + off, B)) {
@@ -907,7 +912,8 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
             try {
                 for (int i = 0; i < total_hits; ++i) {
                     engine->step_committed_mutation = true;
-                    auto it = engine->reqs.find(hit_ids[static_cast<size_t>(i)]);
+                    const uint64_t hit_id = hit_ids[static_cast<size_t>(i)];
+                    auto it = engine->reqs.find(hit_id);
                     if (it != engine->reqs.end()) {
                         it->second.exact_prefix_hit_pending_sample = false;
                         it->second.stepped = true;
@@ -933,6 +939,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
 
                 const int32_t last_prompt_pos = static_cast<int32_t>(r.prompt.size()) - 1;
                 const ds41::SampleParams sp{r.params.seed, r.params.temperature, r.params.top_p, r.params.top_k};
+                mark_req_read_started(engine, id, r);
                 if (engine->cluster.is_active()) {
                     if (!engine->cluster.broadcast_sample_from_hidden(r.slot_id, last_prompt_pos, sp)) {
                         return DS41_ERR_INTERNAL;
@@ -1636,6 +1643,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         slice.begin_pass();
         for (const auto& c : chunks) {
             auto& q = engine->reqs.at(c.request_id);
+            mark_req_read_started(engine, c.request_id, q);
             PrefillSliceRun::Part p{};
             p.request_id = c.request_id;
             p.rows = c.rows;
@@ -1736,6 +1744,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         if (!grp.is_batched) {
             const auto& sl = pf_plan[grp.start_idx];
             auto& r = engine->reqs.at(sl.request_id);
+            mark_req_read_started(engine, sl.request_id, r);
             const bool req_step_glp = r.glp_active;
             const uint32_t req_glp_fwd_flag =
                 (engine->tp4_runtime.glp_loaded_active() && !req_step_glp) ? kFwdFlagGlpDisable : 0u;
@@ -2569,6 +2578,7 @@ ds41_status_t step_locked_tp4(ds41_engine_t* engine, std::vector<ds41_step_token
         for (size_t k = 0u; k < grp.count; ++k) {
             const auto& sl = pf_plan[grp.start_idx + k];
             auto& r = engine->reqs.at(sl.request_id);
+            mark_req_read_started(engine, sl.request_id, r);
             const int chunk = std::min(sl.chunk_tokens, engine->max_prefill_chunk);
             if (chunk <= 0) continue;
             const int off = static_cast<int>(token_ids.size());

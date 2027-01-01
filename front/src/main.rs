@@ -2422,6 +2422,8 @@ struct PromptLogprobsJob {
     opts: ffi::Ds41SubmitOpts,
     want_next: bool,
     cancelled: Arc<AtomicBool>,
+    /// Set by the driver immediately before the engine call to split inbox queue time from prefill.
+    started_at: Arc<Mutex<Option<Instant>>>,
     reply: SyncSender<Result<ffi::PromptLogprobsOutput, i32>>,
 }
 
@@ -2824,6 +2826,8 @@ struct FrontendMetricsSnapshot {
     completed_cancelled: u64,
     completed_error: u64,
     ttft: LatencyHistogramSnapshot,
+    queue: LatencyHistogramSnapshot,
+    prefill: LatencyHistogramSnapshot,
     duration: LatencyHistogramSnapshot,
     memory: memory_observer::MemoryObservation,
 }
@@ -2887,9 +2891,17 @@ impl FrontendMetrics {
         state.prompt_tokens_total = state.prompt_tokens_total.saturating_add(prompt_tokens);
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn record_ttft(&self, d: Duration) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.ttft.observe(d);
+    }
+
+    fn record_ttft_phases(&self, ttft: Duration, queue: Duration, prefill: Duration) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.ttft.observe(ttft);
+        state.queue.observe(queue);
+        state.prefill.observe(prefill);
     }
 
     fn record_completed(&self, outcome: RequestOutcome, d: Duration) {
@@ -2947,6 +2959,10 @@ struct EngineDriver {
     pace: Arc<pace::Hub>,
     waitlist: Arc<waitlist::Shared>,
     frontend_metrics: Arc<FrontendMetrics>,
+    /// Shared with the HTTP thread only for lock-free phase timing; `shutdown()` takes it
+    /// after the worker is joined so `ds41_engine_destroy()` runs even while a handler holds
+    /// this driver alive.
+    engine: Mutex<Option<Arc<ffi::LoadedEngine>>>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -3005,6 +3021,7 @@ impl EngineDriver {
         let ledger = pace::Ledger::new(Arc::clone(&pace));
         let waiting = waitlist::WaitList::new(limits);
         let waitlist = waiting.shared();
+        let engine_for_timing = Arc::clone(&engine);
         let handle = std::thread::Builder::new()
             .name("ds41-engine-driver".to_string())
             .spawn(move || {
@@ -3042,6 +3059,7 @@ impl EngineDriver {
             pace,
             waitlist,
             frontend_metrics: Arc::new(FrontendMetrics::default()),
+            engine: Mutex::new(Some(engine_for_timing)),
             worker: Mutex::new(Some(handle)),
         }
     }
@@ -3266,6 +3284,7 @@ impl EngineDriver {
                 return Err(err);
             }
         };
+        let admitted_at = Instant::now();
         self.frontend_metrics.record_admitted(prompt_len);
         Ok(StepRecv::Driver {
             driver: self,
@@ -3275,6 +3294,7 @@ impl EngineDriver {
             prefix,
             pacer,
             submitted_at,
+            admitted_at,
             ttft_recorded: false,
             outcome_recorded: false,
         })
@@ -3404,6 +3424,7 @@ impl EngineDriver {
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
+        let started_at = Arc::new(Mutex::new(None));
         {
             let queue = &self.inbox;
             let mut guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -3419,6 +3440,7 @@ impl EngineDriver {
                 opts,
                 want_next,
                 cancelled: Arc::clone(&cancelled),
+                started_at: Arc::clone(&started_at),
                 reply: reply_tx,
             });
             queue.pending.store(true, Ordering::Release);
@@ -3439,7 +3461,14 @@ impl EngineDriver {
                     let elapsed = submitted_at.elapsed();
                     self.frontend_metrics.record_admitted(prompt_len);
                     if out.next_token.is_some() {
-                        self.frontend_metrics.record_ttft(elapsed);
+                        let started = *started_at.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(started_at) = started {
+                            let wait = started_at.saturating_duration_since(submitted_at);
+                            let (queue, prefill) = split_ttft_phases(elapsed, wait, Duration::ZERO);
+                            self.frontend_metrics.record_ttft_phases(elapsed, queue, prefill);
+                        } else {
+                            self.frontend_metrics.record_ttft(elapsed);
+                        }
                     }
                     self.frontend_metrics
                         .record_completed(RequestOutcome::Ok, elapsed);
@@ -3498,6 +3527,13 @@ impl EngineDriver {
         self.waitlist.closed.store(true, Ordering::Release);
     }
 
+    /// Lock-free engine timing lookup; holds the slot mutex so shutdown cannot drop the last
+    /// Arc while this call is in flight, and returns None once shutdown has taken it.
+    fn request_timing(&self, req_id: u64) -> Option<ffi::Ds41ReqTiming> {
+        let engine = self.engine.lock().unwrap_or_else(|e| e.into_inner());
+        engine.as_ref()?.request_timing(req_id)
+    }
+
     fn shutdown(&self) {
         self.frontend_metrics.stop_memory_observer();
         {
@@ -3515,6 +3551,10 @@ impl EngineDriver {
                 let _ = handle.join();
             }
         }
+        // The worker is gone; drop the driver's engine reference now, not when the last HTTP
+        // handler lets go of this driver (which may outlive the shutdown grace window).
+        let engine = self.engine.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(engine);
     }
 }
 
@@ -3993,6 +4033,7 @@ fn driver_loop(
                 guard.scoring = Some(Arc::clone(&lp_job.cancelled));
             }
             lp_job.activity.start();
+            *lp_job.started_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             let res = engine.prompt_logprobs_ex_cancellable(
                 &lp_job.prompt_ids,
                 &lp_job.opts,
@@ -4391,6 +4432,7 @@ enum StepRecv<'a> {
         prefix: Option<ffi::Ds41PrefixInfo>,
         pacer: pace::Pacer,
         submitted_at: Instant,
+        admitted_at: Instant,
         ttft_recorded: bool,
         outcome_recorded: bool,
     },
@@ -4580,13 +4622,26 @@ impl StepRecv<'_> {
                 match self {
                     StepRecv::Driver {
                         driver,
+                        req_id,
                         submitted_at,
+                        admitted_at,
                         ttft_recorded,
                         ..
                     } => {
                         if !*ttft_recorded {
                             *ttft_recorded = true;
-                            driver.frontend_metrics.record_ttft(submitted_at.elapsed());
+                            let ttft = submitted_at.elapsed();
+                            match driver.request_timing(*req_id) {
+                                Some(t) if t.read_started != 0 => {
+                                    let pre_admission = admitted_at.saturating_duration_since(*submitted_at);
+                                    let engine_queue = Duration::from_micros(t.admitted_to_read_us);
+                                    let (queue, prefill) = split_ttft_phases(ttft, pre_admission, engine_queue);
+                                    driver.frontend_metrics.record_ttft_phases(ttft, queue, prefill);
+                                }
+                                // No engine timing (old library or evicted slot): record TTFT alone
+                                // rather than silently shifting engine queue wait into prefill.
+                                _ => driver.frontend_metrics.record_ttft(ttft),
+                            }
                         }
                     }
                     #[cfg(test)]
@@ -4853,6 +4908,7 @@ impl EngineBackend for EngineDriver {
                 return Err(rc);
             }
         };
+        let admitted_at = Instant::now();
         self.frontend_metrics.record_admitted(prompt_len);
         Ok(StepRecv::Driver {
             driver: self,
@@ -4862,6 +4918,7 @@ impl EngineBackend for EngineDriver {
             prefix,
             pacer,
             submitted_at,
+            admitted_at,
             ttft_recorded: false,
             outcome_recorded: false,
         })
@@ -4943,6 +5000,7 @@ impl EngineBackend for EngineDriver {
                 return Err(rc);
             }
         };
+        let admitted_at = Instant::now();
         self.frontend_metrics.record_admitted(prompt_len);
         Ok(StepRecv::Driver {
             driver: self,
@@ -4952,6 +5010,7 @@ impl EngineBackend for EngineDriver {
             prefix,
             pacer,
             submitted_at,
+            admitted_at,
             ttft_recorded: false,
             outcome_recorded: false,
         })
@@ -6902,6 +6961,15 @@ fn append_histogram_prometheus(
 }
 
 /// Frontend request counters and latency histograms (`ds41-serve` pre-queue submit -> frontend token receipt).
+/// Splits TTFT into queue (submission -> prompt read start) and prefill (read start -> first
+/// token). `pre_admission` covers waitlist and image encoding before engine admission;
+/// `engine_queue` is the engine-reported admission -> read-start wait. Both are clamped to TTFT
+/// so the phases always sum to TTFT even without the optional engine timing symbol.
+fn split_ttft_phases(ttft: Duration, pre_admission: Duration, engine_queue: Duration) -> (Duration, Duration) {
+    let queue = pre_admission.saturating_add(engine_queue).min(ttft);
+    (queue, ttft.saturating_sub(queue))
+}
+
 fn format_frontend_prometheus(m: &FrontendMetricsSnapshot) -> String {
     let mut out = String::with_capacity(2800);
     let _ = writeln!(
@@ -6932,6 +7000,18 @@ fn format_frontend_prometheus(m: &FrontendMetricsSnapshot) -> String {
         "ds41_time_to_first_token_seconds",
         "Time from before queueing until the frontend receives the first emitted token (includes queue wait; excludes delivery to the client).",
         &m.ttft,
+    );
+    append_histogram_prometheus(
+        &mut out,
+        "ds41_request_queue_time_seconds",
+        "Time from request submission until the engine begins reading the request's prompt (queue wait, including pre-admission waits such as image encoding; excludes delivery to the client).",
+        &m.queue,
+    );
+    append_histogram_prometheus(
+        &mut out,
+        "ds41_request_prefill_time_seconds",
+        "Time from the engine beginning to read the prompt until the frontend receives the first emitted token (prefill; excludes queue wait and delivery to the client).",
+        &m.prefill,
     );
     append_histogram_prometheus(
         &mut out,
@@ -10554,7 +10634,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         let driver = EngineDriver::with_coalesce_us(engine, 0);
         assert_eq!(driver.metrics().active_slots, 1);
         let (_tx, rx) = mpsc::sync_channel(1);
-        let stream = StepRecv::Driver { driver: &driver, req_id: 1, rx, finished: false, prefix: None, pacer: test_pacer(&driver), submitted_at: Instant::now(), ttft_recorded: false, outcome_recorded: false };
+        let stream = StepRecv::Driver { driver: &driver, req_id: 1, rx, finished: false, prefix: None, pacer: test_pacer(&driver), submitted_at: Instant::now(), admitted_at: Instant::now(), ttft_recorded: false, outcome_recorded: false };
         let (server, client) = socket_pair();
         let server = std::cell::RefCell::new(server);
         let client = std::cell::Cell::new(Some(client));
@@ -15009,6 +15089,23 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
+    fn shutdown_releases_engine_even_with_a_live_driver_handle() {
+        let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
+        let driver = Arc::new(EngineDriver::with_coalesce_us(Arc::clone(&engine), 0));
+        // An HTTP handler that outlives the shutdown grace window keeps only the driver Arc.
+        let live_handler = Arc::clone(&driver);
+        assert!(Arc::strong_count(&engine) >= 2);
+        driver.shutdown();
+        assert!(live_handler.request_timing(1).is_none(), "timing lookup is closed after shutdown");
+        assert_eq!(
+            Arc::strong_count(&engine),
+            1,
+            "shutdown must drop the driver's engine Arc so ds41_engine_destroy runs while the handler still holds the driver"
+        );
+        drop(live_handler);
+    }
+
+    #[test]
     fn shutdown_panic_releases_the_waiting_requests() {
         let engine = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).unwrap());
         let driver = EngineDriver::with_coalesce_us(Arc::clone(&engine), 0);
@@ -18384,7 +18481,7 @@ sys.stdout.buffer.write(out.tobytes())
         if let StepRecv::Driver { finished, .. } = &mut first {
             *finished = true; // already cancelled through the inbox
         }
-        let resend = StepRecv::Driver { driver: &driver, req_id: params.request_id, rx: tok_rx, finished: false, prefix: None, pacer: test_pacer(&driver), submitted_at: Instant::now(), ttft_recorded: false, outcome_recorded: false };
+        let resend = StepRecv::Driver { driver: &driver, req_id: params.request_id, rx: tok_rx, finished: false, prefix: None, pacer: test_pacer(&driver), submitted_at: Instant::now(), admitted_at: Instant::now(), ttft_recorded: false, outcome_recorded: false };
         let r = run_stream_to_completion_with_limits(resend, 20, Duration::from_secs(2), &|| false).unwrap();
         assert_eq!(r.completion_tokens, 4);
         assert!(driver.is_healthy());
@@ -20425,6 +20522,61 @@ sys.stdout.buffer.write(out.tobytes())
         assert!(prom.contains("# HELP ds41_request_duration_seconds "));
         assert!(prom.contains("# TYPE ds41_request_duration_seconds histogram\n"));
         assert!(prom.contains("ds41_request_duration_seconds_count 2\n"));
+        assert!(prom.contains("ds41_request_queue_time_seconds_count 0\n"));
+        assert!(prom.contains("ds41_request_prefill_time_seconds_count 0\n"));
+        assert!(!prom.contains("ds41_request_decode_time_seconds"));
+    }
+
+    #[test]
+    fn frontend_prometheus_phase_timings() {
+        let fm = FrontendMetrics::default();
+        fm.record_ttft_phases(
+            Duration::from_millis(700),
+            Duration::from_millis(200),
+            Duration::from_millis(500),
+        );
+        let snap = fm.snapshot();
+        assert_eq!((snap.queue.count, snap.prefill.count), (1, 1));
+        assert_eq!((snap.queue.sum_us, snap.prefill.sum_us), (200_000, 500_000));
+        let prom = format_frontend_prometheus(&snap);
+        assert!(prom.contains("# TYPE ds41_request_queue_time_seconds histogram\n"));
+        assert!(prom.contains("ds41_request_queue_time_seconds_sum 0.200000\n"));
+        assert!(prom.contains("ds41_request_queue_time_seconds_count 1\n"));
+        assert!(prom.contains("# TYPE ds41_request_prefill_time_seconds histogram\n"));
+        assert!(prom.contains("ds41_request_prefill_time_seconds_sum 0.500000\n"));
+        assert!(prom.contains("ds41_request_prefill_time_seconds_count 1\n"));
+        assert!(!prom.contains("ds41_request_decode_time_seconds"));
+    }
+
+    #[test]
+    fn frontend_phase_split_counts_waitlist_and_clamps_to_ttft() {
+        let ttft = Duration::from_millis(700);
+        // 300 ms waitlist/image encoding before admission + 200 ms engine queue.
+        let (queue, prefill) = split_ttft_phases(
+            ttft,
+            Duration::from_millis(300),
+            Duration::from_millis(200),
+        );
+        assert_eq!(queue, Duration::from_millis(500));
+        assert_eq!(prefill, Duration::from_millis(200));
+
+        // Helper still clamps a pre-admission-only wait if no engine queue component exists.
+        let (queue, prefill) = split_ttft_phases(
+            Duration::from_millis(150),
+            Duration::from_millis(100),
+            Duration::ZERO,
+        );
+        assert_eq!(queue, Duration::from_millis(100));
+        assert_eq!(prefill, Duration::from_millis(50));
+
+        // Clamp when a stale/rounded engine value would exceed the measured TTFT.
+        let (queue, prefill) = split_ttft_phases(
+            Duration::from_millis(100),
+            Duration::from_millis(80),
+            Duration::from_millis(90),
+        );
+        assert_eq!(queue, Duration::from_millis(100));
+        assert_eq!(prefill, Duration::ZERO);
     }
 
     #[test]
@@ -20477,7 +20629,72 @@ sys.stdout.buffer.write(out.tobytes())
         assert!(m_resp.contains("ds41_requests_completed_total{outcome=\"ok\"} 2\n"), "m_resp={m_resp}");
         assert!(m_resp.contains("ds41_requests_completed_total{outcome=\"cancelled\"} 1\n"), "m_resp={m_resp}");
         assert!(m_resp.contains("ds41_time_to_first_token_seconds_count 3\n"), "m_resp={m_resp}");
+        assert!(m_resp.contains("ds41_request_queue_time_seconds_count 3\n"), "m_resp={m_resp}");
+        assert!(m_resp.contains("ds41_request_prefill_time_seconds_count 3\n"), "m_resp={m_resp}");
         assert!(m_resp.contains("ds41_request_duration_seconds_count 3\n"), "m_resp={m_resp}");
+        assert_eq!(snap.queue.count, snap.ttft.count, "snap={snap:?}");
+        assert_eq!(snap.prefill.count, snap.ttft.count, "snap={snap:?}");
+    }
+
+    #[test]
+    fn frontend_metrics_http_wait_and_cancel_record_phases() {
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 4).expect("load mock lib"));
+        eng.mock_steps(0); // hold steps: both requests wait inside the engine
+        let driver = Arc::new(EngineDriver::with_coalesce_us(Arc::clone(&eng), 0));
+        let tok = Arc::new(tokenizer1214::BpeTokenizer1214::builtin_fallback());
+        let waiting_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n\
+            {\"model\":\"deepseek-v4.1-flash-1214\",\"messages\":[{\"role\":\"user\",\"content\":\"wait then answer\"}],\"temperature\":0,\"max_tokens\":2,\"stream\":false}";
+        let cancel_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n\
+            {\"model\":\"deepseek-v4.1-flash-1214\",\"messages\":[{\"role\":\"user\",\"content\":\"cancel me\"}],\"temperature\":0,\"max_tokens\":4,\"stream\":false}";
+
+        let driver_a = Arc::clone(&driver);
+        let tok_a = Arc::clone(&tok);
+        let req_a = waiting_req.to_string();
+        let a = std::thread::spawn(move || {
+            let resp = handle_http_with_driver(&driver_a, &tok_a, &req_a);
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "waiting resp={resp}");
+        });
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let driver_b = Arc::clone(&driver);
+        let tok_b = Arc::clone(&tok);
+        let req_b = cancel_req.to_string();
+        let cancel_flag = Arc::clone(&cancelled);
+        let b = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            assert!(try_serve_openai_chat_live(&*driver_b, &*tok_b, &req_b, &mut out, &|| {
+                cancel_flag.load(Ordering::SeqCst)
+            }));
+            let resp = String::from_utf8_lossy(&out).to_string();
+            // A non-streaming request cancelled before its first token has no reply body to send.
+            assert!(resp.is_empty() || resp.starts_with("HTTP/1.1"), "cancel resp={resp}");
+        });
+
+        // Both are admitted; wait so the engine queue time is measurable, cancel one, then step.
+        for _ in 0..200 {
+            if driver.metrics().active_slots >= 2 { break; }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(driver.metrics().active_slots, 2, "both requests must be admitted");
+        std::thread::sleep(Duration::from_millis(25));
+        cancelled.store(true, Ordering::SeqCst);
+        // The wait loop looks at peer disconnects every PEER_CHECK_INTERVAL (250 ms).
+        std::thread::sleep(Duration::from_millis(300));
+        eng.mock_steps(u32::MAX);
+        a.join().expect("waiting request thread");
+        b.join().expect("cancelled request thread");
+
+        let snap = driver.frontend_metrics_snapshot().expect("frontend snapshot");
+        assert_eq!(snap.completed_ok, 1, "snap={snap:?}");
+        assert_eq!(snap.completed_cancelled, 1, "snap={snap:?}");
+        assert_eq!(snap.ttft.count, 1, "only the waiting request got a first token: {snap:?}");
+        assert_eq!(snap.queue.count, 1, "snap={snap:?}");
+        assert_eq!(snap.prefill.count, 1, "snap={snap:?}");
+        assert!(snap.queue.sum_us >= 1_000, "the held request must record engine queue wait: {snap:?}");
+        assert!(snap.prefill.count == 1, "prefill sample missing: {snap:?}");
+        let m_resp = handle_http_with_driver(&driver, &tok, "GET /metrics HTTP/1.1\r\n\r\n");
+        assert!(m_resp.contains("ds41_request_queue_time_seconds_count 1\n"), "m_resp={m_resp}");
+        assert!(m_resp.contains("ds41_request_prefill_time_seconds_count 1\n"), "m_resp={m_resp}");
     }
 
     #[test]
@@ -20973,6 +21190,7 @@ sys.stdout.buffer.write(out.tobytes())
             prefix: None,
             pacer: test_pacer(&driver),
             submitted_at: Instant::now(),
+            admitted_at: Instant::now(),
             ttft_recorded: false,
             outcome_recorded: false,
         };
@@ -21009,6 +21227,7 @@ sys.stdout.buffer.write(out.tobytes())
             prefix: None,
             pacer: test_pacer(&driver),
             submitted_at: Instant::now(),
+            admitted_at: Instant::now(),
             ttft_recorded: false,
             outcome_recorded: false,
         };
@@ -21016,6 +21235,8 @@ sys.stdout.buffer.write(out.tobytes())
 
         let snap = driver.frontend_metrics_snapshot().expect("snapshot after eos batch");
         assert_eq!(snap.ttft.count, 1, "eos batch must record TTFT: {snap:?}");
+        assert_eq!(snap.queue.count, 0, "missing engine timing records TTFT only: {snap:?}");
+        assert_eq!(snap.prefill.count, 0, "missing engine timing records TTFT only: {snap:?}");
         assert_eq!(snap.completed_ok, 1, "snap={snap:?}");
         assert_eq!(snap.completed_cancelled, 1, "snap={snap:?}");
         assert_eq!(snap.duration.count, 2, "snap={snap:?}");
@@ -21040,6 +21261,7 @@ sys.stdout.buffer.write(out.tobytes())
             prefix: None,
             pacer: test_pacer(&driver),
             submitted_at: Instant::now(),
+            admitted_at: Instant::now(),
             ttft_recorded: false,
             outcome_recorded: false,
         };
@@ -21443,6 +21665,7 @@ sys.stdout.buffer.write(out.tobytes())
             prefix: None,
             pacer,
             submitted_at: Instant::now(),
+            admitted_at: Instant::now(),
             ttft_recorded: false,
             outcome_recorded: false,
         };

@@ -462,6 +462,29 @@ typedef struct ds41_prefix_stats_t {
 // with the final outcome.
 ds41_status_t ds41_engine_prefix_info(const ds41_engine_t* engine, uint64_t request_id,
                                       ds41_prefix_info_t* out_info);
+
+// Optional symbol (resolve with dlsym): per-request phase timing, lock-free and safe to call
+// from an HTTP thread while the engine is stepping (never takes the engine mutex). The engine
+// publishes a fixed-size atomic table entry when it begins reading a request's prompt (or
+// sampling an exact prefix-cache hit); `read_started` is 1 and `admitted_to_read_us` is the
+// time from admission until that point, in microseconds. DS41_ERR_NOT_FOUND if no entry
+// matches (request not started reading yet, or its slot was overwritten by a newer request).
+typedef struct ds41_req_timing_t {
+    uint8_t  read_started;
+    uint8_t  pad[7];
+    uint64_t admitted_to_read_us;
+    uint64_t reserved;
+} ds41_req_timing_t;
+#ifdef __cplusplus
+static_assert(sizeof(ds41_req_timing_t) == 24, "ds41_req_timing_t ABI size mismatch");
+static_assert(alignof(ds41_req_timing_t) == 8, "ds41_req_timing_t ABI alignment mismatch");
+static_assert(offsetof(ds41_req_timing_t, read_started) == 0, "read_started offset");
+static_assert(offsetof(ds41_req_timing_t, pad) == 1, "pad offset");
+static_assert(offsetof(ds41_req_timing_t, admitted_to_read_us) == 8, "admitted_to_read_us offset");
+static_assert(offsetof(ds41_req_timing_t, reserved) == 16, "reserved offset");
+#endif
+ds41_status_t ds41_engine_request_timing(const ds41_engine_t* engine, uint64_t request_id,
+                                         ds41_req_timing_t* out_timing);
 ds41_status_t ds41_engine_prefix_stats(const ds41_engine_t* engine, ds41_prefix_stats_t* out_stats);
 
 // Rank 0, optional. Time in microseconds, from now, until the first client stream would miss its next

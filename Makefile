@@ -1067,6 +1067,11 @@ $(BUILD)/test_phase_stats_host: tests/test_phase_stats_host.cpp include/ds41_pha
 
 test-host: $(BUILD)/test_phase_stats_host
 
+$(BUILD)/test_req_timing_table_host: tests/test_req_timing_table_host.cpp include/ds41_req_timing_table.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -pthread $< -o $@
+
+test-host: $(BUILD)/test_req_timing_table_host
+
 PREFILL_SRTF_HOST_DEPS := tests/test_prefill_srtf_host.cpp src/engine/12_step_tp4.cuh include/ds41_sched.hpp include/ds41_ultralong_isolation.hpp include/ds41_prefix_resume.hpp include/ds41_kv_layout.hpp include/ds41_prefill_slice.hpp include/ds41_prefill_paired_32k.hpp include/ds41_prefill_w1w3_tiled.cuh include/ds41_prefill_pingpong.hpp include/ds41_tp_layout.hpp include/ds41_prefill_w2_direct_mr_plan.hpp include/ds41_prefill_w2_l2reuse_plan.hpp include/ds41_moe_w2_geom.hpp include/ds41_prefill_w2_reuse_policy.hpp include/ds41_config.h
 
 $(BUILD)/test_prefill_srtf_host: $(PREFILL_SRTF_HOST_DEPS) | $(BUILD)
@@ -1718,6 +1723,7 @@ HOST_TESTS += ./$(BUILD)/test_kept_end_host
 HOST_TESTS += ./$(BUILD)/test_pre_think_ckpt_host
 HOST_TESTS += ./$(BUILD)/test_prefill_slice_host
 HOST_TESTS += ./$(BUILD)/test_phase_stats_host
+HOST_TESTS += ./$(BUILD)/test_req_timing_table_host
 HOST_TESTS += ./$(BUILD)/test_prefill_srtf_host
 HOST_TESTS += ./$(BUILD)/test_ultralong_isolation_host
 HOST_TESTS += ./$(BUILD)/test_staggered_c4_host

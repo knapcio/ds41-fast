@@ -4486,6 +4486,8 @@ static ds41_status_t ds41_engine_submit_internal(
         if (out_cached_tokens) {
             *out_cached_tokens = static_cast<uint32_t>(std::max(0, r.prefix_reused));
         }
+        r.admitted_tp = std::chrono::steady_clock::now();
+        if (r.split_key == 0ULL) engine->req_timing.invalidate(params->request_id);
         engine->reqs.emplace(params->request_id, std::move(r));
         engine->tp4_runtime.tp2_end_new_chat(); // an earlier prompt that is not finished has company now
         slot_guard.disarm();
@@ -6082,6 +6084,18 @@ ds41_status_t ds41_engine_set_tokenizer(ds41_engine_t* engine, const ds41_tokeni
     } catch (...) {
         return DS41_ERR_INTERNAL;
     }
+}
+
+ds41_status_t ds41_engine_request_timing(const ds41_engine_t* engine, uint64_t request_id,
+                                         ds41_req_timing_t* out_timing) {
+    if (!engine || !out_timing) return DS41_ERR_INVALID_ARG;
+    uint64_t admitted_to_read_us = 0u;
+    if (!engine->req_timing.lookup(request_id, &admitted_to_read_us)) return DS41_ERR_NOT_FOUND;
+    ds41_req_timing_t timing{};
+    timing.read_started = 1u;
+    timing.admitted_to_read_us = admitted_to_read_us;
+    *out_timing = timing;
+    return DS41_OK;
 }
 
 ds41_status_t ds41_engine_prefix_stats(const ds41_engine_t* engine, ds41_prefix_stats_t* out_stats) {

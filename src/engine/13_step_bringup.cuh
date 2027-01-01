@@ -27,6 +27,7 @@ ds41_status_t step_locked_bringup(ds41_engine_t* engine, std::vector<ds41_step_t
     for (const auto& sl : pf_plan) {
         engine->step_committed_mutation = true;
         auto& r = engine->reqs.at(sl.request_id);
+        mark_req_read_started(engine, sl.request_id, r);
         r.prefill_wait_turns = 0;
         for (int32_t i = 0; i < sl.chunk_tokens; ++i) {
             int32_t tok = r.prompt[r.prefill_done++];
@@ -102,6 +103,7 @@ ds41_status_t step_locked_bringup(ds41_engine_t* engine, std::vector<ds41_step_t
     for (const auto& al : allocs) {
         engine->step_committed_mutation = true;
         auto& r = engine->reqs.at(al.request_id);
+        mark_req_read_started(engine, al.request_id, r);
         uint64_t pos = static_cast<uint64_t>(r.kv.committed_len());
         for (int i = 0; i < kDemoVocab; ++i) {
             logits[i] = -2.0f + ((i == ((static_cast<int>(pos) % 90) + 32)) ? 6.0f : 0.0f);

@@ -2,6 +2,7 @@
 #ifndef DS41_ENGINE_TU
 #error "src/engine/09_engine_state.cuh must only be included from src/ds41_engine.cu"
 #endif
+#include "ds41_req_timing_table.hpp"
 #include "ds41_tp2_dynamic_k.hpp"
 // ============================================================================
 // Engine State
@@ -122,6 +123,8 @@ struct ds41_engine_t {
     std::mutex mu;
     std::unordered_map<uint64_t, ActiveReq> reqs;
     std::unordered_map<uint64_t, std::vector<ds41_step_token_t>> pending_out;
+    // Lock-free fixed table of admission-to-read-start times for the optional timing getter.
+    ds41::ReqTimingTable req_timing;
     // DS41_EARLY_PUBLISH: sink of the ds41_engine_step_early call in progress (null otherwise).
     bool early_publish_enabled = true;
     ds41_early_tokens_fn early_fn = nullptr;
@@ -633,4 +636,14 @@ struct ds41_engine_t {
     int pin_cpu_core = -1;
     std::atomic<bool> step_thread_pinned{false};
 };
+
+inline void mark_req_read_started(ds41_engine_t* engine, uint64_t id, ActiveReq& r) noexcept {
+    if (r.read_start_tp.time_since_epoch().count() != 0) return;
+    const auto now = std::chrono::steady_clock::now();
+    r.read_start_tp = now;
+    if (r.admitted_tp.time_since_epoch().count() == 0) return;
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now - r.admitted_tp).count();
+    if (r.split_key == 0ULL) // internal DS41_PREFIX_SPLIT helpers must not evict client slots
+        engine->req_timing.publish(id, us > 0 ? static_cast<uint64_t>(us) : 0ULL);
+}
 

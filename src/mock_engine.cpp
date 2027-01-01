@@ -1,6 +1,7 @@
 #include "ds41_fast.h"
 #include "ds41_config.h"
 #include "ds41_ctrl_fastpath.hpp"
+#include "ds41_req_timing_table.hpp"
 #include "ds41_dual_glp.hpp"
 #include "ds41_glp.hpp"
 #include "ds41_grammar_mask.hpp"
@@ -42,6 +43,8 @@ struct MockReq {
     bool glp_active = false;
     uint64_t cache_ns_id = ds41::glp::kStockCacheNamespaceId;
     bool stepped = false;
+    std::chrono::steady_clock::time_point admitted_tp{};
+    std::chrono::steady_clock::time_point read_start_tp{};
     ds41_prefix_info_t prefix{};
     ds41::CedKvStateMachine kv;
     ds41::grammar::GrammarController grammar;
@@ -85,6 +88,7 @@ struct ds41_engine_t {
     std::unordered_map<uint64_t, MockReq> reqs;
     ds41::PrefillFairness prefill_fairness{};
     uint64_t next_admit_serial = 1ULL;
+    ds41::ReqTimingTable req_timing;
     ds41_metrics_t metrics{};
     // Mock prefix cache: per-namespace recent prompts stand in for parked slots (LCP reuse).
     std::deque<MockPrefixEntry> parked;
@@ -170,6 +174,15 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
                                  ds41_image_ref_t* images, size_t num_images,
                                  const ds41_submit_opts_t* opts = nullptr,
                                  uint32_t* out_cached_tokens = nullptr);
+
+static void mock_mark_read_started(ds41_engine_t* engine, uint64_t id, MockReq& r) noexcept {
+    if (r.read_start_tp.time_since_epoch().count() != 0) return;
+    const auto now = std::chrono::steady_clock::now();
+    r.read_start_tp = now;
+    if (r.admitted_tp.time_since_epoch().count() == 0) return;
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now - r.admitted_tp).count();
+    engine->req_timing.publish(id, us > 0 ? static_cast<uint64_t>(us) : 0ULL);
+}
 
 extern "C" {
 
@@ -634,6 +647,8 @@ static ds41_status_t mock_submit(ds41_engine_t* engine, const ds41_req_params_t*
             if (engine->parked.size() > static_cast<size_t>(engine->cfg.max_slots)) engine->parked.pop_front();
         }
     }
+    r.admitted_tp = std::chrono::steady_clock::now();
+    engine->req_timing.invalidate(params->request_id);
     engine->reqs.emplace(params->request_id, std::move(r));
     engine->metrics.active_slots = static_cast<uint32_t>(engine->reqs.size());
     return DS41_OK;
@@ -867,6 +882,7 @@ ds41_status_t ds41_engine_step_early(
     for (const auto& sl : pf_plan) {
         auto& r = engine->reqs.at(sl.request_id);
         r.prefill_wait_turns = 0u;
+        mock_mark_read_started(engine, sl.request_id, r);
         r.stepped = true;
         for (int32_t i = 0; i < sl.chunk_tokens; ++i) {
             int32_t tok = r.prompt[r.prefill_done++];
@@ -926,6 +942,7 @@ ds41_status_t ds41_engine_step_early(
     for (const auto& al : allocs) for (size_t row = 0; row <= draft_rows; ++row) {
         if (*out_count >= max_out_tokens) break;
         auto& r = engine->reqs.at(al.request_id);
+        mock_mark_read_started(engine, al.request_id, r);
         r.stepped = true;
         const uint64_t pos = static_cast<uint64_t>(r.kv.committed_len());
         const uint64_t grammar_anchor_pos = (pos > 0ULL) ? (pos - 1ULL) : 0ULL;
@@ -1067,6 +1084,18 @@ ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t /*time
         }
     }
     return DS41_ERR_INTERNAL;
+}
+
+ds41_status_t ds41_engine_request_timing(const ds41_engine_t* engine, uint64_t request_id,
+                                         ds41_req_timing_t* out_timing) {
+    if (!engine || !out_timing) return DS41_ERR_INVALID_ARG;
+    uint64_t admitted_to_read_us = 0u;
+    if (!engine->req_timing.lookup(request_id, &admitted_to_read_us)) return DS41_ERR_NOT_FOUND;
+    ds41_req_timing_t timing{};
+    timing.read_started = 1u;
+    timing.admitted_to_read_us = admitted_to_read_us;
+    *out_timing = timing;
+    return DS41_OK;
 }
 
 ds41_status_t ds41_engine_prefix_info(const ds41_engine_t* engine, uint64_t request_id,
