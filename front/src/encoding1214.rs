@@ -329,6 +329,18 @@ fn last_user_index(messages: &[ChatMessage]) -> Option<usize> {
     })
 }
 
+// Trusted text for this answer only. Never copy it into chat history or the Responses store.
+pub const NO_TOOLS_HINT: &str = "Tools unavailable. Respond briefly without simulating calls. If the user specified exact text to accompany an action, return only that text.";
+
+#[cfg(test)]
+pub fn encode_normalized(
+    messages: &[ChatMessage],
+    thinking_mode: bool,
+    reasoning_effort: u32,
+) -> Result<EncodedPrompt, String> {
+    encode_request(messages, thinking_mode, reasoning_effort, false)
+}
+
 /// The official DeepSeek-V4.1 prompt (`encoding/encoding.py` of the 1214 checkpoint), with the
 /// same control-token boundaries. Reasoning of earlier turns is dropped unless the conversation
 /// declares tools.
@@ -342,10 +354,11 @@ fn last_user_index(messages: &[ChatMessage]) -> Option<usize> {
 ///   not advance `last_user_index`, preserving active tool-loop reasoning and KV prefix continuity.
 ///
 /// `messages` must have gone through [`normalize_messages`].
-pub fn encode_normalized(
+pub fn encode_request(
     messages: &[ChatMessage],
     thinking_mode: bool,
     reasoning_effort: u32,
+    no_tools_hint: bool,
 ) -> Result<EncodedPrompt, String> {
     let mut p = EncodedPrompt::new();
     p.push_special(BOS_TOKEN);
@@ -425,6 +438,15 @@ pub fn encode_normalized(
             p.push_special(token);
             open = true;
         } else if role == "user" || (role == "system" && idx > 0) {
+            // Appending a system message before computing last_user would drop the reasoning
+            // of a tool loop. Render only at the final user / tool-result boundary, never on a
+            // task, a continuation or a schema-constrained answer.
+            if no_tools_hint && next.is_none() && role == "user"
+                && !messages.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, ContentBlock::ResponseFormat(_)))
+            {
+                p.push_special(SYSTEM_TOKEN);
+                p.push_literal(NO_TOOLS_HINT);
+            }
             p.push_special(ASSISTANT_TOKEN);
             p.push_special(if keeps_thinking(idx) { THINK_START } else { THINK_END });
             open = true;
@@ -572,6 +594,25 @@ mod tests {
             p.push_assistant_content(&s);
             let want: Vec<_> = slow(&s).iter().map(|&(a, b)| (a + 2, b + 2)).collect();
             assert_eq!((p.text.strip_prefix('ż'), p.special_spans), (Some(&s[..]), want));
+        }
+    }
+
+    #[test]
+    fn tool_none_hint_only_precedes_a_fresh_unconstrained_answer() {
+        let user = ChatMessage { role: "user".into(), blocks: vec![ContentBlock::Text("x".into())], ..Default::default() };
+        let schema = ChatMessage { role: "system".into(), blocks: vec![ContentBlock::ResponseFormat("{}".into())], ..Default::default() };
+        let task = ChatMessage { task: Some("action".into()), ..user.clone() };
+        let open = ChatMessage { role: "assistant".into(), wo_eos: true, ..user.clone() };
+        let reminder = ChatMessage { role: "latest_reminder".into(), ..user.clone() };
+        let skipped = [vec![task], vec![user.clone(), open], vec![schema, user.clone()], vec![user.clone(), reminder]];
+        for thinking in [false, true] {
+            for msgs in &skipped {
+                assert_eq!(encode_request(msgs, thinking, 25, true).unwrap(), encode_normalized(msgs, thinking, 25).unwrap());
+            }
+            let hinted = encode_request(std::slice::from_ref(&user), thinking, 25, true).unwrap();
+            let end = if thinking { THINK_START } else { THINK_END };
+            assert!(hinted.text.ends_with(&format!("x{SYSTEM_TOKEN}{NO_TOOLS_HINT}{ASSISTANT_TOKEN}{end}")));
+            assert_eq!(hinted.opens_thinking(), thinking);
         }
     }
 

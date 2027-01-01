@@ -1332,8 +1332,24 @@ fn tool_choice(root: &JsonVal) -> (&JsonVal, Option<&str>) {
     (choice, choice.as_str().or_else(|| choice.get("type").and_then(JsonVal::as_str)).or_else(names))
 }
 
+fn explicitly_disables_tools(root: &JsonVal) -> bool {
+    tool_choice(root).1 == Some("none")
+}
+
+// Omitting tools alone does not request a hint. Respect a requested JSON format even when
+// server-side schema enforcement is off. The encoder also checks message-level schemas.
+fn tool_none_hint(root: &JsonVal) -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    explicitly_disables_tools(root)
+        && *ENABLED.get_or_init(|| std::env::var("DS41_HINT_TOOL_NONE").as_deref() == Ok("1"))
+        && !matches!(
+            root.get("response_format").and_then(|v| v.get("type")).and_then(JsonVal::as_str),
+            Some("json_schema" | "json_object")
+        )
+}
+
 fn request_has_tools_enabled(root: &JsonVal) -> bool {
-    if tool_choice(root).1 == Some("none") {
+    if explicitly_disables_tools(root) {
         return false;
     }
     let declares = |v: &JsonVal| v.get("tools").and_then(JsonVal::as_arr).is_some_and(|tools| !tools.is_empty());
@@ -6296,10 +6312,11 @@ fn prepare_chat_with_vision_and_schema(
                 schema.prompt_repr().to_string(),
             ));
     }
-    let encoded = encoding1214::encode_normalized(
+    let encoded = encoding1214::encode_request(
         &msgs,
         params.thinking_mode != 0,
         params.reasoning_effort as u32,
+        tool_none_hint(root),
     )
     .map_err(|err| {
         let msg = format!("{{\"error\":\"{}\"}}", error_text(&err));
@@ -6589,8 +6606,9 @@ fn handle_parsed_anthropic_count_tokens(
         Ok(m) => m,
         Err(err) => return image_error_anthropic(&err),
     };
+    let hint = tool_none_hint(&root);
     drop(root);
-    let encoded = match encoding1214::encode_normalized(&msgs, thinking_on, effort) {
+    let encoded = match encoding1214::encode_request(&msgs, thinking_on, effort, hint) {
         Ok(enc) => enc,
         Err(err) => return anthropic_invalid_error(&err),
     };
@@ -6672,8 +6690,9 @@ fn handle_parsed_anthropic_messages<B: EngineBackend>(
         Ok(m) => m,
         Err(err) => return image_error_anthropic(&err),
     };
+    let hint = tool_none_hint(&root);
     drop(root);
-    let encoded = match encoding1214::encode_normalized(&msgs, thinking_on, effort) {
+    let encoded = match encoding1214::encode_request(&msgs, thinking_on, effort, hint) {
         Ok(e) => e,
         Err(err) => return anthropic_invalid_error(&err),
     };
@@ -7507,8 +7526,9 @@ fn serve_parsed_anthropic_messages_live<B: EngineBackend>(
         }
     };
     let cache_breakpoints = trace_start.map(|_| anthropic_cache_breakpoints(&root));
+    let hint = tool_none_hint(&root);
     drop(root);
-    let encoded = match encoding1214::encode_normalized(&msgs, thinking_on, effort) {
+    let encoded = match encoding1214::encode_request(&msgs, thinking_on, effort, hint) {
         Ok(e) => e,
         Err(err) => {
             let resp = anthropic_invalid_error(&err);
@@ -19030,6 +19050,16 @@ sys.stdout.buffer.write(out.tobytes())
         let ids3 = tok.encode_prompt(&p3);
         assert!(ids2.starts_with(&ids1), "turn 2 token IDs busted KV prefix of turn 1");
         assert!(ids3.starts_with(&ids2), "turn 3 token IDs busted KV prefix of turn 2");
+        // A hint attached as another message here would discard both reasoning blocks.
+        let root = parse_json(turn3_tool_choice_none).unwrap();
+        let (thinking, effort) = anthropic_thinking_config(&root);
+        let (messages, _) = parse_chat_messages_with_images(&root, true).unwrap();
+        let hinted = encoding1214::encode_request(&messages, thinking, effort, true).unwrap();
+        assert!(tok.encode_prompt(&hinted).starts_with(&ids2));
+        let insertion = format!("{}{}", encoding1214::SYSTEM_TOKEN, encoding1214::NO_TOOLS_HINT);
+        assert_eq!(hinted.text.matches(&insertion).count(), 1);
+        assert_eq!(hinted.text.replace(&insertion, ""), p3.text);
+        assert_eq!(encoding1214::encode_normalized(&messages, thinking, effort).unwrap(), p3);
         // Single <｜User｜> turn for tool_result + reminder, and <tool_result> stays unpolluted.
         assert!(p2.text.contains("<｜User｜><tool_result>a.py\nb.py</tool_result>\n\n<system-reminder>Keep going.</system-reminder><｜Assistant｜><think>"));
         assert_eq!(p2.text.matches(USER_TOKEN).count(), 3);

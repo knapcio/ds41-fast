@@ -11,7 +11,7 @@
 //! only sees as instructions are listed under `ds41.advisory_parameters`.
 
 use crate::dsml_parser::{MarkedText, PostThinkStopFilter, StreamEvent, StreamingDsmlSseState, ToolCall, ToolParam};
-use crate::encoding1214::{encode_normalized, image_order, normalize_messages, ChatMessage, ContentBlock, THINK_END};
+use crate::encoding1214::{encode_request, image_order, normalize_messages, ChatMessage, ContentBlock, THINK_END};
 use crate::json_schema::{self, CompiledSchema};
 use crate::response_store::{above_free_part, heap_bytes, waiting_bytes, History, ResponseStore, StoreLimits};
 use crate::think_budget::{Budget, Constraint};
@@ -1287,8 +1287,13 @@ fn prepare(
     if ignored_detail {
         request.ignored.push("input_image.detail".to_string());
     }
-    let encoded = encode_normalized(&messages, params.thinking_mode != 0, params.reasoning_effort as u32)
-        .map_err(|e| invalid("input", &e))?;
+    let encoded = encode_request(
+        &messages,
+        params.thinking_mode != 0,
+        params.reasoning_effort as u32,
+        crate::tool_none_hint(&request.chat),
+    )
+    .map_err(|e| invalid("input", &e))?;
     params.thinking_mode = u8::from(encoded.opens_thinking());
     let prompt = if images.is_empty() {
         tokenizer.encode_prompt(&encoded)

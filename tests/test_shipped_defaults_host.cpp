@@ -433,6 +433,7 @@ std::vector<Row> table() {
         {"DS41_SYNC_ASYNC_CKPT", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_async_ckpt()); }},
         {"DS41_SYNC_BATCH_PREFIX_SAMPLE", "0", kOptIn, [] { return b(ds41::sync_opt::env_sync_batch_prefix_sample()); }},
         {"DS41_DECODE_BLOCKING_SYNC", "0", kOptIn, [] { return b(ds41::sync_opt::env_decode_blocking_sync()); }},
+        {"DS41_HINT_TOOL_NONE", "0", kOptIn, {}, "front/src/main.rs", "std::env::var(\"DS41_HINT_TOOL_NONE\").as_deref() == Ok(\"1\")"},
         {"DS41_JSON_SCHEMA", "0", kOptIn, {}, "front/src/json_schema.rs", "std::env::var(\"DS41_JSON_SCHEMA\").ok().as_deref() == Some(\"1\")"},
         {"DS41_FILTER_SHORTLIST", "1", kOn, [] {
              using ds41::grammar::env_filter_short_list;

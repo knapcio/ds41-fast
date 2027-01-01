@@ -765,6 +765,88 @@ fn quarantined_requests_fail_and_are_not_stored() {
     }
 }
 
+#[test]
+fn tool_none_hint_is_opt_in_and_lasts_one_turn() {
+    // The setting is read once per process. Exercise the real flag without affecting parallel tests.
+    let Ok(value) = std::env::var("TEST_TOOL_NONE_HINT") else {
+        for value in ["unset", "0", "1", "other"] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "responses::tests::tool_none_hint_is_opt_in_and_lasts_one_turn"])
+                .env("TEST_TOOL_NONE_HINT", value)
+                .env_remove("DS41_HINT_TOOL_NONE");
+            if value != "unset" {
+                cmd.env("DS41_HINT_TOOL_NONE", value);
+            }
+            let out = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{value}: {stdout}{}", String::from_utf8_lossy(&out.stderr));
+        }
+        return;
+    };
+    let tok = tokenizer();
+    let hint = crate::encoding1214::NO_TOOLS_HINT;
+    for path in ["/v1/chat/completions", "/v1/messages", ROUTE] {
+        let input = match path {
+            ROUTE => r#""input":"Hello","store":false"#,
+            _ => r#""messages":[{"role":"user","content":"Hello"}],"max_tokens":64"#,
+        };
+        let none = match path {
+            "/v1/messages" => r#","tool_choice":{"type":"none"}"#,
+            _ => r#","tool_choice":"none""#,
+        };
+        let tools = match path {
+            "/v1/messages" => r#","tools":[{"name":"read_file","input_schema":{"type":"object"}}]"#,
+            ROUTE => r#","tools":[{"type":"function","name":"read_file"}]"#,
+            _ => r#","tools":[{"type":"function","function":{"name":"read_file"}}]"#,
+        };
+        for stream in [false, true] {
+            for (choice, declared) in [("", ""), (r#","tool_choice":"auto""#, tools), (none, ""), (none, tools)] {
+                let b = Backend::new(&[("a</think>Hello", 1)]);
+                let body = format!(r#"{{{input},"stream":{stream}{choice}{declared}}}"#);
+                let mut out = Vec::new();
+                match path {
+                    "/v1/messages" => crate::serve_parsed_anthropic_messages_live(&b, tok, parse_json(&body).unwrap(), None, &mut out, &|| false),
+                    ROUTE => out = http(&b, &new_store(), "POST", ROUTE, &body).into_bytes(),
+                    _ => crate::serve_parsed_openai_chat_live(&b, tok, parse_json(&body).unwrap(), None, &mut out, &|| false),
+                }
+                let reply = String::from_utf8(out).unwrap();
+                assert!(reply.starts_with("HTTP/1.1 200"), "{path}: {reply}");
+                let ids = b.prompt(0);
+                let prompt = tok.decode(&ids);
+                assert_eq!(prompt.contains("read_file"), choice != none && !declared.is_empty());
+                assert_eq!(prompt.matches(hint).count(), usize::from(value == "1" && choice == none), "{path} {stream} {choice}");
+                if path == "/v1/messages" {
+                    let count = crate::handle_anthropic_count_tokens(tok, &body, false);
+                    assert!(count.ends_with(&format!(r#"{{"input_tokens":{}}}"#, ids.len())));
+                }
+            }
+        }
+    }
+    if value != "1" {
+        return;
+    }
+    for enabled in [false, true] {
+        let _schema = crate::json_schema::TestJsonSchemaGuard::set(enabled);
+        let root = parse_json(r#"{"messages":[{"role":"user","content":"x"}],"tool_choice":"none","response_format":{"type":"json_object"}}"#).unwrap();
+        assert!(!crate::prepare_chat(&root).unwrap().1.text.contains(hint));
+    }
+
+    // Replaying history must not accumulate hints, including after switching back to auto.
+    let b = Backend::new(&[("a</think>one", 1), ("b</think>two", 1), ("c</think>three", 1), ("d", 1)]);
+    let st = new_store();
+    let first = post(&b, &st, r#"{"input":"x","tool_choice":"none"}"#);
+    let second = post(&b, &st, &format!(r#"{{"previous_response_id":"{}","input":"y","tool_choice":"none"}}"#, text(&first, "id")));
+    let last = post(&b, &st, &format!(r#"{{"previous_response_id":"{}","input":"z","tool_choice":"auto"}}"#, text(&second, "id")));
+    for (i, response) in [&first, &second, &last].iter().enumerate() {
+        assert_eq!(tokenizer().decode(&b.prompt(i)).matches(hint).count(), usize::from(i < 2));
+        assert!(!response.to_json_string().contains(hint));
+        assert_eq!(response.get("usage").unwrap().get("input_tokens").unwrap().to_json_string(), b.prompt(i).len().to_string());
+    }
+    let chat = r#"{"messages":[{"role":"user","content":"x"},{"role":"assistant","content":"one"},{"role":"user","content":"y"},{"role":"assistant","content":"two"},{"role":"user","content":"z"}]}"#;
+    assert!(crate::handle_chat_completions(&b, tokenizer(), chat, &|| false).contains("200 OK"));
+    assert_eq!(b.prompt(2), b.prompt(3));
+}
+
 /// Without tools the official encoder drops the reasoning of earlier turns; chaining must do the
 /// same as the chat API.
 #[test]
