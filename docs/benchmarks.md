@@ -21,7 +21,7 @@ This page keeps **measurements on real hardware** (Blackwell GB10) apart from **
 - <a id="speedbench-effort"></a>**`speedbench` and reasoning effort:** tables up to v0.21.0 ran with effort 75 (`--effort high`), while the [v0.22.0 comparison](#against-v0210) uses `speedbench`'s default effort (`low`, inside `chat_template_kwargs`). Up to v0.20.2 the server ignored `low` there and used 75; since v0.20.3 it counts as 50, which gives other prompts, other answers and other tok/s.
 - **Prefill:** the README and the [comparison with v0.21.0](#against-v0210) divide the length of the prompt by the full time to the first token. The pages for four Sparks give the rate of `sparkDash`, which is a little higher ([why](#how-sparkdash-measures)).
 
-The tables on this page were not measured again for v0.15.0, so each one names its release. They use the [example configuration](../scripts/cluster.conf.example) with no GLP vector, and prefix caching is off (`DS41_PREFIX_PARK=0`) except in the prefix caching table.
+The tables on this page were not measured again for v0.15.0, so each one names its release. They use the [example configuration](../scripts/cluster.conf.example) with no GLP vector, and prefix caching is off (`DS41_PREFIX_PARK=0`) except in the [prefix caching section](#prefix-caching).
 
 To run them yourself, see [Qualify and measure](running.md#qualify-and-measure).
 
@@ -501,6 +501,35 @@ Time to first token, against a cold prefill of the same prompt. The document row
 | 128K document, edit at 64.5K | 5.77&nbsp;s | 2.13&nbsp;s | v0.8.0 |
 
 How it works, and when a prefix is reused: [prefix caching](running.md#multi-turn-prefix-caching). Quality results (RealMark, `qeval`, needles) are in [Quality](quality.md).
+
+### Shared chat prefixes on two Sparks (v0.22.1)
+
+With [`DS41_PREFIX_BRANCHES=1`](tuning.md#ds41_prefix_branches), the median wait for the main chat to resume after four helpers finished fell from 1.04&nbsp;s to 0.41&nbsp;s. A chat with no helpers saw little change.
+
+Two directly connected DGX Sparks (200&nbsp;Gb/s, CUDA 13.0) ran DeepSeek V4.1 Flash 1214 with 16 slots. Both runs used the [two-node profile](../scripts/cluster2.conf.example) with `DS41_TP2_EXTRA_HEADROOM_MIB=2048`, `DS41_TP2_PREFILL_BANK_SLOTS=48`, `DS41_PREFILL_LONG_ROWS=18432` and `DS41_PREFIX_CHAIN_MAX=4`. The chat test ran once with branches off, then once with branches on after a restart. It used a fixed order, so small differences may reflect [variation between starts](../CONTRIBUTING.md#measure-a-speedup).
+
+**Time to first text (ms).** The local streaming client timed each request to the first nonempty answer text. Counts are per setting. The table pools three rounds and uses nearest-rank p90.
+
+| Chat request | Count | Off p50 | On p50 | Off p90 | On p90 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Sequential follow-up | 36 | 412.6 | 410.9 | 512.7 | 509.7 |
+| Helper in a batch of four | 48 | 2,514.0 | 1,101.1 | 3,527.8 | 1,687.3 |
+| Main chat after the batch | 12 | 1,040.7 | 414.4 | 1,101.9 | 422.0 |
+
+Each round started two independent chats with a synthetic weather log (32,801 tokens including the template), each with a fresh `cache_salt`. The table excludes the cold requests. In the sequential chat, the client kept each answer in the history for the next turn. It sent 12 follow-ups per round. In the other, four batches of four helpers branched from the same initial history. After each batch finished, the main chat continued with its own history, without the helpers' replies.
+
+The client used `/v1/chat/completions` with temperature 0, `reasoning_effort="none"` and `max_tokens=16`. Prompt token counts and returned text matched across settings for all 96 follow-ups and six cold requests. Helpers reused 99.47% of input tokens with branches off and 99.55% with them on (sum of `cached_tokens` divided by sum of `prompt_tokens`). That fraction alone tells little about the wait for the first token.
+
+**Editing the last two tokens.** A separate serial test recorded the resume level from the rank 0 `prefix_resume` log. Each comparison started with its own baseline. Raising the chain limit to 8 delayed the first fallback to level 3. With branches on and the limit at 4, all 30 edits used level 4 (`kept_end`).
+
+| Comparison | Chain limit | Branches | Level 4 hits | First level 3 edit in each group | p50 (ms) | p90 (ms) |
+| :--- | ---: | :--- | ---: | :--- | ---: | ---: |
+| Chain limit | 4 | Off | 12/30 | 5, 5, 5 | 549.1 | 552.1 |
+| Chain limit | 8 | Off | 24/30 | 9, 9, 9 | 53.9 | 553.9 |
+| Branches | 4 | Off | 12/30 | 5, 5, 5 | 553.7 | 566.5 |
+| Branches | 4 | On | 30/30 | None | 53.3 | 58.7 |
+
+For each edit the streaming client used `/v1/completions` with temperature 0, `max_tokens=8` and `ignore_eos=true`. To repeat the edit pattern with [`ttft_probe.py`](../scripts/ttft_probe.py), tokenize its `UNIT` as `unit`, repeat it and take the first 32,768 token IDs as `ids`. Seed `ids` once per group with a fresh salt. For each `v` in `sorted(set(unit) - set(ids[-2:]))[:10]`, send `ids[:-2] + [v, v]` with the same salt using `first_token`. Time the ten edits only. Run three groups per setting.
 
 ### Concurrent edits near the end of a cached prefix
 
