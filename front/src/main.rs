@@ -9710,7 +9710,7 @@ fn main() {
             cli.vision_pack.as_deref().unwrap_or(""),
             env_pack
         );
-        vision_cache::activate_global(weights.as_bytes());
+        vision_cache::activate_global(weights.as_bytes(), engine.supports_vision_async());
     }
 
     let tokenizer = Arc::new(match &cli.tokenizer {

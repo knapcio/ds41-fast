@@ -115,7 +115,8 @@ struct BatchGrids {
 /// them need only their size and identity. So a request never holds more than one with nothing but new images, and no more images
 /// are decoded. An error comes with the index of the image.
 pub fn prepare_images(files: &[&str], cache: &FeatureCache, request: &Preparing) -> Result<Vec<PreparedImage>, (usize, String)> {
-    if files.len() > 1 && cache.is_active() && !cache.verify() {
+    // Only async encoder jobs can supply features to another cold copy in this batch.
+    if files.len() > 1 && cache.can_defer_duplicates() {
         let mut batch = BatchGrids::default();
         let result = prepare_batch(files, cache, request, Some(&mut batch));
         // Keeping compressed copies can exhaust a different budget from holding
@@ -1995,7 +1996,7 @@ mod tests {
             return;
         }
         let cache = FeatureCache::new(0, 0, false, Box::new(|| None));
-        cache.activate(b"fixture");
+        cache.activate_engine(b"fixture", true);
         let file = crate::tests::tiny_valid_png_base64();
         let bytes = decode_base64(&file).unwrap().len();
         let request = Preparing::new(&|| false, 0);
@@ -2013,7 +2014,7 @@ mod tests {
     }
 
     #[test]
-    fn a_deferred_duplicate_can_still_supply_pixels_without_encoder_jobs() {
+    fn sync_cold_duplicates_submit_once_with_pixels() {
         let cache = FeatureCache::new(0, 0, false, Box::new(|| None));
         cache.activate(b"fixture");
         let file = crate::tests::tiny_valid_png_base64();
@@ -2022,22 +2023,16 @@ mod tests {
         let mut attempts = 0;
         let result = submit_resolving(&cache, vec![1], images, |prompt, mut images| {
             attempts += 1;
-            let rc = if attempts == 1 {
-                assert!(images[0].patches_f32.is_empty());
-                images[0].result = ffi::DS41_IMAGE_NEEDED;
-                ffi::DS41_ERR_IMAGE_DATA
-            } else {
-                assert!(!images[0].patches_f32.is_empty());
-                assert_eq!(images[0].patches_f32, images[1].patches_f32);
-                for img in &mut images {
-                    img.result = ffi::DS41_IMAGE_ENCODED;
-                }
-                ffi::DS41_OK
-            };
-            (rc, (), prompt, images)
+            assert!(!images[0].patches_f32.is_empty());
+            assert_eq!(images[0].patches_f32, images[1].patches_f32);
+            for img in &mut images {
+                img.result = ffi::DS41_IMAGE_ENCODED;
+            }
+            (ffi::DS41_OK, (), prompt, images)
         });
         assert_eq!(result, Ok(()));
-        assert_eq!(attempts, 2);
+        assert_eq!(attempts, 1);
+        assert_eq!(cache.counters.late_decodes.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -2049,7 +2044,7 @@ mod tests {
         for (active, verify) in [(true, false), (true, true), (false, false)] {
             let cache = FeatureCache::new(0, 0, verify, Box::new(|| None));
             if active {
-                cache.activate(b"fixture");
+                cache.activate_engine(b"fixture", true);
             }
             let images = prepare_images(&[&a, &b, &a, &b], &cache, &request).unwrap();
             assert_eq!(images.len(), 4);
