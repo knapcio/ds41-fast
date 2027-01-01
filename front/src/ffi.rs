@@ -285,7 +285,10 @@ pub struct Ds41Metrics {
     pub kv_used_tokens: u32,
     pub emitted_tokens_total: u64,
     pub spec_slot_steps_total: u64,
+    // Rust-only tail after the original C layout. Filled via a separate out pointer.
+    pub kv_resident_tokens: u32,
 }
+const _: () = assert!(std::mem::offset_of!(Ds41Metrics, kv_resident_tokens) == 72);
 
 extern "C" {
     fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
@@ -379,6 +382,7 @@ type FnStepEarly =
     unsafe extern "C" fn(*mut c_void, *mut Ds41StepToken, usize, *mut usize, EarlyTokensFn, *mut c_void) -> i32;
 type FnHealth = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 type FnMetrics = unsafe extern "C" fn(*const c_void, *mut Ds41Metrics) -> i32;
+type FnMetricsResident = unsafe extern "C" fn(*const c_void, *mut Ds41Metrics, *mut u32) -> i32;
 type FnPrefixInfo = unsafe extern "C" fn(*const c_void, u64, *mut Ds41PrefixInfo) -> i32;
 type FnSetStreamSlack = unsafe extern "C" fn(*mut c_void, i64) -> i32;
 type FnPrefixStats = unsafe extern "C" fn(*const c_void, *mut Ds41PrefixStats) -> i32;
@@ -615,6 +619,7 @@ pub struct LoadedEngine {
     #[allow(dead_code)]
     fn_health: FnHealth,
     fn_metrics: FnMetrics,
+    fn_metrics_resident: Option<FnMetricsResident>,
     // Optional (resolved with dlsym, absent in older libraries).
     fn_prefix_info: Option<FnPrefixInfo>,
     fn_prefix_stats: Option<FnPrefixStats>,
@@ -741,6 +746,8 @@ impl LoadedEngine {
                 sym("ds41_engine_step_early").ok().map(|p| std::mem::transmute::<*mut c_void, FnStepEarly>(p));
             let fn_health: FnHealth = std::mem::transmute(sym("ds41_engine_health_generate")?);
             let fn_metrics: FnMetrics = std::mem::transmute(sym("ds41_engine_metrics")?);
+            let fn_metrics_resident = sym("ds41_engine_metrics_with_resident").ok()
+                .map(|p| std::mem::transmute::<*mut c_void, FnMetricsResident>(p));
             let fn_prefix_info: Option<FnPrefixInfo> =
                 sym("ds41_engine_prefix_info").ok().map(|p| std::mem::transmute::<*mut c_void, FnPrefixInfo>(p));
             let fn_prefix_stats: Option<FnPrefixStats> =
@@ -847,6 +854,7 @@ impl LoadedEngine {
                 fn_step_early,
                 fn_health,
                 fn_metrics,
+                fn_metrics_resident,
                 fn_prefix_info,
                 fn_prefix_stats,
                 fn_submit_images,
@@ -1382,7 +1390,15 @@ impl LoadedEngine {
     pub fn metrics(&self) -> Ds41Metrics {
         unsafe {
             let mut m = Ds41Metrics::default();
-            (self.fn_metrics)(self.eng, &mut m);
+            let mut resident = u32::MAX;
+            if let Some(read) = self.fn_metrics_resident {
+                if read(self.eng, &mut m, &mut resident) != DS41_OK {
+                    resident = u32::MAX;
+                }
+            } else {
+                (self.fn_metrics)(self.eng, &mut m);
+            }
+            m.kv_resident_tokens = resident;
             m
         }
     }

@@ -6096,10 +6096,20 @@ ds41_status_t ds41_engine_prefix_stats(const ds41_engine_t* engine, ds41_prefix_
 }
 
 ds41_status_t ds41_engine_metrics(const ds41_engine_t* engine, ds41_metrics_t* out_metrics) {
+    return ds41_engine_metrics_with_resident(engine, out_metrics, nullptr);
+}
+
+ds41_status_t ds41_engine_metrics_with_resident(const ds41_engine_t* engine, ds41_metrics_t* out_metrics,
+                                               uint32_t* resident_tokens) {
     if (!engine || !out_metrics) return DS41_ERR_INVALID_ARG;
     try {
         std::lock_guard<std::mutex> lk(const_cast<ds41_engine_t*>(engine)->mu);
         *out_metrics = engine->metrics;
+        if (!resident_tokens) return DS41_OK;
+        *resident_tokens = out_metrics->kv_used_tokens;
+        if (engine->use_tp4_runtime && engine->tp4_runtime.is_initialized()) {
+            *resident_tokens = ds41::kv_layout::resident_tokens(engine->tp4_runtime.kv_pool());
+        }
         return DS41_OK;
     } catch (...) {
         return DS41_ERR_INTERNAL;

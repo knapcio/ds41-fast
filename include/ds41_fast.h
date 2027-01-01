@@ -423,6 +423,9 @@ ds41_status_t ds41_engine_idle_tick(ds41_engine_t* engine, uint32_t* next_ms);
 // Liveness & telemetry
 ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t timeout_ms);
 ds41_status_t ds41_engine_metrics(const ds41_engine_t* engine, ds41_metrics_t* out_metrics);
+// Same active counters, plus RAM-resident KV token equivalents including parked prefixes.
+ds41_status_t ds41_engine_metrics_with_resident(const ds41_engine_t* engine, ds41_metrics_t* out_metrics,
+                                               uint32_t* resident_tokens);
 
 // Prefix-cache observability (optional symbols, added after ABI v2 without changing it: the
 // frontend resolves them with dlsym and treats a missing symbol as "not reported").

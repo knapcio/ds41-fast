@@ -615,6 +615,10 @@ An ID only finds the stored items. Every request renders and tokenizes the whole
 
 `store` defaults to `true`, as in the OpenAI API. Send `"store": false` to keep a single response out of the store, or set `DS41_RESPONSES_STORE_MAX=0` to turn storage off. Deleting a response leaves its items in memory while a stored descendant still uses them; delete the descendants too. The store is never written to disk and is lost on restart.
 
+### KV usage in `/metrics`
+
+`ds41_kv_used_tokens` counts running sequences. `ds41_kv_resident_tokens` also includes parked prefixes still in RAM and discounts duplicate references to shared pages. It reports token equivalents, excluding unused mapped capacity, future output reservations and disk-only records. It can stay positive with zero active slots. Older engine libraries omit the new gauge.
+
 ### NVMe tier (optional)
 
 `DS41_NVME_KV=1` (default off, experimental) stores conversations that have been idle for a minute in one preallocated file per node. A conversation that was evicted from memory, or whose engine was restarted cleanly, is then read back instead of prefilled again.
