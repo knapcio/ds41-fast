@@ -53,6 +53,14 @@ Allow about 288 MiB extra pinned memory on rank 0 with Direct-MR. Both
 cables carry the relayed data too, so expect lower bandwidth than a triangle.
 All ranks must agree on the topology before they open the RDMA links.
 
+For a hardware check without model weights, build
+[`test_chain3_roce`](../tests/test_chain3_roce.cpp) with the command at the
+top of that file. Run `./test_chain3 RANK MIDDLE_IP 0` on all three nodes
+at once using a private address for rank 0. Use `1` as the last argument
+on all ranks if rank 0 connects to rank 1 on port 1. This test assumes GID
+index 3 and uses TCP ports 29671, 29672, 29681 and 29682 on rank 0.
+Check that all three ranks print PASS.
+
 ## Settings
 
 Copy [`scripts/cluster3.conf.example`](../scripts/cluster3.conf.example) to `cluster.conf`. What differs from four Sparks:
