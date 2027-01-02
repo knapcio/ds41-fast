@@ -1086,6 +1086,19 @@ ds41_status_t ds41_engine_prefix_stats(const ds41_engine_t* engine, ds41_prefix_
     return DS41_OK;
 }
 
+ds41_status_t ds41_engine_metrics_with_parked_kv(const ds41_engine_t* engine, ds41_metrics_t* out_metrics,
+                                                 uint64_t* out_parked_tokens) {
+    if (!engine || !out_metrics || !out_parked_tokens) return DS41_ERR_INVALID_ARG;
+    try {
+        std::lock_guard<std::mutex> lk(const_cast<ds41_engine_t*>(engine)->mu);
+        *out_metrics = engine->metrics;
+        *out_parked_tokens = 0; // The mock keeps prompt IDs, not parked KV.
+        return DS41_OK;
+    } catch (...) {
+        return DS41_ERR_INTERNAL;
+    }
+}
+
 ds41_status_t ds41_engine_metrics(const ds41_engine_t* engine, ds41_metrics_t* out_metrics) {
     if (!engine || !out_metrics) return DS41_ERR_INVALID_ARG;
     *out_metrics = engine->metrics;

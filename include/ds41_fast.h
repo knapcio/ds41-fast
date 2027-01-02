@@ -424,6 +424,12 @@ ds41_status_t ds41_engine_idle_tick(ds41_engine_t* engine, uint32_t* next_ms);
 ds41_status_t ds41_engine_health_generate(ds41_engine_t* engine, uint32_t timeout_ms);
 ds41_status_t ds41_engine_metrics(const ds41_engine_t* engine, ds41_metrics_t* out_metrics);
 
+// Optional snapshot for monitoring. Parked tokens use admission accounting:
+// live donor links between parked slots count once. Active sequence lengths
+// can overlap parked prefixes. Their sum is not a physical memory measure.
+ds41_status_t ds41_engine_metrics_with_parked_kv(const ds41_engine_t* engine, ds41_metrics_t* out_metrics,
+                                                 uint64_t* out_parked_tokens);
+
 // Prefix-cache observability (optional symbols, added after ABI v2 without changing it: the
 // frontend resolves them with dlsym and treats a missing symbol as "not reported").
 #define DS41_PREFIX_KIND_MISS   0u  // cold prefill of the whole prompt

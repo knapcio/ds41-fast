@@ -2939,7 +2939,7 @@ struct EngineDriver {
     kv_pool_tokens: u32,
     profile: bool,
     inbox: Arc<DriverQueue>,
-    cached_metrics: Arc<Mutex<ffi::Ds41Metrics>>,
+    cached_metrics: Arc<Mutex<(ffi::Ds41Metrics, Option<u64>)>>,
     cached_prefix_stats: Arc<Mutex<Option<ffi::Ds41PrefixStats>>>,
     metrics_requested: Arc<AtomicBool>,
     queued_submits: Arc<AtomicU64>,
@@ -2988,7 +2988,7 @@ impl EngineDriver {
         let grammar_enabled = engine.supports_grammar_mask();
         let budget_enabled = engine.supports_free_tokens();
         let token_filters = engine.supports_token_filters();
-        let initial_metrics = engine.metrics();
+        let initial_metrics = engine.metrics_with_parked_kv();
         let inbox = Arc::new(DriverQueue::default());
         let cached_metrics = Arc::new(Mutex::new(initial_metrics));
         let cached_prefix_stats = Arc::new(Mutex::new(engine.prefix_stats()));
@@ -3482,6 +3482,10 @@ impl EngineDriver {
     }
 
     fn metrics(&self) -> ffi::Ds41Metrics {
+        self.metrics_with_parked_kv().0
+    }
+
+    fn metrics_with_parked_kv(&self) -> (ffi::Ds41Metrics, Option<u64>) {
         self.metrics_requested.store(true, Ordering::Release);
         *self
             .cached_metrics
@@ -3571,15 +3575,15 @@ fn reap_unreachable(
 
 /// Metrics snapshots the driver thread refreshes for HTTP handlers.
 struct MetricsCache {
-    metrics: Arc<Mutex<ffi::Ds41Metrics>>,
+    metrics: Arc<Mutex<(ffi::Ds41Metrics, Option<u64>)>>,
     prefix: Arc<Mutex<Option<ffi::Ds41PrefixStats>>>,
 }
 
 impl MetricsCache {
     fn refresh(&self, engine: &ffi::LoadedEngine) -> ffi::Ds41Metrics {
-        let m = engine.metrics();
+        let (m, parked) = engine.metrics_with_parked_kv();
         if let Ok(mut mg) = self.metrics.lock() {
-            *mg = m;
+            *mg = (m, parked);
         }
         let p = engine.prefix_stats();
         if let Ok(mut pg) = self.prefix.lock() {
@@ -3822,7 +3826,11 @@ fn driver_loop(
                 {
                     drop(guard);
                     idle_tick = match engine.idle_tick() {
-                        Ok(next) => next,
+                        Ok(next) => {
+                            // Idle maintenance can evict parked prefixes without another step.
+                            cached_metrics.refresh(&engine);
+                            next
+                        }
                         Err(rc) => {
                             if rc == ffi::DS41_ERR_INTERNAL {
                                 let mut none_tick = None;
@@ -4781,6 +4789,9 @@ trait EngineBackend {
         }
     }
     fn metrics_snapshot(&self) -> ffi::Ds41Metrics;
+    fn metrics_with_parked_kv_snapshot(&self) -> (ffi::Ds41Metrics, Option<u64>) {
+        (self.metrics_snapshot(), None)
+    }
     fn prefix_stats_snapshot(&self) -> Option<ffi::Ds41PrefixStats> {
         None
     }
@@ -4974,6 +4985,10 @@ impl EngineBackend for EngineDriver {
         self.metrics()
     }
 
+    fn metrics_with_parked_kv_snapshot(&self) -> (ffi::Ds41Metrics, Option<u64>) {
+        self.metrics_with_parked_kv()
+    }
+
     fn prefix_stats_snapshot(&self) -> Option<ffi::Ds41PrefixStats> {
         self.metrics();
         *self.cached_prefix_stats.lock().unwrap_or_else(|e| e.into_inner())
@@ -5159,6 +5174,10 @@ impl EngineBackend for ffi::LoadedEngine {
 
     fn metrics_snapshot(&self) -> ffi::Ds41Metrics {
         self.metrics()
+    }
+
+    fn metrics_with_parked_kv_snapshot(&self) -> (ffi::Ds41Metrics, Option<u64>) {
+        self.metrics_with_parked_kv()
     }
 
     fn max_slots(&self) -> u32 {
@@ -6781,6 +6800,14 @@ struct EngineLimits {
     queue_depth: u64,
     max_slots: u32,
     kv_pool_tokens: u32,
+}
+
+fn append_parked_kv(body: &mut String, parked: Option<u64>) {
+    if let Some(tokens) = parked {
+        body.push_str(&format!(
+            "# TYPE ds41_kv_parked_tokens gauge\nds41_kv_parked_tokens {tokens}\n"
+        ));
+    }
 }
 
 fn format_prometheus_with_limits(m: &ffi::Ds41Metrics, limits: EngineLimits) -> String {
@@ -9001,14 +9028,16 @@ fn handle_http_with_backend<B: EngineBackend>(
             )
         }
         ("GET", "/metrics") => {
+            let (metrics, parked) = backend.metrics_with_parked_kv_snapshot();
             let mut body = format_prometheus_with_limits(
-                &backend.metrics_snapshot(),
+                &metrics,
                 EngineLimits {
                     queue_depth: backend.queue_depth(),
                     max_slots: backend.max_slots(),
                     kv_pool_tokens: backend.kv_pool_tokens(),
                 },
             );
+            append_parked_kv(&mut body, parked);
             if let Some(ps) = backend.prefix_stats_snapshot() {
                 body.push_str(&format_prefix_prometheus(&ps));
             }
@@ -11601,6 +11630,22 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
     }
 
     #[test]
+    fn parked_kv_gauge_distinguishes_missing_zero_and_nonzero() {
+        let mut body = String::new();
+        append_parked_kv(&mut body, None);
+        assert!(body.is_empty());
+        for tokens in [0, 131072] {
+            body.clear();
+            append_parked_kv(&mut body, Some(tokens));
+            assert_eq!(body, format!("# TYPE ds41_kv_parked_tokens gauge\nds41_kv_parked_tokens {tokens}\n"));
+        }
+        let eng = Arc::new(ffi::LoadedEngine::load(default_lib_path(), 2).unwrap());
+        assert_eq!(eng.metrics_with_parked_kv().1, Some(0));
+        let driver = EngineDriver::with_coalesce_us(eng, 0);
+        assert_eq!(driver.metrics_with_parked_kv_snapshot().1, Some(0));
+    }
+
+    #[test]
     fn test_top_p_top_k_and_prometheus_metrics() {
         let lib = default_lib_path();
         let eng = ffi::LoadedEngine::load(lib, 16).expect("load mock lib");
@@ -12732,6 +12777,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(m_resp.starts_with("HTTP/1.1 200 OK"));
         assert!(m_resp.contains("ds41_queue_depth 0\n"), "m_resp={m_resp}");
         assert!(m_resp.contains("# TYPE ds41_slots_total gauge\nds41_slots_total 16\n"), "m_resp={m_resp}");
+        assert!(m_resp.contains("# TYPE ds41_kv_parked_tokens gauge\nds41_kv_parked_tokens 0\n"), "m_resp={m_resp}");
         assert!(
             m_resp.contains(&format!(
                 "# TYPE ds41_kv_pool_tokens gauge\nds41_kv_pool_tokens {}\n",
