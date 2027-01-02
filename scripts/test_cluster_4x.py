@@ -409,7 +409,7 @@ class LauncherTests(unittest.TestCase):
         self.invoke(script=START3, DS41_TP3_CHAIN="2", reject="must be 0 or 1")
         self.invoke(script=START3, DS41_TP3_CHAIN="1", DS41_TP3_SWITCHED="1", reject="mutually exclusive")
         self.invoke(script=START3, DS41_TP3_CHAIN="1", DS41_VERBS="a:3,b:3", reject="exactly four")
-        self.invoke(script=START3, DS41_ENV="DS41_TP3_CHAIN=1", reject="cannot override")
+        self.invoke(script=START3, config="DS41_ENV=(DS41_TP3_CHAIN=1)", reject="cannot override")
         for size in (1, 2, 4):
             self.invoke(f"--world-size={size}", DS41_TP3_CHAIN="1", reject="needs three nodes")
 
