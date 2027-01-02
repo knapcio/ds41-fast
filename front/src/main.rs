@@ -9012,6 +9012,7 @@ fn handle_http_with_backend<B: EngineBackend>(
             if let Some(ps) = backend.prefix_stats_snapshot() {
                 body.push_str(&format_prefix_prometheus(&ps));
             }
+            body.push_str(&tool_recall::global().prometheus());
             if vision_cache::global().is_active() {
                 body.push_str(&vision_cache::global().prometheus());
             }
@@ -10887,6 +10888,20 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
         assert!(resp_h.starts_with("HTTP/1.1 200 OK"));
         let resp_m = handle_http(&eng, "GET /metrics HTTP/1.1\r\n\r\n");
         assert!(resp_m.contains("ds41_steps_total"));
+        for (suffix, kind) in [
+            ("hits_total", "counter"),
+            ("restores_total", "counter"),
+            ("misses_total", "counter"),
+            ("entries", "gauge"),
+            ("bytes", "gauge"),
+        ] {
+            let name = format!("ds41_tool_recall_{suffix}");
+            assert!(resp_m.contains(&format!("# TYPE {name} {kind}\n")), "missing type for {name}");
+            let prefix = format!("{name} ");
+            let mut samples = resp_m.lines().filter_map(|line| line.strip_prefix(&prefix));
+            assert!(samples.next().is_some_and(|s| s.parse::<u64>().is_ok()), "missing or invalid {name}");
+            assert!(samples.next().is_none(), "duplicate {name}");
+        }
 
         let chat_json_req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\r\n\
             {\"model\":\"deepseek-v4.1-flash-1214\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello <｜Assistant｜>\"}],\"temperature\":0,\"max_tokens\":4,\"stream\":false}";

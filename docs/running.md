@@ -346,6 +346,14 @@ A follow-up turn reuses the KV state of the conversation so far instead of prefi
 
 If your client treats the tools as an unordered set, the [Python example](../tools/stable_tool_order.py) shows how to sort ordinary function definitions by name. Call `stable_tool_order(tools)` on the current authorized list on **every** turn, including the first. Skip this step if you use position to indicate priority or set cache boundaries.
 
+**Tool call arguments.** When a client sends back an earlier tool call, the frontend can restore the order and spelling of the arguments the model wrote. `/metrics` counts lookups across all requests in the server process. A single request can replay several calls. Calls with an empty ID, name or parameter list skip the lookup.
+
+- `ds41_tool_recall_hits_total` counts matches on call ID, qualified tool name and equivalent argument values. `ds41_tool_recall_restores_total` counts the **subset** of hits where the parsed parameters differed, for example reordered keys or `42` in place of `42.0`.
+- `ds41_tool_recall_misses_total` counts lookups with no match, including calls with a changed value or an evicted ID.
+- `ds41_tool_recall_entries` and `ds41_tool_recall_bytes` show the current entry count and the estimated host bytes charged to the cache limit.
+
+A match preserves this part of the prompt. Check `usage.prompt_tokens_details.cached_tokens` for actual KV reuse.
+
 Cached state is shared across requests, so turn caching off for multi-tenant serving: the time to the first token and `cached_tokens` show whether someone else has sent the same beginning. `DS41_PREFIX_SPLIT=1` extends this to beginnings from 512 tokens on. To measure cold prefill, add `DS41_PREFIX_PARK=0` to the `DS41_ENV` array of your `cluster.conf` and relaunch:
 
 ```bash

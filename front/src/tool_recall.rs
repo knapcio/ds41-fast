@@ -54,6 +54,9 @@ struct Shard {
     head: Option<usize>,
     tail: Option<usize>,
     bytes: usize,
+    hits: u64,
+    restores: u64,
+    misses: u64,
     max_entries: usize,
     max_bytes: usize,
     max_entry_bytes: usize,
@@ -68,6 +71,9 @@ impl Shard {
             head: None,
             tail: None,
             bytes: 0,
+            hits: 0,
+            restores: 0,
+            misses: 0,
             max_entries: max_entries.max(1),
             max_bytes: max_bytes.max(1),
             max_entry_bytes,
@@ -281,7 +287,38 @@ impl ToolCallRecallCache {
         }
         let shard = &self.shards[Self::shard_index(call_id)];
         let mut guard = shard.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.recall(call_id, name, incoming_params)
+        let result = guard.recall(call_id, name, incoming_params);
+        if let Some(params) = &result {
+            guard.hits += 1;
+            // A canonical match only needs restoration if the parsed arguments differ.
+            if params.as_slice() != incoming_params {
+                guard.restores += 1;
+            }
+        } else {
+            guard.misses += 1;
+        }
+        result
+    }
+
+    pub fn prometheus(&self) -> String {
+        // Read one shard at a time. The gauges use the LRU's own size accounting.
+        let (mut hits, mut restores, mut misses) = (0u64, 0u64, 0u64);
+        let (mut entries, mut bytes) = (0usize, 0usize);
+        for shard in &self.shards {
+            let guard = shard.lock().unwrap_or_else(PoisonError::into_inner);
+            hits += guard.hits;
+            restores += guard.restores;
+            misses += guard.misses;
+            entries += guard.map.len();
+            bytes += guard.bytes;
+        }
+        format!(
+            "# TYPE ds41_tool_recall_hits_total counter\nds41_tool_recall_hits_total {hits}\n\
+             # TYPE ds41_tool_recall_restores_total counter\nds41_tool_recall_restores_total {restores}\n\
+             # TYPE ds41_tool_recall_misses_total counter\nds41_tool_recall_misses_total {misses}\n\
+             # TYPE ds41_tool_recall_entries gauge\nds41_tool_recall_entries {entries}\n\
+             # TYPE ds41_tool_recall_bytes gauge\nds41_tool_recall_bytes {bytes}\n"
+        )
     }
 
     #[cfg(test)]
@@ -543,6 +580,62 @@ mod tests {
         }
     }
 
+    fn check_metrics(cache: &ToolCallRecallCache, hits: u64, restores: u64, misses: u64) {
+        let metrics = cache.prometheus();
+        for (suffix, expected) in [
+            ("hits_total", hits),
+            ("restores_total", restores),
+            ("misses_total", misses),
+            ("entries", cache.len() as u64),
+            ("bytes", cache.total_bytes() as u64),
+        ] {
+            let row = format!("ds41_tool_recall_{suffix} {expected}");
+            assert!(metrics.lines().any(|line| line == row), "missing {row} in {metrics}");
+        }
+    }
+
+    #[test]
+    fn metrics_distinguish_unchanged_hits_restores_and_misses() {
+        let cache = ToolCallRecallCache::new(64, 1024 * 1024, 65_536);
+        let call = ToolCall {
+            name: "read".to_string(),
+            params: vec![tp("path", true, "a"), tp("line", false, "42.0")],
+        };
+        check_metrics(&cache, 0, 0, 0);
+        assert!(cache.record("a", &call));
+        assert!(cache.record("b", &call));
+        // Empty inputs bypass the lookup.
+        assert!(cache.recall("", "read", &call.params).is_none());
+        assert!(cache.recall("a", "", &call.params).is_none());
+        assert!(cache.recall("a", "read", &[]).is_none());
+        check_metrics(&cache, 0, 0, 0);
+
+        assert!(cache.recall("a", "read", &call.params).is_some());
+        check_metrics(&cache, 1, 0, 0);
+        let mut reordered = call.params.clone();
+        reordered.reverse();
+        assert!(cache.recall("b", "read", &reordered).is_some());
+        let mut params = call.params.clone();
+        params[1].value = "42".to_string();
+        assert!(cache.recall("a", "read", &params).is_some());
+        check_metrics(&cache, 3, 2, 0);
+
+        params[1].value = "43".to_string();
+        assert!(cache.recall("a", "read", &params).is_none());
+        assert!(cache.recall("a", "other", &call.params).is_none());
+        assert!(cache.recall("unknown", "read", &call.params).is_none());
+        check_metrics(&cache, 3, 2, 3);
+
+        // Replacing an entry changes its byte charge without adding a lookup or a key.
+        let before = cache.total_bytes();
+        params[0].value = "longer path".to_string();
+        assert!(cache.record("a", &ToolCall { name: call.name, params }));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.total_bytes() > before);
+        check_metrics(&cache, 3, 2, 3);
+        assert_eq!(cache.prometheus(), cache.prometheus(), "scrapes must be read-only");
+    }
+
     #[test]
     fn recalls_original_key_order_and_nested_json_on_alphabetized_replay() {
         let cache = ToolCallRecallCache::new(64, 1024 * 1024, 65_536);
@@ -671,6 +764,7 @@ mod tests {
         assert!(cache.recall(&same_shard_ids[0], "f", &c0.params).is_some());
         assert!(cache.recall(&same_shard_ids[2], "f", &c2.params).is_some());
         assert_eq!(cache.len(), 2);
+        check_metrics(&cache, 3, 0, 1);
 
         // Byte cap & max_entry_bytes enforcement
         let tiny_cap = ToolCallRecallCache::new(1024, 16 * 1024, 512);
@@ -680,6 +774,7 @@ mod tests {
         };
         assert!(!tiny_cap.record("call_big_entry", &oversized));
         assert_eq!(tiny_cap.len(), 0);
+        check_metrics(&tiny_cap, 0, 0, 0);
 
         let small = ToolCall {
             name: "write_file".to_string(),
@@ -689,5 +784,6 @@ mod tests {
             let _ = tiny_cap.record(&format!("call_cap_{i}"), &small);
         }
         assert!(tiny_cap.total_bytes() <= 16 * 1024);
+        check_metrics(&tiny_cap, 0, 0, 0);
     }
 }
