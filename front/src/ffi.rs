@@ -378,6 +378,7 @@ type EarlyTokensFn = unsafe extern "C" fn(*mut c_void, *const Ds41StepToken, usi
 type FnStepEarly =
     unsafe extern "C" fn(*mut c_void, *mut Ds41StepToken, usize, *mut usize, EarlyTokensFn, *mut c_void) -> i32;
 type FnHealth = unsafe extern "C" fn(*mut c_void, u32) -> i32;
+type FnMetricsWithParkedKv = unsafe extern "C" fn(*const c_void, *mut Ds41Metrics, *mut u64) -> i32;
 type FnMetrics = unsafe extern "C" fn(*const c_void, *mut Ds41Metrics) -> i32;
 type FnPrefixInfo = unsafe extern "C" fn(*const c_void, u64, *mut Ds41PrefixInfo) -> i32;
 type FnSetStreamSlack = unsafe extern "C" fn(*mut c_void, i64) -> i32;
@@ -615,6 +616,7 @@ pub struct LoadedEngine {
     #[allow(dead_code)]
     fn_health: FnHealth,
     fn_metrics: FnMetrics,
+    fn_metrics_with_parked_kv: Option<FnMetricsWithParkedKv>,
     // Optional (resolved with dlsym, absent in older libraries).
     fn_prefix_info: Option<FnPrefixInfo>,
     fn_prefix_stats: Option<FnPrefixStats>,
@@ -740,6 +742,9 @@ impl LoadedEngine {
             let fn_step_early: Option<FnStepEarly> =
                 sym("ds41_engine_step_early").ok().map(|p| std::mem::transmute::<*mut c_void, FnStepEarly>(p));
             let fn_health: FnHealth = std::mem::transmute(sym("ds41_engine_health_generate")?);
+            let fn_metrics_with_parked_kv = sym("ds41_engine_metrics_with_parked_kv")
+                .ok()
+                .map(|p| std::mem::transmute::<*mut c_void, FnMetricsWithParkedKv>(p));
             let fn_metrics: FnMetrics = std::mem::transmute(sym("ds41_engine_metrics")?);
             let fn_prefix_info: Option<FnPrefixInfo> =
                 sym("ds41_engine_prefix_info").ok().map(|p| std::mem::transmute::<*mut c_void, FnPrefixInfo>(p));
@@ -847,6 +852,7 @@ impl LoadedEngine {
                 fn_step_early,
                 fn_health,
                 fn_metrics,
+                fn_metrics_with_parked_kv,
                 fn_prefix_info,
                 fn_prefix_stats,
                 fn_submit_images,
@@ -1377,6 +1383,18 @@ impl LoadedEngine {
             std::mem::forget(hooks);
         }
         rc
+    }
+
+    /// Older libraries only report active tokens. Keep that distinct from zero parked tokens.
+    pub fn metrics_with_parked_kv(&self) -> (Ds41Metrics, Option<u64>) {
+        if let Some(f) = self.fn_metrics_with_parked_kv {
+            let mut m = Ds41Metrics::default();
+            let mut parked = 0;
+            if unsafe { f(self.eng, &mut m, &mut parked) } == 0 {
+                return (m, Some(parked));
+            }
+        }
+        (self.metrics(), None)
     }
 
     pub fn metrics(&self) -> Ds41Metrics {
