@@ -3,6 +3,7 @@
 #include "ds41_ctrl_fastpath.hpp"
 #include "ds41_engram_prewarm.hpp"
 #include "ds41_kv_grow.hpp"
+#include "ds41_kv_layout.hpp"
 #include "ds41_kv_make_room.hpp"
 #include "ds41_kv_vmm.hpp"
 #include "ds41_nvme_kv_tier.hpp"
@@ -313,6 +314,52 @@ static void test_granule_refcounts_and_interior_unmap() {
     REQ_CHECK(st.mapped_slabs() == 0);
     REQ_CHECK(st.physical_mapped_bytes() == 0u);
     REQ_CHECK(be.count_mapped() == 0u);
+}
+
+static void test_resident_tokens_with_shared_vmm_pages() {
+    using namespace ds41::kv_layout;
+    struct Pool {
+        ElasticKvVmm vmm;
+        int len[2]{};
+        std::vector<int32_t> table[2][ds41::kNumKvSources];
+        int max_slots() const { return 2; }
+        int kv_pool_tokens() const { return 4096; }
+        int slot_seq_len(int slot) const { return len[slot]; }
+        const auto& slot_page_table(int slot, int src) const { return table[slot][src]; }
+        int used_pages() const { return vmm.used_pages(); }
+    } pool;
+    const size_t bytes[] = {18432, 4352};
+    REQ_CHECK(pool.vmm.init(4096, 2048, 2u << 20, 2, bytes));
+    FakeVmmBackend backend;
+    backend.init_from(pool.vmm);
+    REQ_CHECK(pool.vmm.map_slabs({0, 1}, backend) == MapResult::kOk);
+    REQ_CHECK(resident_tokens(pool) == 0); // A mapped slab alone holds no tokens.
+
+    int shared[ds41::kNumKvSources]{};
+    auto fork_at = [&](int tokens) {
+        for (int src = 0; src < ds41::kNumKvSources; ++src) {
+            const auto& donor = pool.table[0][src];
+            auto& child = pool.table[1][src];
+            kv_release_fork_table(child, shared[src], [&](int32_t p) { REQ_CHECK(pool.vmm.free_page(p)); });
+            const auto plan = kv_fork_pages(tokens, tokens, ds41::kKvCompressRatios[src], static_cast<int>(donor.size()));
+            REQ_CHECK(kv_build_fork_table(child, donor, plan, shared[src], [&] { return pool.vmm.alloc_page(); }));
+            if (plan.copy_tail) REQ_CHECK(child.back() != donor[plan.shared]);
+        }
+        pool.len[1] = tokens;
+    };
+    pool.len[0] = 256;
+    for (int src = 0; src < ds41::kNumKvSources; ++src) {
+        const int pages = pool.len[0] / ds41::kKvCompressRatios[src] / kKvPageTokens;
+        for (int i = 0; i < pages; ++i) pool.table[0][src].push_back(pool.vmm.alloc_page());
+    }
+    fork_at(256);
+    REQ_CHECK(pool.used_pages() == 10 && resident_tokens(pool) == 256);
+    fork_at(130); // Share 128 tokens. Each source copies its partial tail to a private page.
+    REQ_CHECK(pool.used_pages() == 14 && resident_tokens(pool) == 258);
+    REQ_CHECK(pool.vmm.unmap_slabs({1}, backend));
+    REQ_CHECK(resident_tokens(pool) == 258);
+    fork_at(0);
+    REQ_CHECK(pool.used_pages() == 10 && resident_tokens(pool) == 256);
 }
 
 static void test_driver_fault_injection_and_quarantine() {
@@ -2750,6 +2797,7 @@ void test_lazy_vision_kv_reserve_and_combined_make_room() {
 int main() {
     test_lowest_free_bitmap();
     test_granule_refcounts_and_interior_unmap();
+    test_resident_tokens_with_shared_vmm_pages();
     test_driver_fault_injection_and_quarantine();
     test_zero_heap_allocations_on_hot_tx_path();
     test_slow_pages_refuse_in_time_and_get_further();

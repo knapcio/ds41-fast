@@ -1389,16 +1389,18 @@ impl LoadedEngine {
 
     pub fn metrics(&self) -> Ds41Metrics {
         unsafe {
-            let mut m = Ds41Metrics::default();
-            let mut resident = u32::MAX;
             if let Some(read) = self.fn_metrics_resident {
-                if read(self.eng, &mut m, &mut resident) != DS41_OK {
-                    resident = u32::MAX;
+                let mut m = Ds41Metrics::default();
+                let mut resident = u32::MAX;
+                if read(self.eng, &mut m, &mut resident) == DS41_OK {
+                    m.kv_resident_tokens = resident;
+                    return m;
                 }
-            } else {
-                (self.fn_metrics)(self.eng, &mut m);
             }
-            m.kv_resident_tokens = resident;
+            // Discard both outputs on error, just as if the optional symbol were missing.
+            let mut m = Ds41Metrics::default();
+            (self.fn_metrics)(self.eng, &mut m);
+            m.kv_resident_tokens = u32::MAX;
             m
         }
     }
@@ -1416,6 +1418,33 @@ impl Drop for LoadedEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_metrics_fall_back_to_the_base_snapshot() {
+        unsafe extern "C" fn extended(_: *const c_void, m: *mut Ds41Metrics, resident: *mut u32) -> i32 {
+            (*m).active_slots = 2;
+            *resident = 4096;
+            DS41_OK
+        }
+        unsafe extern "C" fn failing(e: *const c_void, m: *mut Ds41Metrics, resident: *mut u32) -> i32 {
+            extended(e, m, resident); // Neither partial output is valid on error.
+            DS41_ERR_INTERNAL
+        }
+        let mut eng = LoadedEngine::load(crate::default_lib_path(), 16).expect("load mock lib");
+        let params = Ds41ReqParams {
+            request_id: 7, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0,
+            max_tokens: 6, reasoning_effort: 0, thinking_mode: 0,
+        };
+        assert_eq!(eng.submit(&params, &[0, 10, 20, 30]), DS41_OK);
+        eng.fn_metrics_resident = Some(extended);
+        let m = eng.metrics();
+        assert_eq!((m.active_slots, m.kv_resident_tokens), (2, 4096));
+        for reader in [Some(failing as FnMetricsResident), None] {
+            eng.fn_metrics_resident = reader;
+            let m = eng.metrics();
+            assert_eq!((m.active_slots, m.kv_resident_tokens), (1, u32::MAX));
+        }
+    }
 
     #[test]
     fn encode_leaves_out_half_a_character() {
