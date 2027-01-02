@@ -351,6 +351,8 @@ public:
         ds41::comm::GpuDirectRingControl* control_host() const noexcept { return ctrl.get(); }
     } ring_alloc_;
     struct RingProxy { void stop() noexcept {} } ring_proxy_;
+    struct Relay { bool failed() const noexcept { return false; } };
+    Relay* chain_relay_ = nullptr;
     std::mutex ring_fault_mu_;
     bool ring_fault_logged_ = false, ring_direct_enabled_ = true, ring_ops_pending_ = false;
     bool worker_shutdown_ = false;
