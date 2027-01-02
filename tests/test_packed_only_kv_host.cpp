@@ -46,6 +46,20 @@ void check_layout() {
     }
     const auto odd = kv_pool_layout(1, 513, 40, 65, true);
     assert(odd.pages == 25 && odd.pages_per_slot == 2);
+
+    // Two slots each reference 128 tokens (five pages) and a private tail.
+    struct Pool {
+        int used;
+        int max_slots() const { return 2; }
+        int kv_pool_tokens() const { return 4096; }
+        int slot_seq_len(int i) const { return 128 + 2 * (i + 1); }
+        std::vector<int> slot_page_table(int, int src) const {
+            return std::vector<int>(1 + 2 / ds41::kKvCompressRatios[src]);
+        }
+        int used_pages() const { return used; }
+    };
+    assert(resident_tokens(Pool{18}) == 262); // independent prefixes
+    assert(resident_tokens(Pool{13}) == 134); // one shared 128-token prefix
 }
 
 void check_mla() {

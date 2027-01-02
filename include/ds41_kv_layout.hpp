@@ -3,6 +3,7 @@
 #include "ds41_config.h"
 #include "ds41_c1_decode.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -197,6 +198,22 @@ inline void kv_release_tail(std::vector<int32_t>& table, std::vector<int32_t>& f
         if (table.back() >= 0) free_pages.push_back(table.back());
         table.pop_back();
     }
+}
+
+// All live slot lengths, including parked prefixes. Extra page references are
+// shared entries, not extra data. As in kv_pool_layout, 5 entries represent
+// 2 tokens across the four sources. No page walk or GPU synchronization.
+template <class Pool>
+inline uint32_t resident_tokens(const Pool& pool) noexcept {
+    int64_t tokens = 0, refs = 0;
+    for (int slot = 0; slot < pool.max_slots(); ++slot) {
+        tokens += pool.slot_seq_len(slot);
+        for (int src = 0; src < kNumKvSources; ++src)
+            refs += static_cast<int64_t>(pool.slot_page_table(slot, src).size());
+    }
+    const int64_t shared = std::max<int64_t>(0, refs - pool.used_pages());
+    tokens -= shared * kKvPageTokens * 2 / 5;
+    return static_cast<uint32_t>(std::clamp<int64_t>(tokens, 0, pool.kv_pool_tokens()));
 }
 
 // Device allocations only. Host page tables and the pinned SWA source mirror

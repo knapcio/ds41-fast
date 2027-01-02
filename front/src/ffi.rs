@@ -285,7 +285,10 @@ pub struct Ds41Metrics {
     pub kv_used_tokens: u32,
     pub emitted_tokens_total: u64,
     pub spec_slot_steps_total: u64,
+    // Rust-only tail after the original C layout. Filled via a separate out pointer.
+    pub kv_resident_tokens: u32,
 }
+const _: () = assert!(std::mem::offset_of!(Ds41Metrics, kv_resident_tokens) == 72);
 
 extern "C" {
     fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
@@ -379,6 +382,7 @@ type FnStepEarly =
     unsafe extern "C" fn(*mut c_void, *mut Ds41StepToken, usize, *mut usize, EarlyTokensFn, *mut c_void) -> i32;
 type FnHealth = unsafe extern "C" fn(*mut c_void, u32) -> i32;
 type FnMetrics = unsafe extern "C" fn(*const c_void, *mut Ds41Metrics) -> i32;
+type FnMetricsResident = unsafe extern "C" fn(*const c_void, *mut Ds41Metrics, *mut u32) -> i32;
 type FnPrefixInfo = unsafe extern "C" fn(*const c_void, u64, *mut Ds41PrefixInfo) -> i32;
 type FnSetStreamSlack = unsafe extern "C" fn(*mut c_void, i64) -> i32;
 type FnPrefixStats = unsafe extern "C" fn(*const c_void, *mut Ds41PrefixStats) -> i32;
@@ -615,6 +619,7 @@ pub struct LoadedEngine {
     #[allow(dead_code)]
     fn_health: FnHealth,
     fn_metrics: FnMetrics,
+    fn_metrics_resident: Option<FnMetricsResident>,
     // Optional (resolved with dlsym, absent in older libraries).
     fn_prefix_info: Option<FnPrefixInfo>,
     fn_prefix_stats: Option<FnPrefixStats>,
@@ -741,6 +746,8 @@ impl LoadedEngine {
                 sym("ds41_engine_step_early").ok().map(|p| std::mem::transmute::<*mut c_void, FnStepEarly>(p));
             let fn_health: FnHealth = std::mem::transmute(sym("ds41_engine_health_generate")?);
             let fn_metrics: FnMetrics = std::mem::transmute(sym("ds41_engine_metrics")?);
+            let fn_metrics_resident = sym("ds41_engine_metrics_with_resident").ok()
+                .map(|p| std::mem::transmute::<*mut c_void, FnMetricsResident>(p));
             let fn_prefix_info: Option<FnPrefixInfo> =
                 sym("ds41_engine_prefix_info").ok().map(|p| std::mem::transmute::<*mut c_void, FnPrefixInfo>(p));
             let fn_prefix_stats: Option<FnPrefixStats> =
@@ -847,6 +854,7 @@ impl LoadedEngine {
                 fn_step_early,
                 fn_health,
                 fn_metrics,
+                fn_metrics_resident,
                 fn_prefix_info,
                 fn_prefix_stats,
                 fn_submit_images,
@@ -1381,8 +1389,18 @@ impl LoadedEngine {
 
     pub fn metrics(&self) -> Ds41Metrics {
         unsafe {
+            if let Some(read) = self.fn_metrics_resident {
+                let mut m = Ds41Metrics::default();
+                let mut resident = u32::MAX;
+                if read(self.eng, &mut m, &mut resident) == DS41_OK {
+                    m.kv_resident_tokens = resident;
+                    return m;
+                }
+            }
+            // Discard both outputs on error, just as if the optional symbol were missing.
             let mut m = Ds41Metrics::default();
             (self.fn_metrics)(self.eng, &mut m);
+            m.kv_resident_tokens = u32::MAX;
             m
         }
     }
@@ -1400,6 +1418,33 @@ impl Drop for LoadedEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_metrics_fall_back_to_the_base_snapshot() {
+        unsafe extern "C" fn extended(_: *const c_void, m: *mut Ds41Metrics, resident: *mut u32) -> i32 {
+            (*m).active_slots = 2;
+            *resident = 4096;
+            DS41_OK
+        }
+        unsafe extern "C" fn failing(e: *const c_void, m: *mut Ds41Metrics, resident: *mut u32) -> i32 {
+            extended(e, m, resident); // Neither partial output is valid on error.
+            DS41_ERR_INTERNAL
+        }
+        let mut eng = LoadedEngine::load(crate::default_lib_path(), 16).expect("load mock lib");
+        let params = Ds41ReqParams {
+            request_id: 7, seed: 1, temperature: 0.0, top_p: 1.0, top_k: 0,
+            max_tokens: 6, reasoning_effort: 0, thinking_mode: 0,
+        };
+        assert_eq!(eng.submit(&params, &[0, 10, 20, 30]), DS41_OK);
+        eng.fn_metrics_resident = Some(extended);
+        let m = eng.metrics();
+        assert_eq!((m.active_slots, m.kv_resident_tokens), (2, 4096));
+        for reader in [Some(failing as FnMetricsResident), None] {
+            eng.fn_metrics_resident = reader;
+            let m = eng.metrics();
+            assert_eq!((m.active_slots, m.kv_resident_tokens), (1, u32::MAX));
+        }
+    }
 
     #[test]
     fn encode_leaves_out_half_a_character() {

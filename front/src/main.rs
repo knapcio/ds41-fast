@@ -3834,6 +3834,11 @@ fn driver_loop(
                             None
                         }
                     };
+                    // Refresh after idle maintenance even if no new request arrives.
+                    if last_metrics_refresh.elapsed() >= METRICS_REFRESH_INTERVAL {
+                        cached_metrics.refresh(&engine);
+                        last_metrics_refresh = Instant::now();
+                    }
                     guard = queue.inbox.lock().unwrap_or_else(|e| e.into_inner());
                 }
             }
@@ -6794,7 +6799,7 @@ fn format_prometheus_with_limits(m: &ffi::Ds41Metrics, limits: EngineLimits) -> 
     } else {
         0.0
     };
-    format!(
+    let mut text = format!(
         "# TYPE ds41_steps_total counter\nds41_steps_total {}\n\
          # TYPE ds41_draft_tokens_total counter\nds41_draft_tokens_total {}\n\
          # TYPE ds41_accepted_tokens_total counter\nds41_accepted_tokens_total {}\n\
@@ -6829,7 +6834,12 @@ fn format_prometheus_with_limits(m: &ffi::Ds41Metrics, limits: EngineLimits) -> 
         limits.kv_pool_tokens,
         NUMERICAL_FAULTS.load(Ordering::Relaxed),
         SLOW_CLIENTS.load(Ordering::Relaxed),
-    )
+    );
+    if m.kv_resident_tokens != u32::MAX {
+        use std::fmt::Write as _;
+        let _ = writeln!(text, "# TYPE ds41_kv_resident_tokens gauge\nds41_kv_resident_tokens {}", m.kv_resident_tokens);
+    }
+    text
 }
 
 #[cfg(test)]
@@ -11632,10 +11642,17 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             prefix_cache_misses: 2,
             active_slots: 1,
             kv_used_tokens: 256,
+            kv_resident_tokens: 4096,
             emitted_tokens_total: 40,
             spec_slot_steps_total: 10,
         };
         let prom = format_prometheus(&sample_m);
+        assert!(prom.contains("ds41_kv_used_tokens 256\n"));
+        assert!(prom.contains("ds41_kv_resident_tokens 4096\n"));
+        let idle = ffi::Ds41Metrics { kv_resident_tokens: 4096, ..Default::default() };
+        assert!(format_prometheus(&idle).contains("ds41_kv_resident_tokens 4096\n"));
+        let legacy = ffi::Ds41Metrics { kv_resident_tokens: u32::MAX, ..sample_m };
+        assert!(!format_prometheus(&legacy).contains("ds41_kv_resident_tokens"));
         assert!(prom.contains("ds41_accepted_tokens_total 30\n"), "prom={prom}");
         assert!(prom.contains("ds41_emitted_tokens_total 40\n"), "prom={prom}");
         assert!(prom.contains("ds41_prefix_cache_hits 4\n"), "prom={prom}");
@@ -12712,6 +12729,7 @@ You MUST strictly follow the above defined tool name and parameter schemas to in
             prefix_cache_misses: 1,
             active_slots: 2,
             kv_used_tokens: 512,
+            kv_resident_tokens: 4096,
             emitted_tokens_total: 84,
             spec_slot_steps_total: 20,
         };
