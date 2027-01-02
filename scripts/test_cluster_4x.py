@@ -1122,6 +1122,11 @@ case "$script" in
         # worker to enter stop concurrently, like a partially started cluster.
         fake = r"""
 cat >/dev/null
+if [[ $2 == *" snapshot "* ]]; then
+    [[ $MODE != probe_failed || $1 != node1 ]] || exit 255
+    echo "- -"
+    exit 0
+fi
 if [[ $1 == node0 ]]; then
     if [[ $MODE == rollback ]]; then
         for i in {1..200}; do
@@ -1138,7 +1143,7 @@ else
     [[ $MODE == rollback || -f flushed ]] || exit 1
 fi
 """
-        for mode in ("stop", "rollback", "unreachable"):
+        for mode in ("stop", "rollback", "unreachable", "probe_failed"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as work:
                 (Path(work) / "fake-ssh").write_text(fake)
                 env = {k: v for k, v in os.environ.items() if not k.startswith("DS41_")}
@@ -1146,11 +1151,66 @@ fi
                 args = ["--gen", "test"] if mode == "rollback" else []
                 run = subprocess.run(["bash", STOP, *args], cwd=work, env=env, capture_output=True,
                                      text=True, timeout=15)
-                self.assertEqual(run.returncode, int(mode == "unreachable"), run.stderr)
-                self.assertTrue((Path(work) / "worker").exists())
+                self.assertEqual(run.returncode, int(mode in ("unreachable", "probe_failed")), run.stderr)
+                self.assertEqual((Path(work) / "worker").exists(), mode != "probe_failed")
+                if mode == "probe_failed":
+                    self.assertIn("rank 1 (node1): unreachable", run.stderr)
+                    self.assertTrue((Path(work) / "flushed").exists())
                 if mode == "unreachable":
                     self.assertIn("unreachable (ssh exit 255)", run.stderr)
                     self.assertNotIn("rank 1 (node1): stop FAILED", run.stderr)
+
+    def test_stalled_leader_does_not_block_worker_cleanup(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            # Shorten only the local transport budget, not the simulated stall.
+            shutil.copy(COMMON, root)
+            script = STOP.read_text().replace("30 + 2 * DS41_STOP_TIMEOUT", "2")
+            (root / STOP.name).write_text(script)
+            (root / "fake-ssh").write_text(r"""
+cat >/dev/null
+if [[ $2 == *" snapshot "* ]]; then echo "- -"; exit 0; fi
+if [[ $1 == node0 ]]; then
+    trap '' TERM
+    exec sleep 30
+fi
+touch "$1"
+""")
+            env = dict(os.environ, DS41_HOSTS="node0 node1 node2", DS41_SSH="bash fake-ssh")
+            run = subprocess.run(["bash", STOP.name], cwd=root, env=env, capture_output=True,
+                                 text=True, timeout=10)
+            self.assertEqual(run.returncode, 1, run.stderr)
+            self.assertIn("SSH deadline exceeded on node0", run.stdout)
+            self.assertIn("rank 0 (node0): stop FAILED", run.stderr)
+            for worker in ("node1", "node2"):
+                self.assertTrue((root / worker).exists(), run.stderr)
+
+    def test_normal_stop_preserves_replacement_generation(self):
+        # Run the actual remote script against stale PID files. An unguarded
+        # pass would unlink them, even though it cannot signal a live process.
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for name in ("stat", "flock"):
+                (root / name).write_text(STUBS[name])
+                (root / name).chmod(0o755)
+            (root / "fake-ssh").write_text(r"""
+if [[ $1 == node0 && $2 != *" snapshot "* ]]; then
+    for f in rank1.pid rank1-watchdog.pid rank2.pid; do
+        printf '99999999 42 replacement\nmock\n' >"$f"
+    done
+fi
+exec bash -c "$2"
+""")
+            for name in ("rank1.pid", "rank1-watchdog.pid", "rank2-watchdog.pid"):
+                (root / name).write_text("99999999 42 original\nmock\n")
+            env = dict(os.environ, DS41_HOSTS="node0 node1 node2", DS41_SSH="bash fake-ssh",
+                       DS41_RUN_DIR=str(root), PATH=f"{root}:{os.environ['PATH']}")
+            run = subprocess.run(["bash", STOP], cwd=root, env=env, capture_output=True,
+                                 text=True, timeout=10)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            for name in ("rank1.pid", "rank1-watchdog.pid", "rank2.pid"):
+                self.assertEqual((root / name).read_text(), "99999999 42 replacement\nmock\n")
+            self.assertFalse((root / "rank2-watchdog.pid").exists())
 
     def test_stop_generation_must_have_a_value(self):
         for args in (("--gen", ""), ("--gen=",), ("--gen=chosen", "--gen", "another")):

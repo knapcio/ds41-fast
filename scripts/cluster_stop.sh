@@ -81,12 +81,15 @@ fi
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/ds41-stop.XXXXXX")" || die "cannot create temp dir"
 trap 'rm -rf "$WORK"' EXIT
 
+# This string is expanded by the remote shell.
+# shellcheck disable=SC2016
 STOP_SCRIPT='RUN_DIR_IN="$1"; RANK="$2"; STOP_TIMEOUT="$3"; EXPECT_GEN="$4"
 set -u
 HOST_S="$(hostname -s 2>/dev/null || hostname)"
 fail() { echo "ERROR $HOST_S: $*"; exit 1; }
 '"$REMOTE_LIB"'
 if [ ! -e "$RUN_DIR" ] && [ ! -L "$RUN_DIR" ]; then
+  if [ "$5" = snapshot ]; then echo "- -"; exit 0; fi
   echo "$HOST_S: rank $RANK not running (no $RUN_DIR)"
   exit 0
 fi
@@ -106,6 +109,23 @@ if [ -L "$LOCK_FILE" ] || { [ -e "$LOCK_FILE" ] && [ ! -f "$LOCK_FILE" ]; }; the
 fi
 exec 9>>"$LOCK_FILE" || fail "cannot open lifecycle lock $LOCK_FILE"
 flock -x -w 10 9 || fail "rank $RANK lifecycle lock busy ($LOCK_FILE)"
+
+# Pin both files before the leader drains. A missing file is not a wildcard,
+# and even a legacy file without a generation has a PID and start time.
+if [ "$5" = snapshot ]; then
+  ids=()
+  for f in "$WD_FILE" "$PID_FILE"; do
+    if read_pidfile "$f"; then
+      ids+=("$PF_PID:$PF_START:$PF_GEN")
+    elif [ "$?" = 1 ]; then
+      ids+=("-")
+    else
+      fail "rank $RANK malformed pid file $f; left untouched"
+    fi
+  done
+  echo "${ids[0]} ${ids[1]}"
+  exit 0
+fi
 
 unlink_if_unchanged() {
   local f="$1" exp_pid="$2" exp_start="$3" exp_gen="$4" exp_tag="$5"
@@ -136,6 +156,10 @@ stop_one() {
     2) echo "ERROR $HOST_S: rank $RANK $what malformed pid file $f; left untouched"; return 1 ;;
   esac
   orig_pid="$PF_PID"; orig_start="$PF_START"; orig_gen="$PF_GEN"; orig_tag="$PF_TAG"
+  if [ -n "$4" ] && [ "$orig_pid:$orig_start:$orig_gen" != "$4" ]; then
+    echo "$HOST_S: rank $RANK $what changed since stop began; left untouched"
+    return 0
+  fi
   if [ -n "$EXPECT_GEN" ] && [ "$orig_gen" != "$EXPECT_GEN" ]; then
     echo "$HOST_S: rank $RANK $what belongs to gen=${orig_gen:-legacy} (expected $EXPECT_GEN); left untouched"
     return 0
@@ -166,28 +190,82 @@ stop_one() {
 }
 
 rc=0
-stop_one "$WD_FILE" watchdog "$STOP_TIMEOUT" || rc=1
-stop_one "$PID_FILE" ds41-serve "$STOP_TIMEOUT" || rc=1
+stop_one "$WD_FILE" watchdog "$STOP_TIMEOUT" "$5" || rc=1
+stop_one "$PID_FILE" ds41-serve "$STOP_TIMEOUT" "$6" || rc=1
 exit "$rc"
 '
 
-pids=()
-leader_rc=""
-for idx in $RANKS; do
-  remote "${HOSTS[$idx]}" "$STOP_SCRIPT" "$DS41_RUN_DIR" "$idx" "$DS41_STOP_TIMEOUT" "$CLI_GEN" >"$WORK/stop.$idx" 2>&1 &
-  pids+=($!)
-  # Workers give up six seconds after SIGTERM. Let rank 0 finish sending
-  # cached prefixes and CMD_SHUTDOWN before signalling them. Rollback of
-  # an incomplete launch still stops all ranks in parallel.
-  if [[ "$idx" == 0 && -z "$CLI_GEN" && "$WORLD_SIZE" -gt 1 ]]; then
-    if wait "${pids[0]}"; then leader_rc=0; else leader_rc=$?; fi
-  fi
-done
+# Bound the SSH transport independently of the remote process timeouts.
+# Allow 10s each for connection and flock, then TERM + 5s KILL per file.
+# Give the local SSH command its own process group, including any wrapper.
+bounded_remote() (
+  local deadline=$((SECONDS + 30 + 2 * DS41_STOP_TIMEOUT)) child
+  set -m
+  remote "$@" &
+  child=$!
+  set +m
+  while kill -0 "$child" 2>/dev/null; do
+    if (( SECONDS >= deadline )); then
+      echo "SSH deadline exceeded on $1" >&2
+      kill -KILL -- "-$child" 2>/dev/null || true
+      wait "$child" 2>/dev/null || true
+      exit 124
+    fi
+    sleep 0.1
+  done
+  wait "$child"
+)
+
+run_rank() {
+  local phase="$1" i="$2" wd server extra failure
+  local args=("${HOSTS[$i]}" "$STOP_SCRIPT" "$DS41_RUN_DIR" "$i" "$DS41_STOP_TIMEOUT" "$CLI_GEN")
+  case "$phase" in
+    direct) remote "${args[@]}" "" "" ;;
+    snapshot)
+      bounded_remote "${args[@]}" snapshot >"$WORK/ids.$i" || {
+        failure=$?
+        cat "$WORK/ids.$i" >&2
+        return "$failure"
+      } ;;
+    pinned)
+      if ! read -r wd server extra <"$WORK/ids.$i" || [[ -z "$wd" || -z "$server" || -n "$extra" ]]; then
+        echo "missing or invalid stop snapshot" >&2
+        return 1
+      fi
+      bounded_remote "${args[@]}" "$wd" "$server" ;;
+  esac
+}
+
+# A failed snapshot skips only that rank. Never retry it as an unscoped stop.
+fanout() {
+  local phase="$1" ranks="$2" i pids=()
+  for i in $ranks; do
+    [[ "${rank_rc[$i]:-0}" == 0 ]] || continue
+    run_rank "$phase" "$i" >>"$WORK/stop.$i" 2>&1 &
+    pids[i]=$!
+  done
+  for i in $ranks; do
+    [[ -n "${pids[$i]:-}" ]] || continue
+    rank_rc[i]=0
+    wait "${pids[$i]}" || rank_rc[i]=$?
+  done
+}
+
+rank_rc=()
+if [[ -z "$CLI_GEN" && "$WORLD_SIZE" -gt 1 ]]; then
+  # Workers give up six seconds after SIGTERM. Keep them alive while
+  # rank 0 flushes cached prefixes and sends CMD_SHUTDOWN.
+  fanout snapshot "$RANKS"
+  fanout pinned 0
+  fanout pinned "${RANKS#0 }"
+else
+  # A partially started cluster may need all ranks to roll back together.
+  fanout direct "$RANKS"
+fi
 
 rc=0
 for idx in $RANKS; do
-  if [[ "$idx" == 0 && -n "$leader_rc" ]]; then fan_rc="$leader_rc"
-  elif wait "${pids[$idx]}"; then fan_rc=0; else fan_rc=$?; fi
+  fan_rc="${rank_rc[$idx]}"
   sed "s/^/$(rank_label "$idx"): /" "$WORK/stop.$idx"
   if [[ "$fan_rc" != 0 ]]; then
     [[ "$fan_rc" == 255 ]] && echo "$(rank_label "$idx"): unreachable (ssh exit 255)" >&2
