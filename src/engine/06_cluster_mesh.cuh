@@ -257,10 +257,13 @@ public:
         bool aux_gid1_explicit = false;
         bool want_quad_rail = false;
         ds41::comm::Ring3Cabling ring3_cabling; // world_size 3: two devices (rails) per peer
+        bool tp3_chain = false;
         bool tp3_switched = false;              // both peers behind one switched port
         if (world_size == 3) {
             std::string verbs_err;
             if (!ds41::comm::ring3_parse_switched(std::getenv(ds41::comm::kTp3SwitchedEnv), tp3_switched, verbs_err) ||
+                !ds41::comm::ring3_parse_chain(std::getenv(ds41::comm::kTp3ChainEnv), world_size, tp3_switched,
+                                               tp3_chain, verbs_err) ||
                 !ds41::comm::ring3_parse_verbs(verbs_csv, tp3_switched, ring3_cabling, verbs_err)) {
                 std::fprintf(stderr, "[ds41_engine] rank=%d invalid --verbs: %s\n", rank, verbs_err.c_str());
                 return false;
@@ -322,6 +325,7 @@ public:
             return false;
         }
         const CtrlTransport transport = sparknet_requested ? CtrlTransport::Sparknet
+                                      : tp3_chain          ? CtrlTransport::Tp3Chain
                                       : tp3_switched       ? CtrlTransport::Tp3Switched : CtrlTransport::Roce;
 
         // Step 1: Establish Rank-0 <-> Workers TCP control sockets FIRST (with 180s skew tolerance
@@ -585,12 +589,18 @@ public:
         // Step 2: Connect pairwise DualRailRoceLink mesh for every pair (a < b) in canonical order:
         //   Rank a = server on base_port + a*4 + b
         //   Rank b = client connecting to peers[a].ip : base_port + a*4 + b
-        for (int a = 0; a < world_size; ++a) {
-            for (int b = a + 1; b < world_size; ++b) {
+        // A chain opens 0-1 and 0-2 twice. The second pair (ports +9 and +10)
+        // carries 1-2 traffic through rank 0. No QP tries to cross the gap.
+        if (tp3_chain && rank == 0) chain_relay_ = std::make_unique<ds41::comm::Chain3Relay>();
+        for (int a = 0; a < (tp3_chain ? 1 : world_size); ++a) {
+            for (int edge = a + 1; edge < (tp3_chain ? 5 : world_size); ++edge) {
+                const bool relay = tp3_chain && edge > 2;
+                const int b = relay ? edge - 2 : edge;
                 if (rank != a && rank != b) continue;
                 const bool is_srv = (rank == a);
                 const int peer_r = is_srv ? b : a;
-                const int port = base_port + a * 4 + b;
+                const int port = base_port + a * 4 + b + (relay ? 8 : 0);
+                const int logical_peer = relay && !is_srv ? 3 - rank : peer_r;
                 if (world_size == 3) {
                     const auto& cable = ds41::comm::ring3_cable(ring3_cabling, rank, peer_r);
                     rail0_dev = cable.rail0;
@@ -619,7 +629,15 @@ public:
                 rcfg.free_fn = cuda_pinned_free;
                 rcfg.world_size = world_size;
                 rcfg.local_rank = rank;
-                rcfg.peer_rank = peer_r;
+                rcfg.peer_rank = logical_peer;
+                if (relay) {
+                    using Role = ds41::comm::chain3::Role;
+                    rcfg.chain_role = is_srv ? Role::Relay : Role::Tip;
+                    if (is_srv) {
+                        rcfg.alloc_fn = nullptr;
+                        rcfg.free_fn = nullptr;
+                    }
+                }
 
                 auto link = std::make_unique<ds41::comm::DualRailRoceLink>();
                 // A server takes its clients one after the other, each for at most the timeout of one attempt.
@@ -633,16 +651,20 @@ public:
                     shutdown_and_close(false);
                     return false;
                 }
+                if (relay && is_srv) {
+                    chain_relay_->legs[b - 1] = std::move(link);
+                    continue;
+                }
                 if (link->using_custom_allocator()) {
                     void* d_tx = cuda_pinned_mapped_dev_ptr(link->direct_wire_send_ptr());
                     void* d_rx = cuda_pinned_mapped_dev_ptr(link->direct_wire_recv_base());
                     if (d_tx && d_rx) {
-                        peer_tx_dev_[static_cast<size_t>(peer_r)] = static_cast<float*>(d_tx);
-                        peer_rx_base_dev_[static_cast<size_t>(peer_r)] = static_cast<uint8_t*>(d_rx);
+                        peer_tx_dev_[static_cast<size_t>(logical_peer)] = static_cast<float*>(d_tx);
+                        peer_rx_base_dev_[static_cast<size_t>(logical_peer)] = static_cast<uint8_t*>(d_rx);
                     }
                 }
                 link->set_profile_skew(profile_skew_);
-                peer_links_[static_cast<size_t>(peer_r)] = std::move(link);
+                peer_links_[static_cast<size_t>(logical_peer)] = std::move(link);
             }
         }
 
@@ -710,7 +732,7 @@ public:
 
         if (world_size == 3) {
             std::fprintf(stderr, "[ds41_engine] rank=%d world_size=3 %s: next rank through %s,%s, previous rank through %s,%s\n",
-                         rank, tp3_switched ? "behind a switch (one port)" : "on direct cables",
+                         rank, tp3_chain ? "on chain 1-0-2" : tp3_switched ? "behind a switch (one port)" : "on direct cables",
                          ring3_cabling.next.rail0.c_str(), ring3_cabling.next.rail1.c_str(),
                          ring3_cabling.prev.rail0.c_str(), ring3_cabling.prev.rail1.c_str());
         }
@@ -5831,6 +5853,7 @@ public:
             sync_lost = true;
         }
         ring_proxy_.stop();
+        chain_relay_.reset();
         main_stream_ = nullptr; // Borrowed runtime stream: clear so repeated shutdown/~ClusterMesh() is idempotent.
         ring_pending_streams_[0] = nullptr;
         ring_pending_streams_[1] = nullptr;
@@ -6237,6 +6260,10 @@ private:
                         per_rank_reply[r].per_peer[2] = all_msgs[r ^ 1].per_peer[2];
                     }
                 }
+            }
+            if (chain_relay_ && !chain_relay_->start(per_rank_reply[2].per_peer[1], per_rank_reply[1].per_peer[2])) {
+                std::fprintf(stderr, "[ds41_engine] failed to start chain3 relay\n");
+                return false;
             }
             reply_msg = per_rank_reply[0];
             for (int r = 1; r < world_size_; ++r) {
@@ -6661,6 +6688,7 @@ private:
     }
 
     bool check_ring_fault(bool from_bg_thread = false) noexcept {
+        if (chain_relay_ && chain_relay_->failed()) latch_ring_fault();
         if (poisoned_.load(std::memory_order_acquire)) {
             if (!from_bg_thread) quiesce_and_poison_ring();
             return false;
@@ -6724,6 +6752,7 @@ private:
     // Non-poisoning health probe so coordinated pre-flush/checkpoint voters can still
     // transmit a failure vote on live host links before poisoning the mesh.
     bool ring_healthy_probe() const noexcept {
+        if (chain_relay_ && chain_relay_->failed()) return false;
         if (poisoned_.load(std::memory_order_acquire)) return false;
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET
         if (sparknet_.active() && !sparknet_.healthy()) return false;
@@ -11547,6 +11576,7 @@ private:
     std::array<int, ds41::kWorldSize> worker_ctrl_fds_{{-1, -1, -1, -1}};
     bool link_guard_ = false;
     int rank0_ctrl_fd_ = -1;
+    std::unique_ptr<ds41::comm::Chain3Relay> chain_relay_;
     std::array<std::unique_ptr<ds41::comm::DualRailRoceLink>, ds41::kWorldSize> peer_links_{};
     std::unique_ptr<ds41::comm::DualRailRoceLink> aux_peer_link_{};
 #if defined(DS41_HAS_SPARKNET) && DS41_HAS_SPARKNET

@@ -15,6 +15,7 @@ These are the only settings normally configured per cluster. `DS41_HOSTS`, `DS41
 | `DS41_HOSTS` | `(spark-01 spark-02 spark-03 spark-04)` | One to four SSH aliases in rank order. Their number selects TP=1 to TP=4. |
 | `DS41_PEERS` | `198.51.100.11..14:29610` | One IPv4:port per rank, in the same order (replace the RFC 5737 placeholders before a live launch). RoCE addresses with two nodes or behind a switch, Tailscale or management-LAN addresses on the direct cables of three or four nodes. |
 | `DS41_VERBS` | `rocep1s0f0:3,roceP2p1s0f0:3` | Two `<dev>:<gid>` RDMA devices (each device uses its own RoCEv2 GID index). Three Sparks in a ring: four devices (one GID index per cable). |
+| `DS41_TP3_CHAIN` | `0` | `1` runs three Sparks on [two cables](tp3.md#two-cables-with-rank-0-in-the-middle). Rank 0 relays traffic between ranks 1 and 2. Set it in the launcher's config and leave `DS41_TP3_SWITCHED` off. |
 | `DS41_TP3_SWITCHED` | `0` (not in the example) | `1` runs three Sparks [behind a switch](tp3.md#behind-a-switch), with one port per Spark. Must match on all ranks; the launcher takes care of that. |
 | `DS41_PORT` | `8199` | Rank-0 HTTP loopback port (`127.0.0.1:<port>`). |
 | `DS41_MAX_SLOTS` | `128` (three Sparks: `64`, one and two Sparks: `16`) | Maximum resident request slots (`1..128`; running and parked conversations together. Active concurrency defaults to `DS41_MAX_SLOTS`; set `DS41_MAX_ACTIVE_REQUESTS` to cap running requests below `DS41_MAX_SLOTS`). |

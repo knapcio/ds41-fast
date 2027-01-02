@@ -57,6 +57,10 @@ struct FakeLink {
     bool poisoned = false;
     bool is_poisoned() const noexcept { return poisoned; }
 };
+struct FakeRelay {
+    bool fault = false;
+    bool failed() const noexcept { return fault; }
+};
 struct FakeSparknet {
     bool on = false;
     bool ok = true;
@@ -79,6 +83,7 @@ struct Mesh {
     std::array<std::unique_ptr<FakeLink>, ds41::kWorldSize> peer_links_{};
     FakeAlloc ring_alloc_{};
     FakeProxy ring_proxy_{};
+    std::unique_ptr<FakeRelay> chain_relay_;
     FakeSparknet sparknet_{};
     int wakes = 0;
     void roce_wake_all() noexcept { ++wakes; }
@@ -201,6 +206,21 @@ void test_sparknet_background() {
     m->sparknet_ = {/*on=*/true, /*ok=*/true};
     const std::string quiet = logged([&] { CHECK(m->check_ring_fault(/*from_bg_thread=*/true), "a healthy SparkNet must pass"); });
     CHECK(quiet.empty() && m->wakes == 1 && m->ring_alloc_.ctrl.fault == 0u && !m->poisoned_.load(), "healthy: log: %s", quiet.c_str());
+}
+
+void test_chain_fault() {
+    auto m = std::make_unique<Mesh>();
+    m->rank_ = 0;
+    m->world_size_ = 3;
+    m->chain_relay_ = std::make_unique<FakeRelay>();
+    CHECK(m->check_ring_fault(), "a healthy chain must pass");
+    m->chain_relay_->fault = true;
+    logged([&] {
+        CHECK(!m->check_ring_fault(true), "a relay error must reach the background poller");
+        CHECK(m->poisoned_.load() && !m->ring_proxy_.stops.load(), "only the foreground stops the proxy");
+        CHECK(!m->check_ring_fault(), "a relay error must reach the foreground");
+        CHECK(m->ring_proxy_.stops.load() > 0, "a failed chain must quiesce the proxy");
+    });
 }
 
 void test_check_ring_fault() {
@@ -383,6 +403,7 @@ int main() {
     test_last_op_signalled();
     test_names_of_mixed_codes();
     test_check_ring_fault();
+    test_chain_fault();
     test_sparknet_background();
     test_without_ring_and_closed_sockets();
     test_two_threads();

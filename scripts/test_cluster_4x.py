@@ -398,6 +398,21 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(out.count("acquire "), 3)
             self.assertNotIn("rank3", out)
 
+    def test_three_nodes_on_two_cables(self):
+        for config, env in ((EXAMPLE3.read_text().replace("#DS41_TP3_CHAIN=1", "DS41_TP3_CHAIN=1"), {}),
+                            ("", {"DS41_TP3_CHAIN": "1"})):
+            out = self.invoke(script=START3, config=config, **env)
+            self.assertIn("EXPERIMENTAL 3-node chain 1-0-2", out)
+            self.assertEqual(out.count("DS41_TP3_CHAIN=1 "), 3)
+            self.assertNotIn("DS41_TP3_SWITCHED", out)
+        self.assertNotIn("DS41_TP3_CHAIN", self.invoke(script=START3))
+        self.invoke(script=START3, DS41_TP3_CHAIN="2", reject="must be 0 or 1")
+        self.invoke(script=START3, DS41_TP3_CHAIN="1", DS41_TP3_SWITCHED="1", reject="mutually exclusive")
+        self.invoke(script=START3, DS41_TP3_CHAIN="1", DS41_VERBS="a:3,b:3", reject="exactly four")
+        self.invoke(script=START3, config="DS41_ENV=(DS41_TP3_CHAIN=1)", reject="cannot override")
+        for size in (1, 2, 4):
+            self.invoke(f"--world-size={size}", DS41_TP3_CHAIN="1", reject="needs three nodes")
+
     def test_three_nodes_behind_a_switch(self):
         # The example documents the mode: uncommenting its two lines must be enough.
         example = re.sub(r"^#(DS41_(?:TP3_SWITCHED|VERBS)=)", r"\1", EXAMPLE3.read_text(), flags=re.M)

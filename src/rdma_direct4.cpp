@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <system_error>
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -162,6 +163,15 @@ struct DualRailRoceLink::RailState {
     ibv_cq*      ring_cq = nullptr;
     ibv_qp*      ring_qp = nullptr;
     RoceTdContext ring_td_;
+    // A tip sends a header and the original slab bytes in one RC SEND.
+    // Header storage lives until the matching send completion, in SQ order.
+    chain3::Role chain_role = chain3::Role::Direct;
+    static constexpr size_t kHeaders = 128;
+    std::unique_ptr<chain3::Header[]> headers;
+    size_t produced = 0, consumed = 0;
+    ibv_mr* header_mr = nullptr;
+    ibv_mr* chain_rx = nullptr;
+    ibv_mr* chain_wire = nullptr;
     ibv_mr*      slab_mr = nullptr;
     uint64_t     slab_local_vaddr = 0;
     size_t       slab_local_bytes = 0;
@@ -285,7 +295,8 @@ struct DualRailRoceLink::RailState {
               uint8_t* tx, size_t tx_bytes, uint8_t* rx, size_t rx_total_bytes,
               size_t rx_slot_stride, uint32_t psn, const RoceVerbsPolicy& verbs,
               int l_rank, int p_rank, FirstRdmaCqFaultLatch* latch,
-              uint32_t relaxed_ordering_mask) {
+              uint32_t relaxed_ordering_mask, chain3::Role role) {
+        chain_role = role;
         rail_id = rail;
         local_rank = l_rank;
         peer_rank = p_rank;
@@ -365,8 +376,8 @@ struct DualRailRoceLink::RailState {
         if (!ring_cq) return false;
         RoceTdQpParams ring_params{};
         ring_params.max_send_wr       = 128u;
-        ring_params.max_recv_wr       = 1u;
-        ring_params.max_send_sge      = 1u;
+        ring_params.max_recv_wr       = role == chain3::Role::Relay ? chain3::kSlots : 1u;
+        ring_params.max_send_sge      = role == chain3::Role::Tip ? 2u : 1u;
         ring_params.max_recv_sge      = 1u;
         ring_params.preferred_inline  = kRoceTdPreferredInlineBytes;
         ring_params.fallback_inline   = kRoceTdMinInlineBytes;
@@ -374,7 +385,13 @@ struct DualRailRoceLink::RailState {
         ring_params.sq_sig_all        = false;
         ring_params.enable_rdma_write = true;
         ring_params.enable_write_imm  = false;
-        if (!ring_td_.init_qp(ctx, pd, ring_cq, ring_cq, ring_params, verbs.thread_domains)) return false;
+        if (!ring_td_.init_qp(ctx, pd, ring_cq, ring_cq, ring_params, role == chain3::Role::Direct && verbs.thread_domains)) return false;
+        if (role == chain3::Role::Tip) {
+            headers.reset(new (std::nothrow) chain3::Header[kHeaders]);
+            if (!headers) return false;
+            header_mr = ibv_reg_mr(pd, headers.get(), sizeof(chain3::Header) * kHeaders, 0);
+            if (!header_mr) return false;
+        }
         ring_qp = ring_td_.qp();
         ring_max_inline = ring_td_.max_inline_data();
         if (!ring_qp || ring_max_inline < kRoceTdMinInlineBytes) return false;
@@ -880,6 +897,24 @@ struct DualRailRoceLink::RailState {
                 return false;
             }
         }
+        if (chain_role == chain3::Role::Tip) {
+            if (produced - consumed >= kHeaders || remote_flag_off > UINT32_MAX ||
+                (data_bytes && remote_data_off > UINT32_MAX)) return false;
+            auto& hdr = headers[produced % kHeaders];
+            hdr = {static_cast<uint32_t>(remote_data_off), static_cast<uint32_t>(remote_flag_off), flag_val};
+            if (!chain3::valid(hdr, data_bytes, slab_remote_bytes)) return false;
+            ibv_sge sg[2]{{reinterpret_cast<uint64_t>(&hdr), sizeof(hdr), header_mr->lkey},
+                          {slab_local_vaddr + local_data_off, static_cast<uint32_t>(data_bytes), slab_mr->lkey}};
+            ibv_send_wr wr{}, *bad = nullptr;
+            wr.wr_id = wr_id;
+            wr.opcode = IBV_WR_SEND;
+            wr.sg_list = sg;
+            wr.num_sge = data_bytes ? 2 : 1;
+            wr.send_flags = IBV_SEND_SIGNALED;
+            if (ibv_post_send(ring_qp, &wr, &bad) != 0) return false;
+            ++produced;
+            return true;
+        }
         RoceTdWriteWithFlagReq req{};
         req.local_data_addr  = (data_bytes > 0u) ? (slab_local_vaddr + static_cast<uint64_t>(local_data_off)) : 0u;
         req.local_data_lkey  = slab_mr->lkey;
@@ -889,6 +924,8 @@ struct DualRailRoceLink::RailState {
         req.flag_val         = flag_val;
         req.remote_rkey      = slab_remote_rkey;
         req.wr_id            = wr_id;
+        // A relay's CQ has receives too. Only the forwarding loop may drain it.
+        if (chain_role == chain3::Role::Relay) return ring_td_.post_rdma_write_with_flag(req);
         return ring_td_.post_rdma_write_with_flag(
             req, nullptr, &RailState::drain_ring_cq_trampoline, this);
     }
@@ -917,6 +954,10 @@ struct DualRailRoceLink::RailState {
                 ring_cq_err = true;
                 record_cq_wc_err(RdmaCqChannel::kDirectPoll, wcs[i], ring_qp ? ring_qp->qp_num : 0u);
                 return -1;
+            }
+            if (chain_role == chain3::Role::Tip) {
+                if (wcs[i].opcode != IBV_WC_SEND || consumed == produced) return -1;
+                ++consumed;
             }
             wr_ids_out[out_n++] = wcs[i].wr_id;
         }
@@ -1035,12 +1076,15 @@ struct DualRailRoceLink::RailState {
         // to prevent mlx5 EBUSY or leaks when thread domains are active (MiaAI-Lab 0111).
         ring_td_.destroy_qp();
         ring_qp = nullptr;
+        if (header_mr) { ibv_dereg_mr(header_mr); header_mr = nullptr; }
+        if (chain_rx) { ibv_dereg_mr(chain_rx); chain_rx = nullptr; }
         deregister_slab();
         if (ring_cq) { ibv_destroy_cq(ring_cq); ring_cq = nullptr; }
         ring_td_.destroy_domains();
 
         qp_td_.destroy_qp();
         qp = nullptr;
+        if (chain_wire) { ibv_dereg_mr(chain_wire); chain_wire = nullptr; }
         if (tx_mr) { ibv_dereg_mr(tx_mr); tx_mr = nullptr; }
         if (rx_mr) { ibv_dereg_mr(rx_mr); rx_mr = nullptr; }
         if (cq) { ibv_destroy_cq(cq); cq = nullptr; }
@@ -1202,6 +1246,132 @@ static void reduce_bf16_sum_into_rx(const uint8_t* tx, uint8_t* rx, size_t nbyte
     }
 }
 
+Chain3Relay::~Chain3Relay() {
+    stop_.store(true, std::memory_order_release);
+    if (poller_.joinable()) poller_.join();
+    // The other port reads this port's receive memory. Quiesce both and
+    // release all cross-registrations before either link frees a buffer.
+    for (auto& leg : legs) {
+        if (!leg) continue;
+        for (auto* r : {leg->r0_, leg->r1_}) {
+            if (!r) continue;
+            r->ring_td_.destroy_qp();
+            r->qp_td_.destroy_qp();
+            if (r->chain_wire) {
+                ibv_dereg_mr(r->chain_wire);
+                r->chain_wire = nullptr;
+            }
+        }
+    }
+    for (auto& leg : legs) leg.reset();
+}
+
+bool Chain3Relay::repost(Rail& in, size_t slot) {
+    if (slot >= chain3::kSlots || !in.chain_rx) return false;
+    ibv_sge sg{reinterpret_cast<uint64_t>(in.chain_rx->addr) + slot * chain3::kStride,
+               sizeof(chain3::Header) + chain3::kMaxPayload, in.chain_rx->lkey};
+    ibv_recv_wr wr{}, *bad = nullptr;
+    wr.wr_id = slot;
+    wr.sg_list = &sg;
+    wr.num_sge = 1;
+    return ibv_post_recv(in.ring_qp, &wr, &bad) == 0;
+}
+
+bool Chain3Relay::start(const DirectSlabMrInfo& tip1, const DirectSlabMrInfo& tip2) {
+    if (!legs[0] || !legs[1] || poller_.joinable() ||
+        tip1.slab_bytes != tip2.slab_bytes || tip1.layout_checksum != tip2.layout_checksum) return false;
+    for (int i = 0; i < 2; ++i) {
+        auto& src = *legs[i];
+        auto& dst = *legs[1 - i];
+        const auto& remote = i == 0 ? tip2 : tip1;
+        for (int r = 0; r < 2; ++r) {
+            Rail& in = *(r ? src.r1_ : src.r0_);
+            Rail& out = *(r ? dst.r1_ : dst.r0_);
+            if (in.chain_role != chain3::Role::Relay || out.remote.rx_slot_stride != src.rx_slot_stride_) return false;
+            out.chain_wire = ibv_reg_mr(out.pd, src.rx_buf_, src.rx_total_bytes_, 0);
+            if (!out.chain_wire) return false;
+            if (!remote.slab_bytes) continue; // host exchanges only
+            if (!remote.vaddr || remote.slab_bytes > UINT32_MAX ||
+                remote.vaddr > UINT64_MAX - remote.slab_bytes) return false;
+            constexpr size_t bytes = chain3::kSlots * chain3::kStride;
+            auto& pool = buffers_[i][r];
+            pool.reset(new (std::nothrow) uint8_t[bytes]);
+            if (!pool) return false;
+            in.chain_rx = ibv_reg_mr(in.pd, pool.get(), bytes, IBV_ACCESS_LOCAL_WRITE);
+            if (!in.chain_rx || !out.register_slab(pool.get(), bytes, nullptr)) return false;
+            out.bind_remote_slab(remote.vaddr, remote.slab_bytes, r ? remote.rkey1 : remote.rkey0);
+            for (size_t s = 0; s < chain3::kSlots; ++s) {
+                if (!repost(in, s)) return false;
+            }
+        }
+    }
+    try {
+        poller_ = std::thread(&Chain3Relay::run, this);
+    } catch (const std::system_error&) {
+        return false;
+    }
+    return true;
+}
+
+bool Chain3Relay::forward(Rail& in, Rail& out, bool direct) {
+    ibv_wc wc[8];
+    const int n = ibv_poll_cq(direct ? in.ring_cq : in.cq, 8, wc);
+    if (n < 0) return false;
+    for (int i = 0; i < n; ++i) {
+        const auto& c = wc[i];
+        if (c.status != IBV_WC_SUCCESS) {
+            in.record_cq_wc_err(direct ? RdmaCqChannel::kDirectPoll : RdmaCqChannel::kDataExchange, c, c.qp_num);
+            return false;
+        }
+        if (c.opcode == IBV_WC_RDMA_WRITE) {
+            // The final flag completed on this QP. Only now may the opposite
+            // receiver lend the corresponding buffer to the sender again.
+            if (direct && !repost(out, c.wr_id)) return false;
+            continue;
+        }
+        if (direct) {
+            if (c.opcode != IBV_WC_RECV || c.wr_id >= chain3::kSlots || c.byte_len < sizeof(chain3::Header)) return false;
+            chain3::Header h{};
+            const size_t off = c.wr_id * chain3::kStride;
+            std::memcpy(&h, static_cast<uint8_t*>(in.chain_rx->addr) + off, sizeof(h));
+            const size_t bytes = c.byte_len - sizeof(h);
+            if (!chain3::valid(h, bytes, out.slab_remote_bytes) ||
+                !out.post_direct_write_with_flag(off + sizeof(h), h.data_off, bytes, h.flag_off, h.flag, c.wr_id)) return false;
+        } else {
+            // The normal host exchange alternates two slots. A tip cannot
+            // send generation g+2 until its peer received g and sent g+1.
+            size_t off = 0;
+            if (c.opcode != IBV_WC_RECV_RDMA_WITH_IMM || !(c.wc_flags & IBV_WC_WITH_IMM) ||
+                !chain3::wire_offset(ntohl(c.imm_data), in.rail_id, c.byte_len, in.local.rx_slot_stride, off)) return false;
+            RoceTdWriteImmReq req{};
+            req.local_addr = reinterpret_cast<uint64_t>(out.chain_wire->addr) + off;
+            req.local_lkey = out.chain_wire->lkey;
+            req.remote_addr = out.remote.vaddr + off;
+            req.remote_rkey = out.remote.rkey;
+            req.length = c.byte_len;
+            req.imm_data_be = c.imm_data;
+            req.signaled = true;
+            if (!out.qp_td_.post_rdma_write_imm(req) || !in.post_recv()) return false;
+        }
+    }
+    return true;
+}
+
+void Chain3Relay::run() {
+    while (!stop_.load(std::memory_order_acquire)) {
+        for (int i = 0; i < 2; ++i) {
+            auto& a = *legs[i];
+            auto& b = *legs[1 - i];
+            if (!forward(*a.r0_, *b.r0_, true) || !forward(*a.r1_, *b.r1_, true) ||
+                !forward(*a.r0_, *b.r0_, false) || !forward(*a.r1_, *b.r1_, false)) {
+                std::fprintf(stderr, "[ds41_rdma] chain3 forwarding failed on leg %d\n", i + 1);
+                failed_.store(true, std::memory_order_release);
+                return;
+            }
+        }
+    }
+}
+
 DualRailRoceLink::~DualRailRoceLink() { disconnect(); }
 
 bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
@@ -1261,8 +1431,8 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
                 rx_buf_, rx_total_bytes, "rdma_rx_custom", /*read_only=*/false).locked;
             r0_ = new RailState();
             r1_ = new RailState();
-            if (r0_->init(cfg.rail0_dev, rail0_gid, rail0_gid_explicit, 0u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 1, verbs, local_rank_, peer_rank_, &first_cq_fault_, ro_mask) &&
-                r1_->init(cfg.rail1_dev, rail1_gid, rail1_gid_explicit, 1u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 2, verbs, local_rank_, peer_rank_, &first_cq_fault_, ro_mask)) {
+            if (r0_->init(cfg.rail0_dev, rail0_gid, rail0_gid_explicit, 0u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 1, verbs, local_rank_, peer_rank_, &first_cq_fault_, ro_mask, cfg.chain_role) &&
+                r1_->init(cfg.rail1_dev, rail1_gid, rail1_gid_explicit, 1u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 2, verbs, local_rank_, peer_rank_, &first_cq_fault_, ro_mask, cfg.chain_role)) {
                 mr_ready = true;
             } else {
                 r0_->destroy(); delete r0_; r0_ = nullptr;
@@ -1306,8 +1476,8 @@ bool DualRailRoceLink::connect(const DualRailConfig& cfg) {
 
         r0_ = new RailState();
         r1_ = new RailState();
-        if (!r0_->init(cfg.rail0_dev, rail0_gid, rail0_gid_explicit, 0u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 1, verbs, local_rank_, peer_rank_, &first_cq_fault_, ro_mask) ||
-            !r1_->init(cfg.rail1_dev, rail1_gid, rail1_gid_explicit, 1u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 2, verbs, local_rank_, peer_rank_, &first_cq_fault_, ro_mask)) {
+        if (!r0_->init(cfg.rail0_dev, rail0_gid, rail0_gid_explicit, 0u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 1, verbs, local_rank_, peer_rank_, &first_cq_fault_, ro_mask, cfg.chain_role) ||
+            !r1_->init(cfg.rail1_dev, rail1_gid, rail1_gid_explicit, 1u, tx_buf_, buf_bytes_, rx_buf_, rx_total_bytes, rx_slot_stride_, base_psn + 2, verbs, local_rank_, peer_rank_, &first_cq_fault_, ro_mask, cfg.chain_role)) {
             disconnect();
             return false;
         }
