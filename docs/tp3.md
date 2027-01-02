@@ -36,6 +36,23 @@ Three 200G QSFP DAC cables, and every Spark is one hop from both others. Port 0 
 
 The three-node ring is part of `ds41-fast`. It does not use `sparknet`, so leave out `SPARKNET_DIR`, `DS41_SPARKNET_MAP` and the JSON map of the [four-node ring](switchless-ring.md). To check a cable, use [its `ib_write_bw` test](switchless-ring.md#verify-four-nodes) with your addresses.
 
+## Two cables, ranks 1–0–2
+
+For three adjacent Sparks on an open chain, put the middle Spark first in
+`DS41_HOSTS` and `DS41_PEERS`. Set `DS41_TP3_CHAIN=1` on its own line in
+`cluster.conf`. Leave `DS41_TP3_SWITCHED` off. Use the same four entries in
+`DS41_VERBS` as for the triangle. Connect rank 0 port 0 to rank 1 port 1,
+and rank 0 port 1 to rank 2 port 0. The unused ports on 1 and 2 can stay
+connected to a fourth Spark. Only rank 0 needs to reach both tips for setup.
+Allow the extra TCP setup ports at the base port plus 9 and 10 on rank 0.
+
+Rank 0 runs one host thread to relay traffic between the tips over a second
+pair of RoCE links. The relay forwards the bytes in each direction without
+reducing them. The destination sees the usual TP3 rank order, data and flag.
+Allow about 288 MiB extra pinned memory on rank 0 with Direct-MR. Both
+cables carry the relayed data too, so expect lower bandwidth than a triangle.
+All ranks must agree on the topology before they open the RDMA links.
+
 ## Settings
 
 Copy [`scripts/cluster3.conf.example`](../scripts/cluster3.conf.example) to `cluster.conf`. What differs from four Sparks:

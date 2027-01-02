@@ -6,6 +6,8 @@ DS41_HOSTS=(spark-01 spark-02 spark-03)
 DS41_PEERS=198.51.100.11:29610,198.51.100.12:29610,198.51.100.13:29610
 # Two devices of the cable to the next rank, then two of the cable to the previous rank.
 DS41_VERBS=rocep1s0f0:3,roceP2p1s0f0:3,rocep1s0f1:3,roceP2p1s0f1:3
+# Two cables only, ranks 1--0--2. Keep the four devices above and put the middle Spark first.
+#DS41_TP3_CHAIN=1
 # Without direct cables, with one port of each node on a RoCE switch: uncomment both lines and put the RoCE
 # addresses in DS41_PEERS, as in cluster.conf.example.
 #DS41_TP3_SWITCHED=1

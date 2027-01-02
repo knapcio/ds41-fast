@@ -34,6 +34,7 @@
 #                         (default: "192.0.2.1:29611,192.0.2.2:29611,192.0.2.3:29611,192.0.2.4:29611")
 #   DS41_VERBS            Two <dev>:<gid> RDMA devices (each uses its own RoCEv2 GID index; default: "rocep1s0f0:3,roceP2p1s0f0:3").
 #                         TP=3 on direct cables: four, two for the next rank and two for the previous one
+#   DS41_TP3_CHAIN        TP=3 on two cables, rank 0 between ranks 1 and 2 (0|1; default: 0)
 #   DS41_TP3_SWITCHED     TP=3 behind a RoCE switch, one port per node (0|1; default: 0)
 #   DS41_SERVE_BIN        Path to ds41-serve on each node       (default: ~/ds41-run/ds41-serve)
 #   DS41_LIB              Path to libds41_fast.so on each node  (default: ~/ds41-run/libds41_fast.so)
@@ -201,6 +202,7 @@ DEF_KV_TOKENS=20971520
 DEF_MAX_MODEL_LEN=1048576
 DEF_ENGRAM_CACHE_MIB=8192
 DEF_ENGRAM_SAFETY_FLOOR_MIB=4096
+DS41_TP3_CHAIN="${DS41_TP3_CHAIN:-0}"
 DS41_TP3_SWITCHED="${DS41_TP3_SWITCHED:-0}"
 if [[ "$WORLD_SIZE" == 3 ]]; then
   # Direct cables: port 0 goes to the next rank, port 1 to the previous one. Behind a switch port 0 serves both.
@@ -324,6 +326,7 @@ if nvme_offload_world; then
   env_default MALLOC_ARENA_MAX=2
   env_default MALLOC_MMAP_THRESHOLD_=131072
 fi
+if [[ "$DS41_TP3_CHAIN" == 1 ]]; then env_default DS41_TP3_CHAIN=1; fi
 if [[ "$DS41_TP3_SWITCHED" == 1 ]]; then env_default DS41_TP3_SWITCHED=1; fi
 
 # ---------------------------------------------------------------------------------------------------------
@@ -363,6 +366,9 @@ validate_peer_list() {
 
 validate_config() {
   local i j n p nl=$'\n'
+  [[ "$DS41_TP3_CHAIN" =~ ^[01]$ ]] || die "DS41_TP3_CHAIN must be 0 or 1 (got '$DS41_TP3_CHAIN')"
+  [[ "$WORLD_SIZE" == 3 || "$DS41_TP3_CHAIN" == 0 ]] || die "DS41_TP3_CHAIN=1 needs three nodes"
+  [[ "$DS41_TP3_CHAIN" != 1 || "$DS41_TP3_SWITCHED" != 1 ]] || die "DS41_TP3_CHAIN and DS41_TP3_SWITCHED are mutually exclusive"
   [[ "$DS41_TP3_SWITCHED" =~ ^[01]$ ]] || die "DS41_TP3_SWITCHED must be 0 or 1 (got '$DS41_TP3_SWITCHED')"
   [[ "$WORLD_SIZE" == 3 || "$DS41_TP3_SWITCHED" == 0 ]] || die "DS41_TP3_SWITCHED=1 needs three nodes, but this start has $WORLD_SIZE (DS41_HOSTS or --world-size)"
   validate_hosts_and_ssh
@@ -450,6 +456,9 @@ validate_config() {
       DS41_ENABLE_TP3=*)
         [[ "${p#*=}" =~ ^[01]$ ]] || die "DS41_ENABLE_TP3 must be 0 or 1"
         [[ "$WORLD_SIZE" != 3 || "$p" == DS41_ENABLE_TP3=1 ]] || die "the engine refuses 3 ranks with DS41_ENABLE_TP3=0" ;;
+      DS41_TP3_CHAIN=*)
+        [[ "$p" == "DS41_TP3_CHAIN=$DS41_TP3_CHAIN" && "$DS41_TP3_CHAIN" == 1 ]] \
+          || die "DS41_ENV cannot override launcher setting DS41_TP3_CHAIN; set it on its own line or in the environment" ;;
       DS41_TP3_SWITCHED=*)
         [[ "$p" == "DS41_TP3_SWITCHED=$DS41_TP3_SWITCHED" && "$DS41_TP3_SWITCHED" == 1 ]] \
           || die "DS41_ENV cannot override launcher setting DS41_TP3_SWITCHED; set it on its own line or in the environment" ;;
@@ -568,6 +577,7 @@ mode_summary() {
     vis_str=" | vision=off"
   fi
   if [[ "$DS41_TP3_SWITCHED" == 1 ]]; then vis_str="${vis_str} | EXPERIMENTAL 3 nodes behind a switch"
+  elif [[ "$DS41_TP3_CHAIN" == 1 ]]; then vis_str="${vis_str} | EXPERIMENTAL 3-node chain 1-0-2"
   elif [[ "$WORLD_SIZE" == 3 ]]; then vis_str="${vis_str} | EXPERIMENTAL 3-node ring"
   elif [[ "$WORLD_SIZE" == 2 ]]; then vis_str="${vis_str} | 2-node TP2"
   elif [[ "$WORLD_SIZE" == 1 ]]; then vis_str="${vis_str} | 1-node TP1"; fi

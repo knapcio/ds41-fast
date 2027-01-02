@@ -420,6 +420,15 @@ void test_other_settings_fail_at_once() {
         });
         CHECK(!c.ok[0] && !c.ok[1] && !c.ok[2] && !c.ok[3]);
     }
+    for (auto other : {CtrlTransport::Roce, CtrlTransport::Tp3Switched, CtrlTransport::Sparknet}) {
+        Cluster c(3);
+        const int base = free_base_port();
+        c.run([&](Mesh& m) {
+            last(m, 1);
+            return connect_rank(m, base, 43, m.rank_ == 1 ? other : CtrlTransport::Tp3Chain);
+        });
+        CHECK(!c.ok[0] && !c.ok[1] && !c.ok[2]);
+    }
     std::printf("[PASS] a rank with other settings ends the start at once\n");
 }
 

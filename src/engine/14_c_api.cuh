@@ -26,6 +26,14 @@ ds41_status_t ds41_engine_create(const ds41_init_cfg_t* cfg, ds41_engine_t** out
         cfg->rank >= cfg->world_size) {
         return DS41_ERR_INVALID_ARG;
     }
+    bool chain = false;
+    std::string topology_err;
+    if (!ds41::comm::ring3_parse_chain(std::getenv(ds41::comm::kTp3ChainEnv), cfg->world_size,
+                                       ds41::parse_bool_with_default(std::getenv(ds41::comm::kTp3SwitchedEnv), false),
+                                       chain, topology_err)) {
+        std::fprintf(stderr, "[ds41_engine] rank=%u %s\n", cfg->rank, topology_err.c_str());
+        return DS41_ERR_INVALID_ARG;
+    }
     const bool tp3_opt_in = ds41::tp::parse_enable_tp3(std::getenv(ds41::tp::kEnableTp3Env));
     if (!ds41::tp::runtime_supports_world(static_cast<int>(cfg->world_size), tp3_opt_in)) {
         std::fprintf(stderr,

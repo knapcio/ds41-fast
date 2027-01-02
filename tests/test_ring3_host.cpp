@@ -8,6 +8,7 @@
 
 #include "ds41_lmhead_g16_rt.hpp"
 #include "ds41_mesh3.hpp"
+#include "ds41_chain3.hpp"
 #include "ds41_tp_layout.hpp"
 #include "ring3_fabric.hpp"
 
@@ -172,6 +173,37 @@ void check_qtail(Cluster3& c, size_t n, uint64_t seed) {
         const int k = ring_peer_index(r, 1 - r, 3);
         CHECK(!c.direct || held.slot.peer_rx_flag[k][0].seq != held.seq, "qtail rank %d heard from rank %d", r, 1 - r);
     });
+}
+
+void test_chain3() {
+    bool chain = false;
+    std::string err;
+    CHECK(ring3_parse_chain(nullptr, 3, false, chain, err) && !chain, "default triangle");
+    CHECK(ring3_parse_chain("1", 3, false, chain, err) && chain, "two cables");
+    CHECK(!ring3_parse_chain("1", 3, true, chain, err), "switched");
+    CHECK(!ring3_parse_chain("1", 4, false, chain, err), "world");
+    CHECK(!ring3_parse_chain("yes", 3, false, chain, err), "invalid topology");
+    CHECK(chain3::valid({8, 24, 11}, 24, 32), "last legal offsets");
+    CHECK(chain3::valid({0, 0, 12}, 0, 8), "flag only");
+    CHECK(!chain3::valid({8, 1, 11}, 8, 32), "unaligned");
+    CHECK(!chain3::valid({8, 24, 11}, 25, 32), "data overrun");
+    CHECK(!chain3::valid({8, 24, 11}, 0, 31), "flag overrun");
+    CHECK(!chain3::valid({UINT32_MAX, 0, 11}, 2, UINT32_MAX), "overflow");
+    CHECK(!chain3::valid({0, 8, 11}, chain3::kMaxPayload + 1, UINT32_MAX), "slot overrun");
+    size_t off = 0;
+    for (uint32_t gen : {0u, 1u, 0x1fffffffu}) {
+        for (size_t n = 1; n <= 256; ++n) {
+            const uint32_t tag = gen | ((n & 1u) << 29);
+            const size_t base = (gen & 1u) * 256;
+            CHECK(chain3::wire_offset(tag, 0, n, 256, off) && off == base, "single");
+            if (n < 2) continue;
+            CHECK(chain3::wire_offset(tag | (1u << 30), 0, n / 2, 256, off) && off == base, "first");
+            CHECK(chain3::wire_offset(tag | (3u << 30), 1, n - n / 2, 256, off) && off == base + n / 2, "second");
+        }
+    }
+    CHECK(!chain3::wire_offset(0, 1, 8, 16, off), "wrong rail");
+    CHECK(!chain3::wire_offset(3u << 30, 1, 9, 16, off), "second half overrun");
+    CHECK(!chain3::wire_offset(1u << 30, 0, 9, 16, off), "first half overrun");
 }
 
 void test_routing() {
@@ -1336,6 +1368,7 @@ void test_fail_closed() {
 } // namespace
 
 int main() {
+    test_chain3();
     test_routing();
     test_rsag_threshold_per_site();
     test_third_partition();

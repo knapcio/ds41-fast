@@ -8,6 +8,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <memory>
+#include <thread>
+#include "ds41_chain3.hpp"
 #include "ds41_roce_gid.hpp"
 #if defined(__aarch64__) && !defined(__CUDACC__)
 #include <arm_neon.h>
@@ -129,6 +132,7 @@ struct DualRailConfig {
     int world_size = 0;   // Selects how the QPs post (roce_verbs_policy). Standalone benchmarks: 0, as on three and four nodes.
     int local_rank = -1;  // Optional local rank identity for first-cause CQ fault attribution.
     int peer_rank  = -1;  // Optional remote peer rank identity for first-cause CQ fault attribution.
+    chain3::Role chain_role = chain3::Role::Direct;
 };
 
 // ============================================================================
@@ -566,6 +570,7 @@ public:
     bool     uses_dual_rail(size_t nbytes) const noexcept { return nbytes > stripe_thresh_ && nbytes >= 2; }
 
 private:
+    friend class Chain3Relay;
     struct RailState;
     RailState* r0_ = nullptr;
     RailState* r1_ = nullptr;
@@ -598,6 +603,26 @@ private:
     size_t rx_total_bytes_ = 0;
     bool direct_slab_ready_ = false;
     uint64_t local_slab_checksum_ = 0;
+};
+
+// Only constructed on the middle rank. One polling thread owns both rails
+// of both relay legs. Normal links, control channels and CUDA stay separate.
+class Chain3Relay {
+public:
+    ~Chain3Relay();
+    std::unique_ptr<DualRailRoceLink> legs[2];
+    bool start(const DirectSlabMrInfo& tip1, const DirectSlabMrInfo& tip2);
+    bool failed() const noexcept { return failed_.load(std::memory_order_acquire); }
+
+private:
+    using Rail = DualRailRoceLink::RailState;
+    static bool repost(Rail& in, size_t slot);
+    static bool forward(Rail& in, Rail& out, bool direct);
+    void run();
+    std::unique_ptr<uint8_t[]> buffers_[2][2];
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> failed_{false};
+    std::thread poller_;
 };
 
 } // namespace ds41::comm

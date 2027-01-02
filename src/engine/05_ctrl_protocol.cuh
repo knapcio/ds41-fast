@@ -11,9 +11,11 @@ constexpr uint32_t kCtrlHandshakeSparknetMagic = 0x4453534Eu; // "DSSN" (sparkne
 constexpr uint32_t kCtrlHandshakeTp3SwitchedMagic = 0x44535333u; // "DSS3" (three ranks behind a switch)
 
 // The first message between ranks. Ranks that use different links refuse each other here, before any RDMA setup.
-enum class CtrlTransport { Roce, Sparknet, Tp3Switched };
+constexpr uint32_t kCtrlHandshakeTp3ChainMagic = 0x44534333u; // "DSC3" (1--0--2)
+enum class CtrlTransport { Roce, Sparknet, Tp3Switched, Tp3Chain };
 constexpr uint32_t ctrl_handshake_magic(CtrlTransport t) noexcept {
     return t == CtrlTransport::Sparknet ? kCtrlHandshakeSparknetMagic
+         : t == CtrlTransport::Tp3Chain ? kCtrlHandshakeTp3ChainMagic
          : t == CtrlTransport::Tp3Switched ? kCtrlHandshakeTp3SwitchedMagic : kCtrlHandshakeMagic;
 }
 static_assert(ctrl_handshake_magic(CtrlTransport::Roce) == kCtrlHandshakeMagic &&
