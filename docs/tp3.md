@@ -36,7 +36,7 @@ Three 200G QSFP DAC cables, and every Spark is one hop from both others. Port 0 
 
 The three-node ring is part of `ds41-fast`. It does not use `sparknet`, so leave out `SPARKNET_DIR`, `DS41_SPARKNET_MAP` and the JSON map of the [four-node ring](switchless-ring.md). To check a cable, use [its `ib_write_bw` test](switchless-ring.md#verify-four-nodes) with your addresses.
 
-## Two cables, ranks 1–0–2
+## Two cables with rank 0 in the middle
 
 For three adjacent Sparks on an open chain, put the middle Spark first in
 `DS41_HOSTS` and `DS41_PEERS`. Set `DS41_TP3_CHAIN=1` on its own line in
