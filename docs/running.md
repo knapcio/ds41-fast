@@ -619,6 +619,10 @@ An ID only finds the stored items. Every request renders and tokenizes the whole
 
 `DS41_NVME_KV=1` (default off, experimental) stores conversations that have been idle for a minute in one preallocated file per node. A conversation that was evicted from memory, or whose engine was restarted cleanly, is then read back instead of prefilled again.
 
+On a normal multi-node stop, `cluster_stop.sh` records the watchdog and server identities on each rank before signalling rank 0. Workers stay up for the final spill. It then stops the workers in parallel, skipping processes that appeared or changed in the meantime. A rank whose identity check failed is left alone and the command reports failure. Failed launches still roll back all ranks in parallel with `--gen`.
+
+Allow enough `DS41_STOP_TIMEOUT` for request drain and `DS41_NVME_KV_FLUSH_MS`. This timeout applies per process. Each SSH call in the ordered stop also has a local deadline of `30 + 2 × DS41_STOP_TIMEOUT` seconds. If rank 0 stalls, the launcher reports failure and still attempts worker cleanup.
+
 - **Privacy: token ids and KV state of conversations are written to disk, unencrypted.** The file is `rank<r>.kv`, mode 0600, in a 0700 directory. Leave the tier off if conversations must not reach the disk.
   - **Lifetime:** a conversation is erased 7 days after its last use (`DS41_NVME_KV_TTL_HOURS`). Every restore or cache hit restarts the time. An expired conversation is never restored, also right after a start.
   - **Size cap:** 32 GiB per node (`DS41_NVME_KV_GIB`). The least recently used conversations go first. The tier stays off if less than 64 GiB would remain free.
